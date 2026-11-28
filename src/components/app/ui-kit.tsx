@@ -546,11 +546,6 @@ export function BarSep() {
   return <span aria-hidden className="h-3 w-px shrink-0 bg-border" />;
 }
 
-/** Точка состояния движка: работает (success) / пауза (warning). */
-export function EngineDot({ paused, className }: { paused: boolean; className?: string }) {
-  return <span aria-hidden className={cn("h-1.5 w-1.5 shrink-0 rounded-full", paused ? "bg-warning" : "bg-success", className)} />;
-}
-
 // ─────────────── Общие блоки, раньше жившие в секциях ───────────────
 
 /** Отметка нескольких дисков: чипы + быстрые выборы (переехал из секции «Очистка»). */

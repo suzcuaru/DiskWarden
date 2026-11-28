@@ -11,7 +11,7 @@ import { fmtBytes } from "@/lib/format";
 import { fetchJson } from "@/lib/client-api";
 import { TrayMenu } from "./tray-menu";
 import { CustomTooltip } from "./custom-tooltip";
-import { BarSep, EngineDot, ErrorState, Spinner } from "./ui-kit";
+import { BarSep, ErrorState, Spinner } from "./ui-kit";
 import { type SectionId, OverviewSection, DiskSection, CleanupSection, RulesSection, ArchiveSection, IndexSection, LogsSection, SettingsSection } from "./sections";
 import type { StateDTO } from "@/lib/types";
 
@@ -430,11 +430,6 @@ export function AppShell() {
             <div id="statusbar-actions" className="mr-1 flex items-center" />
             {state && (
               <>
-                <span className="flex items-center gap-1.5" id="footer-engine" data-paused={state.settings.rulesPaused}>
-                  <EngineDot paused={state.settings.rulesPaused} />
-                  {state.settings.rulesPaused ? t("Пауза правил") : t("Работает")}
-                </span>
-                <BarSep />
                 <span className="flex items-center gap-1" id="footer-disks">
                   <HardDrive className="h-3 w-3" />
                   {t("{n} дисков", { n: state.stats.disks })}
