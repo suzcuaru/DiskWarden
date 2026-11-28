@@ -839,5 +839,6 @@
   "Сброс данных": "Data reset",
   "Поведение": "Behavior",
   "Уведомления": "Notifications",
-  "Событие": "Event"
+  "Событие": "Event",
+  "Создать правило очистки для этого диска": "Create a cleanup rule for this disk"
 }

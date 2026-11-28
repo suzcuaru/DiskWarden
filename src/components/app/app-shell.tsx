@@ -63,6 +63,7 @@ export function AppShell() {
   const [state, setState] = useState<StateDTO | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
   const [section, setSection] = useState<SectionId>("overview");
+  const [createRuleDiskId, setCreateRuleDiskId] = useState<string | null>(null);
   const [selectedDiskId, setSelectedDiskId] = useState<string | null>(null);
   const [cleaning, setCleaning] = useState(false);
   const mainRef = useRef<HTMLElement>(null);
@@ -214,6 +215,10 @@ export function AppShell() {
   }, []);
 
   // вкладка диска → очистка с предвыбранным диском
+  const createRuleFor = useCallback((diskId: string) => {
+    setCreateRuleDiskId(diskId);
+    navigate("rules");
+  }, [navigate]);
   const openCleanupFor = useCallback((diskId: string) => {
     setSelectedDiskId(diskId);
     setSection("cleanup");
@@ -401,11 +406,12 @@ export function AppShell() {
                   diskId={selectedDiskId}
                   onBack={() => navigate("overview")}
                   onOpenCleanup={openCleanupFor}
+                  onCreateRule={createRuleFor}
                   refresh={refresh}
                 />
               )}
               {section === "cleanup" && <CleanupSection state={state} refresh={refresh} selectedDiskId={selectedDiskId} />}
-              {section === "rules" && <RulesSection state={state} refresh={refresh} />}
+              {section === "rules" && <RulesSection state={state} refresh={refresh} createDiskId={createRuleDiskId} onConsumedCreate={() => setCreateRuleDiskId(null)} />}
               {section === "archive" && <ArchiveSection state={state} refresh={refresh} />}
               {section === "index" && <IndexSection refresh={refresh} />}
               {section === "logs" && <LogsSection state={state} refresh={refresh} />}

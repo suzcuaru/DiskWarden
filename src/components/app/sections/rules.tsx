@@ -91,9 +91,12 @@ const emptyDraft: RuleDraft = {
 interface RulesSectionProps {
   state: StateDTO;
   refresh: () => Promise<void>;
+  /** диск, переданный с карточки диска: открыть диалог создания с ним */
+  createDiskId?: string | null;
+  onConsumedCreate?: () => void;
 }
 
-export function RulesSection({ state, refresh }: RulesSectionProps) {
+export function RulesSection({ state, refresh, createDiskId, onConsumedCreate }: RulesSectionProps) {
   const [rules, setRules] = useState<CleanupRuleDTO[] | null>(null);
   const [view, setView] = useState<RulesView>("cards");
   useEffect(() => setView(loadView()), []);
@@ -108,6 +111,16 @@ export function RulesSection({ state, refresh }: RulesSectionProps) {
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editing, setEditing] = useState<CleanupRuleDTO | null>(null);
   const [draft, setDraft] = useState<RuleDraft>(emptyDraft);
+
+  // «Создать правило» с карточки диска: открыть диалог сразу с этим диском
+  useEffect(() => {
+    if (createDiskId) {
+      setEditing(null);
+      setDraft({ ...emptyDraft, diskId: createDiskId });
+      setDialogOpen(true);
+      onConsumedCreate?.();
+    }
+  }, [createDiskId]);
   const [saving, setSaving] = useState(false);
   /** открыт ли нативный диалог выбора папки (кнопка «Обзор» у поля «Папка») */
   const [pickingPath, setPickingPath] = useState(false);

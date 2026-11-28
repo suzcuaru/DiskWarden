@@ -3,7 +3,7 @@
 import { t, plural, numberLocale, lazy } from "@/lib/i18n";
 
 import { useCallback, useEffect, useId, useMemo, useState } from "react";
-import { Activity, AlertTriangle, ArrowLeft, Brush, Clock, Database, HardDrive, Play, Signal, Thermometer } from "lucide-react";
+import { Activity, AlertTriangle, ArrowLeft, Brush, Clock, Database, HardDrive, Play, Plus, Signal, Thermometer } from "lucide-react";
 import { toast } from "@/hooks/use-toast";
 import { ruleRunToast } from "@/lib/toasts";
 import { Button } from "@/components/ui/button";
@@ -23,6 +23,7 @@ interface DiskSectionProps {
   diskId: string;
   onBack: () => void;
   onOpenCleanup: (diskId: string) => void;
+  onCreateRule: (diskId: string) => void;
   refresh: () => Promise<void>;
 }
 
@@ -33,7 +34,7 @@ type DiskTab = "overview" | "history";
  * Вкладка конкретного диска: открывается по клику на карточку в обзоре.
  * Ресурс носителя → история занятости → сведения → SMART → правила диска.
  */
-export function DiskSection({ state, diskId, onBack, onOpenCleanup, refresh }: DiskSectionProps) {
+export function DiskSection({ state, diskId, onBack, onOpenCleanup, onCreateRule, refresh }: DiskSectionProps) {
   const [range, setRange] = useState<Range>("day");
   const [details, setDetails] = useState<DiskDetailsDTO | null>(null);
   const [notFound, setNotFound] = useState(false);
@@ -166,6 +167,9 @@ export function DiskSection({ state, diskId, onBack, onOpenCleanup, refresh }: D
               <Button id="btn-disk-cleanup" size="sm" onClick={() => onOpenCleanup(disk.id)} className="gap-1.5">
                 <Brush className="h-3.5 w-3.5" />
                 {t("Очистить мусор")}</Button>
+              <Button id="btn-disk-create-rule" size="sm" onClick={() => onCreateRule(disk.id)} className="gap-1.5" title={t("Создать правило очистки для этого диска")}>
+                <Plus className="h-3.5 w-3.5" />
+                {t("Создать правило")}</Button>
             </div>
           </div>
 
