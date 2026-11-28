@@ -76,8 +76,10 @@ export function CustomTooltip({ id, content, children, className, side = "top", 
   const show = () => {
     const trig = triggerRef.current;
     if (!trig) return;
-    // не открывать поверх открытых оверлеев/модалок
-    if (document.querySelector('[data-overlay="true"]')) return;
+    // не открывать поверх открытых оверлеев/модалок — но подсказки ВНУТРИ
+    // самого оверлея (диалога) разрешены: их триггеры лежат в его дереве
+    const overlay = document.querySelector('[data-overlay="true"]');
+    if (overlay && !overlay.contains(trig)) return;
     // не открывать, если триггер разворачивает открытую панель (aria-expanded)
     const btn = trig.closest("button[aria-expanded]");
     if (btn && btn.getAttribute("aria-expanded") === "true") return;
