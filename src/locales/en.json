@@ -827,5 +827,7 @@
   "Часы и минуты в 24-часовом формате": "Hours and minutes in 24-hour format",
   "Укажите время запуска": "Set the start time",
   "Часы": "Hours",
-  "Минуты": "Minutes"
+  "Минуты": "Minutes",
+  "Выбрать папку": "Pick a folder",
+  "Выбрать папку в проводнике": "Pick a folder in Explorer"
 }

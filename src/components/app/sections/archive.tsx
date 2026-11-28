@@ -3,14 +3,14 @@
 import { t, plural } from "@/lib/i18n";
 
 import { useCallback, useEffect, useState } from "react";
-import { ArrowRight, Check, Copy, Download, Eye, FileText, FolderTree, Pencil, Play, Plus, Trash2 } from "lucide-react";
+import { ArrowRight, Check, Copy, Download, Eye, FileText, FolderOpen, FolderTree, Pencil, Play, Plus, Trash2 } from "lucide-react";
 import { toast } from "@/hooks/use-toast";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { cn } from "@/lib/utils";
 import { fmtAgo, fmtBytes, monthNameRu } from "@/lib/format";
-import { fetchJson } from "@/lib/client-api";
+import { fetchJson, pickFolder } from "@/lib/client-api";
 import { ARCHIVE_TYPE_PRESETS } from "@/lib/presets";
 import { Badge, ConfirmOverlay, Dialog, EmptyState, FormField, LoadingRows, PageHeader, Panel, Spinner, StatTile, SwitchRow } from "../ui-kit";
 import { CustomMultiSelect } from "../custom-tooltip";
@@ -57,6 +57,8 @@ export function ArchiveSection({ state, refresh }: ArchiveSectionProps) {
   const [preview, setPreview] = useState<ArchivePreviewDTO | null>(null);
   const [previewTab, setPreviewTab] = useState<PreviewTab>("global");
   const [copied, setCopied] = useState(false);
+  /** какое поле пути ждёт нативный диалог выбора папки: source | target */
+  const [pickingField, setPickingField] = useState<"source" | "target" | null>(null);
 
   const [runResult, setRunResult] = useState<{ ruleName: string; result: ArchiveRunResultDTO } | null>(null);
 
@@ -470,10 +472,20 @@ export function ArchiveSection({ state, refresh }: ArchiveSectionProps) {
             <Input id="archive-name-input" value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} placeholder={t("Архив загрузок → NAS")} />
           </FormField>
           <FormField label={t("Источник")} hint={t("Папка, из которой перемещаются файлы")} hintId="archive-source-hint" htmlFor="archive-source-input">
-            <Input id="archive-source-input" value={draft.sourcePath} onChange={(e) => setDraft({ ...draft, sourcePath: e.target.value })} placeholder="\\NAS-HOME\Media\Downloads" className="font-mono text-xs" />
+            <div className="flex items-center gap-2">
+              <Input id="archive-source-input" value={draft.sourcePath} onChange={(e) => setDraft({ ...draft, sourcePath: e.target.value })} placeholder="\\NAS-HOME\Media\Downloads" className="font-mono text-xs" />
+              <Button id="archive-source-browse" variant="outline" size="icon" disabled={pickingField !== null} title={t("Выбрать папку в проводнике")} aria-label={t("Выбрать папку")} onClick={async () => { setPickingField("source"); try { const picked = await pickFolder(); if (picked) setDraft((d) => ({ ...d, sourcePath: picked })); } finally { setPickingField(null); } }}>
+                {pickingField === "source" ? <Spinner className="h-4 w-4" /> : <FolderOpen className="h-4 w-4" />}
+              </Button>
+            </div>
           </FormField>
           <FormField label={t("Приёмник")} hint={t("Корень архива; внутри создаются Год\\Месяц\\День + index.MD")} hintId="archive-target-hint" htmlFor="archive-target-input">
-            <Input id="archive-target-input" value={draft.targetPath} onChange={(e) => setDraft({ ...draft, targetPath: e.target.value })} placeholder="\\NAS-HOME\Archive" className="font-mono text-xs" />
+            <div className="flex items-center gap-2">
+              <Input id="archive-target-input" value={draft.targetPath} onChange={(e) => setDraft({ ...draft, targetPath: e.target.value })} placeholder="\\NAS-HOME\Archive" className="font-mono text-xs" />
+              <Button id="archive-target-browse" variant="outline" size="icon" disabled={pickingField !== null} title={t("Выбрать папку в проводнике")} aria-label={t("Выбрать папку")} onClick={async () => { setPickingField("target"); try { const picked = await pickFolder(); if (picked) setDraft((d) => ({ ...d, targetPath: picked })); } finally { setPickingField(null); } }}>
+                {pickingField === "target" ? <Spinner className="h-4 w-4" /> : <FolderOpen className="h-4 w-4" />}
+              </Button>
+            </div>
           </FormField>
           <FormField label={t("Типы файлов")} hint={t("Какие файлы архивировать, например *.zip; * — все")} hintId="archive-types-hint">
             <CustomMultiSelect id="archive-types-multiselect" value={draft.fileTypes} onChange={(v) => setDraft({ ...draft, fileTypes: v })} presets={ARCHIVE_TYPE_PRESETS} />

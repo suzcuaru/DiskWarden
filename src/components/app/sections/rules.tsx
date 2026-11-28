@@ -3,14 +3,14 @@
 import { t } from "@/lib/i18n";
 
 import { useCallback, useEffect, useState } from "react";
-import { Clock, Copy, HardDriveDownload, Network, Pencil, Play, Plus, Trash2 } from "lucide-react";
+import { Clock, Copy, FolderOpen, HardDriveDownload, Network, Pencil, Play, Plus, Trash2 } from "lucide-react";
 import { toast } from "@/hooks/use-toast";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { cn } from "@/lib/utils";
 import { fmtAgo, fmtBytes, fmtDateTime, fmtIn } from "@/lib/format";
-import { fetchJson } from "@/lib/client-api";
+import { fetchJson, pickFolder } from "@/lib/client-api";
 import { TYPE_PRESETS } from "@/lib/presets";
 import { ruleRunToast } from "@/lib/toasts";
 import { CustomMultiSelect } from "../custom-tooltip";
@@ -109,6 +109,8 @@ export function RulesSection({ state, refresh }: RulesSectionProps) {
   const [editing, setEditing] = useState<CleanupRuleDTO | null>(null);
   const [draft, setDraft] = useState<RuleDraft>(emptyDraft);
   const [saving, setSaving] = useState(false);
+  /** открыт ли нативный диалог выбора папки (кнопка «Обзор» у поля «Папка») */
+  const [pickingPath, setPickingPath] = useState(false);
   const [runningId, setRunningId] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<CleanupRuleDTO | null>(null);
   const [junkDefs, setJunkDefs] = useState<JunkCategoryDef[]>([]);
@@ -450,7 +452,12 @@ export function RulesSection({ state, refresh }: RulesSectionProps) {
               </FormField>
 
               <FormField id="rule-path" label={t("Папка")} hint={t("Какая папка очищается. Для сетевых ресурсов используйте UNC-путь, например \\\\NAS-HOME\\Media\\Downloads")} hintId="rule-path-hint" htmlFor="rule-path-input">
-                <Input id="rule-path-input" value={draft.path} onChange={(e) => setDraft({ ...draft, path: e.target.value })} placeholder={t("\\\\NAS-HOME\\Media\\Downloads или C:\\Temp")} className="font-mono text-xs" />
+                <div className="flex items-center gap-2">
+                  <Input id="rule-path-input" value={draft.path} onChange={(e) => setDraft({ ...draft, path: e.target.value })} placeholder={t("\\\\NAS-HOME\\Media\\Downloads или C:\\Temp")} className="font-mono text-xs" />
+                  <Button id="rule-path-browse" variant="outline" size="icon" disabled={pickingPath} title={t("Выбрать папку в проводнике")} aria-label={t("Выбрать папку")} onClick={async () => { setPickingPath(true); try { const picked = await pickFolder(); if (picked) setDraft({ ...draft, path: picked }); } finally { setPickingPath(false); } }}>
+                    {pickingPath ? <Spinner className="h-4 w-4" /> : <FolderOpen className="h-4 w-4" />}
+                  </Button>
+                </div>
               </FormField>
 
               <FormField id="rule-types" label={t("Типы файлов")} hint={t("Шаблоны вида *.zip. Пусто или * — удаляются все файлы в папке")} hintId="rule-types-hint">

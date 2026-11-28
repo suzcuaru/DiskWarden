@@ -1596,6 +1596,17 @@ async fn api_index_reveal(body: Option<Json<Value>>) -> Response {
     Json(json!({ "ok": true })).into_response()
 }
 
+/// Нативный диалог выбора папки (кнопка «Обзор» у полей пути правил/архива).
+/// Диалог блокирующий — выполняется в отдельном потоке, чтобы не замирал
+/// async-рантайм; запрос живёт, пока пользователь не выберет папку или не закроет окно.
+async fn api_pick_folder() -> Response {
+    let picked = tokio::task::spawn_blocking(|| rfd::FileDialog::new().pick_folder())
+        .await
+        .unwrap_or(None)
+        .map(|p| p.display().to_string());
+    Json(json!({ "path": picked })).into_response()
+}
+
 async fn api_index_search(State(st): State<SharedState>, Query(q): Query<HashMap<String, String>>) -> Response {
     let query = q.get("q").cloned().unwrap_or_default().trim().to_string();
     let disk_id = q.get("diskId").cloned().unwrap_or_default();
@@ -1921,6 +1932,7 @@ pub fn router(state: SharedState) -> Router {
         .route("/index", get(api_index_get))
         .route("/index/search", get(api_index_search))
         .route("/index/reveal", post(api_index_reveal))
+        .route("/pick-folder", post(api_pick_folder))
         .route("/index/{disk_id}", put(api_index_put))
         .route("/index/{disk_id}/scan", post(api_index_scan))
         .route("/logs", get(api_logs_get).delete(api_logs_delete))
