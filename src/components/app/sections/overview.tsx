@@ -287,6 +287,9 @@ function ListRow({ disk, onOpen }: { disk: DiskDTO; onOpen: () => void }) {
   const alert = diskAlertLevel(disk);
   const usageTone = toneText[usageLevel(disk.usagePercent)];
   const usageFill = toneFill[usageLevel(disk.usagePercent)];
+  const life = disk.driveLife;
+  const lifePct = life?.lifeLeftPercent ?? null;
+  const lifeTone = lifePct === null ? "" : toneText[lifeLevel(lifePct)];
   return (
     <div
       id={`disk-card-${disk.code}`}
@@ -296,38 +299,79 @@ function ListRow({ disk, onOpen }: { disk: DiskDTO; onOpen: () => void }) {
         "group cursor-pointer rounded-xl border border-border bg-card px-4 py-3 shadow-card",
         cardHover(alert),
         alertOutline(alert),
-        // выровненные колонки: иконка | имя/модель | полоса | % | метрики | кнопка;
-        // % и метрики — фиксированной ширины, чтобы полоса-1fr не сдвигала их между строками
-        "flex flex-col gap-y-2.5 sm:grid sm:grid-cols-[1.25rem_minmax(9rem,14rem)_minmax(10rem,1fr)_4rem_17rem_auto] sm:items-center sm:gap-x-4",
+        // горизонтальные колонки как в мокапе: иконка | имя/модель | бар занятости |
+        // крупный % | температура | ресурс | Здоров | Открыть
+        "flex flex-wrap items-center gap-x-4 gap-y-2",
       )}
       onClick={onOpen}
     >
-      <DiskIcon kind={disk.kind} className={iconTone(alert)} />
-      <div className="min-w-0">
+      <DiskIcon kind={disk.kind} className={cn("h-5 w-5 shrink-0", iconTone(alert))} />
+
+      {/* имя + «Системный», под ними модель */}
+      <div className="w-44 min-w-0">
         <div className="flex items-center gap-1.5">
           <span className="truncate text-[15px] font-semibold" title={disk.name}>{disk.name}</span>
-          {disk.isSystem && <span className="shrink-0 whitespace-nowrap text-sm font-medium text-muted-foreground">{t("Системный")}</span>}
+          {disk.isSystem && <span className="shrink-0 whitespace-nowrap text-xs font-medium text-muted-foreground">{t("Системный")}</span>}
         </div>
         <div className="truncate text-xs text-muted-foreground" title={disk.model}>{disk.model}</div>
       </div>
-      <div className="min-w-0">
+
+      {/* занятость: бар, под ним занято/свободно в две мини-колонки */}
+      <div className="w-44 shrink-0">
         <ProgressBar value={disk.usagePercent} fillClassName={usageFill} ariaLabel={t("Занято {v1}%", { v1: (disk.usagePercent.toFixed(1)) })} />
-        <div className="mt-1 flex justify-between text-xs text-muted-foreground tabular-nums">
-          <span>{t("занято")}{" "}{fmtBytes(disk.usedBytes, 1)} {t("из")}{" "}{fmtBytes(disk.totalBytes, 0)}</span>
-          <span>{t("свободно")}{" "}{fmtBytes(disk.freeBytes, 1)}</span>
+        <div className="mt-1 flex gap-4 text-[11px] leading-tight text-muted-foreground tabular-nums">
+          <div>
+            <div>{t("занято")} {fmtBytes(disk.usedBytes, 1)} {t("из")}</div>
+            <div className="font-medium text-foreground/80">{fmtBytes(disk.totalBytes, 0)}</div>
+          </div>
+          <div>
+            <div>{t("свободно")}</div>
+            <div className="font-medium text-foreground/80">{fmtBytes(disk.freeBytes, 1)}</div>
+          </div>
         </div>
       </div>
-      {/* крупный процент: цифры центрируются в фиксированной коробке,
-          поэтому «3», «65» и «100» стоят по одному центру; % — частью числа,
-          тот же цвет (usageTone у родителя) и жирность, чуть мельче цифр */}
-      <div className={cn("flex w-16 items-center justify-end", usageTone)}>
-        <span className="w-12 text-center text-2xl font-bold leading-none tabular-nums">{disk.usagePercent.toFixed(0)}</span>
+
+      {/* крупный процент: цифры в фиксированной коробке, % частью числа */}
+      <div className={cn("flex w-14 shrink-0 items-center justify-end", usageTone)}>
+        <span className="w-10 text-center text-2xl font-bold leading-none tabular-nums">{disk.usagePercent.toFixed(0)}</span>
         <span className="ml-0.5 text-lg font-bold leading-none tabular-nums">%</span>
       </div>
-      {/* метрики столбиком: каждая на своей строке, левое выравнивание — читается аккуратнее */}
-      <div className="flex flex-col items-start gap-1 text-xs text-muted-foreground sm:w-[17rem]">
-        <MetaItems disk={disk} />
+
+      {/* температура */}
+      <div className="w-12 shrink-0">
+        {disk.temperatureC !== null ? (
+          <TemperatureBadge tempC={disk.temperatureC} />
+        ) : (
+          <span
+            className="inline-flex h-4 w-4 items-center justify-center"
+            title={disk.kind === "network" ? t("Температура сетевого носителя через SMB/NFS недоступна") : t("Драйвер не отдаёт температуру этого носителя")}
+          >
+            <span className="h-3 w-3 rounded-full border border-dashed border-border" />
+          </span>
+        )}
       </div>
+
+      {/* ресурс: подпись + мини-бар + проценты в одну строку */}
+      {lifePct !== null && (
+        <div
+          className="flex w-36 shrink-0 items-center gap-1.5"
+          title={t("Остаток ресурса носителя{v1}", { v1: life?.powerOnHours != null ? ` · ${t("наработка {v1} ч", { v1: life.powerOnHours.toLocaleString(numberLocale) })}` : "" })}
+        >
+          <span className="text-xs text-muted-foreground">{t("ресурс")}</span>
+          <ProgressBar className="w-14" size="h-1" value={lifePct} fillClassName={toneFill[lifeLevel(lifePct)]} ariaLabel={t("Остаток ресурса")} />
+          <span className={cn("text-xs font-semibold tabular-nums", lifeTone)}>{lifePct} %</span>
+        </div>
+      )}
+
+      <HealthBadge health={disk.health} />
+
+      {disk.kind === "network" && (
+        <span className="inline-flex items-center gap-1 text-xs text-muted-foreground tabular-nums">
+          <Signal className="h-3 w-3" />
+          {disk.latencyMs.toFixed(1)} {t("мс")}
+        </span>
+      )}
+
       <Button
         type="button"
         id={`btn-disk-open-${disk.code}`}
@@ -337,7 +381,7 @@ function ListRow({ disk, onOpen }: { disk: DiskDTO; onOpen: () => void }) {
         }}
         variant="outline"
         size="sm"
-        className="shrink-0 justify-self-end rounded-lg bg-muted/40 text-xs font-medium text-muted-foreground hover:border-success/40 hover:bg-success/10 hover:text-success"
+        className="ml-auto shrink-0 rounded-lg text-xs font-medium text-muted-foreground hover:border-success/40 hover:bg-success/10 hover:text-success"
         aria-label={t("Открыть вкладку диска {v1}", { v1: (disk.name) })}
       >
         {t("Открыть")}
