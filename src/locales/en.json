@@ -918,5 +918,9 @@
   "Обновление запущено": "Update started",
   "Установщик закроет программу, установит новую версию и запустит её — это занимает пару минут": "The installer will close the app, install the new version and launch it — this takes a couple of minutes",
   "нагрузка": "load",
-  "Скорость чтения и записи и нагрузка диска (% активного времени, как в диспетчере задач) в реальном времени; обновление раз в {v1} сек.": "Disk read/write speed and load (% active time, as in Task Manager) in real time; refresh every {v1} s."
+  "Скорость чтения и записи и нагрузка диска (% активного времени, как в диспетчере задач) в реальном времени; обновление раз в {v1} сек.": "Disk read/write speed and load (% active time, as in Task Manager) in real time; refresh every {v1} s.",
+  "Анализ остановлен": "Scan stopped",
+  "Показаны папки, которые успели обработать": "Showing the folders that were processed in time",
+  "Отменить": "Cancel",
+  "Прогресс анализа": "Scan progress"
 }

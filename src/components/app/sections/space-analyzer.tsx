@@ -1,9 +1,9 @@
 "use client";
 
-import { t, numberLocale } from "@/lib/i18n";
+import { t, numberLocale, plural } from "@/lib/i18n";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { ChevronDown, ChevronRight, FileText, Folder, FolderOpen, PieChart, RefreshCw, Trash2 } from "lucide-react";
+import { ChevronDown, ChevronRight, FileText, Folder, FolderOpen, PieChart, RefreshCw, Square, Trash2 } from "lucide-react";
 import { toast } from "@/hooks/use-toast";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
@@ -27,6 +27,19 @@ interface SpaceScanDTO {
   freeBytes: number;
   durationMs: number;
   scannedAt: number;
+  /** скан остановлен кнопкой «Отменить» — результат частичный */
+  cancelled?: boolean;
+}
+
+/** Живой прогресс анализа: опрашивается, пока POST /space/scan выполняется. */
+interface SpaceProgressDTO {
+  files: number;
+  bytes: number;
+  usedBytes: number;
+  percent: number;
+  path: string;
+  done: boolean;
+  cancelled: boolean;
 }
 
 interface SpaceEntry {
@@ -75,6 +88,8 @@ export function SpaceAnalyzerDialog({ disk, open, onOpenChange }: { disk: DiskDT
   const [lastIdx, setLastIdx] = useState<number | null>(null);
   const [confirm, setConfirm] = useState<"recycle" | "permanent" | null>(null);
   const [deleting, setDeleting] = useState(false);
+  /** живой прогресс скана (проценты по байтам относительно занятого объёма) */
+  const [prog, setProg] = useState<SpaceProgressDTO | null>(null);
 
   const runScan = useCallback(
     async (refresh: boolean) => {
@@ -92,6 +107,9 @@ export function SpaceAnalyzerDialog({ disk, open, onOpenChange }: { disk: DiskDT
           setFilesByDir(new Map());
           setSel(new Set());
           setLastIdx(null);
+          if (data.cancelled) {
+            toast({ title: t("Анализ остановлен"), description: t("Показаны папки, которые успели обработать") });
+          }
         } else {
           setErr(data && "error" in data ? String((data as { error?: string }).error) : t("Не удалось проанализировать диск"));
         }
@@ -101,6 +119,30 @@ export function SpaceAnalyzerDialog({ disk, open, onOpenChange }: { disk: DiskDT
     },
     [disk.id, disk.target],
   );
+
+  // опрос прогресса, пока идёт скан
+  useEffect(() => {
+    if (!scanning) {
+      setProg(null);
+      return;
+    }
+    let alive = true;
+    const tick = async () => {
+      const d = await fetchJson<SpaceProgressDTO>(`/api/space/progress?diskId=${encodeURIComponent(disk.id)}`);
+      if (alive && d && !("done" in d && d.done)) setProg(d);
+    };
+    void tick();
+    const iv = setInterval(() => void tick(), 300);
+    return () => {
+      alive = false;
+      clearInterval(iv);
+    };
+  }, [scanning, disk.id]);
+
+  /** Отменить анализ: ядро остановит обход и вернёт частичный результат. */
+  const cancelScan = async () => {
+    await fetchJson("/api/space/cancel", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ diskId: disk.id }) });
+  };
 
   useEffect(() => {
     if (open) void runScan(false);
@@ -318,6 +360,22 @@ export function SpaceAnalyzerDialog({ disk, open, onOpenChange }: { disk: DiskDT
           <div className="flex flex-col items-center gap-3 py-10" data-testid="space-scan-progress">
             <Spinner className="h-6 w-6 text-info" />
             <div className="text-sm font-medium">{t("Анализируем структуру диска…")}</div>
+            {/* прогресс по байтам относительно занятого объёма тома */}
+            <div className="w-full max-w-sm space-y-1.5" id="space-scan-progressbar">
+              <ProgressBar value={prog?.percent ?? 0} tone="info" ariaLabel={t("Прогресс анализа")} testId="space-scan-bar" />
+              <div className="flex items-center justify-between text-[11px] text-muted-foreground tabular-nums">
+                <span data-testid="space-scan-percent">{Math.round(prog?.percent ?? 0)}%</span>
+                <span>
+                  {(prog?.files ?? 0).toLocaleString(numberLocale)}{" "}{plural(prog?.files ?? 0, "файл", "файла", "файлов")}{" "}·{" "}{fmtBytes(prog?.bytes ?? 0)}
+                </span>
+              </div>
+              <div className="truncate text-center font-mono text-[10px] text-muted-foreground/70" title={prog?.path}>
+                {prog?.path || disk.target}
+              </div>
+            </div>
+            <Button id="btn-space-scan-cancel" variant="outline" size="sm" className="gap-1.5" onClick={() => void cancelScan()}>
+              <Square className="h-3 w-3" />
+              {t("Отменить")}</Button>
             <div className="text-[11px] text-muted-foreground">{t("Обход всех папок тома — как индексация, может занять до минуты.")}</div>
           </div>
         )}

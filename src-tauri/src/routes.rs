@@ -1772,6 +1772,31 @@ async fn api_space_scan(State(_st): State<SharedState>, body: Option<Json<Value>
     Json(serde_json::to_value(&scan).unwrap_or(json!({}))).into_response()
 }
 
+/// Живой прогресс анализа тома (опрос ~300 мс, пока POST /space/scan выполняется).
+async fn api_space_progress(Query(q): Query<HashMap<String, String>>) -> Response {
+    let disk_id = q.get("diskId").cloned().unwrap_or_default();
+    let disks = crate::disks::enumerate();
+    let Some(disk) = disks.iter().find(|d| d.id == disk_id || d.code == disk_id) else {
+        return not_found("Диск не найден");
+    };
+    match ops::space_progress_get(&disk.target) {
+        Some(p) => Json(serde_json::to_value(&p).unwrap_or(json!({}))).into_response(),
+        None => Json(json!({ "done": true })).into_response(),
+    }
+}
+
+/// Отменить идущий анализ тома: обход останавливается, вернётся частичный результат.
+async fn api_space_cancel(body: Option<Json<Value>>) -> Response {
+    let Json(body) = body.unwrap_or(Json(json!({})));
+    let disk_id = body.get("diskId").and_then(|v| v.as_str()).unwrap_or_default();
+    let disks = crate::disks::enumerate();
+    let Some(disk) = disks.iter().find(|d| d.id == disk_id || d.code == disk_id) else {
+        return not_found("Диск не найден");
+    };
+    ops::space_cancel(&disk.target);
+    Json(json!({ "ok": true })).into_response()
+}
+
 /// Дети папки: подпапки из кэша анализа + файлы (лениво, одним уровнем).
 async fn api_space_list(Query(q): Query<HashMap<String, String>>) -> Response {
     let disk_id = q.get("diskId").cloned().unwrap_or_default();
@@ -2199,6 +2224,8 @@ pub fn router(state: SharedState) -> Router {
         .route("/open-url", post(api_open_url))
         .route("/update/install", post(api_update_install))
         .route("/space/scan", post(api_space_scan))
+        .route("/space/progress", get(api_space_progress))
+        .route("/space/cancel", post(api_space_cancel))
         .route("/space/list", get(api_space_list))
         .route("/space/delete", post(api_space_delete))
         .route("/index/{disk_id}", put(api_index_put))
