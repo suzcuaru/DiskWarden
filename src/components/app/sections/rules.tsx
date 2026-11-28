@@ -379,7 +379,7 @@ export function RulesSection({ state, refresh, createDiskId, onConsumedCreate }:
         closeId="btn-rule-dialog-close"
         title={editing ? t("Редактирование правила") : t("Новое правило очистки")}
         description={t("Несколько правил могут работать с одним диском одновременно")}
-        size="md"
+        size="xl"
         busy={saving}
         footer={
           <div className="flex justify-end gap-2">
@@ -392,129 +392,139 @@ export function RulesSection({ state, refresh, createDiskId, onConsumedCreate }:
           </div>
         }
       >
-        <div className="space-y-4">
-          <FormField id="rule-name" label={t("Название")} hint={t("Как вы будете узнавать правило в списке")} hintId="rule-name-hint" htmlFor="rule-name-input">
-            <Input id="rule-name-input" value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} placeholder={t("Очистка загрузок NAS")} />
-          </FormField>
-
-          <FormField id="rule-kind" label={t("Что делает правило")} hint={t("Очистить мусор по категориям, удалить файлы в папке или составить отчёт о дубликатах")} hintId="rule-kind-hint">
-            <div className="grid gap-2 sm:grid-cols-3" id="rule-kind-options">
-              {RULE_KINDS.map((k) => {
-                const on = draft.kind === k.value;
-                return (
-                  <button
-                    key={k.value}
-                    type="button"
-                    id={`rule-kind-${k.value}`}
-                    aria-pressed={on}
-                    onClick={() => setDraft({ ...draft, kind: k.value })}
-                    className={cn(
-                      "rounded-lg border p-2.5 text-left transition-colors",
-                      on ? "border-success/50 bg-success/10" : "border-border bg-muted/30 hover:bg-accent"
-                    )}
-                  >
-                    <div className="text-xs font-semibold">{t(k.label)}</div>
-                    <div className="mt-0.5 text-[11px] text-muted-foreground">{t(k.hint)}</div>
-                  </button>
-                );
-              })}
-            </div>
-          </FormField>
-
-          {draft.kind !== "files" && (
-            <FormField id="rule-disks" label={t("Диски")} hint={t("Отметьте диски — или все локальные. Для мусора и дубликатов можно добавить сетевые ресурсы")} hintId="rule-disks-hint">
-              <DiskPicker
-                id="rule-disks-picker"
-                label={draft.kind === "junk" ? t("Диски для очистки") : t("Диски для поиска дубликатов")}
-                disks={state.disks}
-                value={draft.diskIds}
-                onChange={(v) => setDraft({ ...draft, diskIds: v })}
-              />
+        {/* две колонки: слева «что чистим», справа «когда запускается» — влезает без прокрутки */}
+        <div className="grid gap-x-6 gap-y-4 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]" id="rule-form-grid">
+          {/* левая колонка: название, тип и цели правила */}
+          <div className="min-w-0 space-y-4" id="rule-col-content">
+            <FormField id="rule-name" label={t("Название")} hint={t("Как вы будете узнавать правило в списке")} hintId="rule-name-hint" htmlFor="rule-name-input">
+              <Input id="rule-name-input" value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} placeholder={t("Очистка загрузок NAS")} />
             </FormField>
-          )}
 
-          {draft.kind === "junk" && (
-            <FormField id="rule-junk-cats" label={t("Категории мусора")} hint={t("Отметьте, что удалять. Если ничего не отмечено — безопасный набор: временные файлы, кэши и старые загрузки, без корзины")} hintId="rule-junk-cats-hint">
-              <div className="grid gap-1.5 sm:grid-cols-2" id="rule-junk-cats-list">
-                {junkDefs.filter((c) => !c.networkOnly && c.id !== "recycle-bin").map((c) => (
-                  <label key={c.id} className="flex cursor-pointer items-start gap-2 rounded-md border border-border bg-muted/30 px-2 py-1.5 text-xs hover:bg-accent/40">
-                    <Checkbox
-                      id={`rule-junk-check-${c.id}`}
-                      checked={draft.junkCategories.includes(c.id)}
-                      onCheckedChange={(v) => setDraft({ ...draft, junkCategories: v === true ? [...draft.junkCategories, c.id] : draft.junkCategories.filter((x) => x !== c.id) })}
-                      className="mt-0.5"
-                    />
-                    <span className="min-w-0">
-                      <span className="block font-medium">{t(c.label)}</span>
-                      <span className="block truncate font-mono text-[10px] text-muted-foreground">{c.path}</span>
-                    </span>
-                  </label>
-                ))}
+            <FormField id="rule-kind" label={t("Что делает правило")} hint={t("Очистить мусор по категориям, удалить файлы в папке или составить отчёт о дубликатах")} hintId="rule-kind-hint">
+              <div className="grid gap-2 sm:grid-cols-3" id="rule-kind-options">
+                {RULE_KINDS.map((k) => {
+                  const on = draft.kind === k.value;
+                  return (
+                    <button
+                      key={k.value}
+                      type="button"
+                      id={`rule-kind-${k.value}`}
+                      aria-pressed={on}
+                      onClick={() => setDraft({ ...draft, kind: k.value })}
+                      className={cn(
+                        "rounded-lg border p-2.5 text-left transition-colors",
+                        on ? "border-success/50 bg-success/10" : "border-border bg-muted/30 hover:bg-accent"
+                      )}
+                    >
+                      <div className="text-xs font-semibold">{t(k.label)}</div>
+                      <div className="mt-0.5 text-[11px] text-muted-foreground">{t(k.hint)}</div>
+                    </button>
+                  );
+                })}
               </div>
             </FormField>
-          )}
 
-          {draft.kind === "files" && (
-            <>
-              <FormField id="rule-disk" label={t("Диск")} hint={t("«Все диски» — правило применяется к каждому тому")} hintId="rule-disk-hint">
-                <CustomSelect id="rule-disk-select" value={draft.diskId} onChange={(v) => setDraft({ ...draft, diskId: v })} options={diskOptions} ariaLabel={t("Диск правила")} />
+            {draft.kind !== "files" && (
+              <FormField id="rule-disks" label={t("Диски")} hint={t("Отметьте диски — или все локальные. Для мусора и дубликатов можно добавить сетевые ресурсы")} hintId="rule-disks-hint">
+                <DiskPicker
+                  id="rule-disks-picker"
+                  label={draft.kind === "junk" ? t("Диски для очистки") : t("Диски для поиска дубликатов")}
+                  disks={state.disks}
+                  value={draft.diskIds}
+                  onChange={(v) => setDraft({ ...draft, diskIds: v })}
+                />
               </FormField>
+            )}
 
-              <FormField id="rule-path" label={t("Папка")} hint={t("Какая папка очищается. Для сетевых ресурсов используйте UNC-путь, например \\\\NAS-HOME\\Media\\Downloads")} hintId="rule-path-hint" htmlFor="rule-path-input">
-                <div className="flex items-center gap-2">
-                  <Input id="rule-path-input" value={draft.path} onChange={(e) => setDraft({ ...draft, path: e.target.value })} placeholder={t("\\\\NAS-HOME\\Media\\Downloads или C:\\Temp")} className="font-mono text-xs" />
-                  <Button id="rule-path-browse" variant="outline" size="icon" disabled={pickingPath} title={t("Выбрать папку в проводнике")} aria-label={t("Выбрать папку")} onClick={async () => { setPickingPath(true); try { const picked = await pickFolder(); if (picked) setDraft({ ...draft, path: picked }); } finally { setPickingPath(false); } }}>
-                    {pickingPath ? <Spinner className="h-4 w-4" /> : <FolderOpen className="h-4 w-4" />}
-                  </Button>
+            {draft.kind === "junk" && (
+              <FormField id="rule-junk-cats" label={t("Категории мусора")} hint={t("Отметьте, что удалять. Если ничего не отмечено — безопасный набор: временные файлы, кэши и старые загрузки, без корзины")} hintId="rule-junk-cats-hint">
+                <div className="grid gap-1.5 sm:grid-cols-2" id="rule-junk-cats-list">
+                  {junkDefs.filter((c) => !c.networkOnly && c.id !== "recycle-bin").map((c) => (
+                    <label key={c.id} className="flex cursor-pointer items-start gap-2 rounded-md border border-border bg-muted/30 px-2 py-1.5 text-xs hover:bg-accent/40">
+                      <Checkbox
+                        id={`rule-junk-check-${c.id}`}
+                        checked={draft.junkCategories.includes(c.id)}
+                        onCheckedChange={(v) => setDraft({ ...draft, junkCategories: v === true ? [...draft.junkCategories, c.id] : draft.junkCategories.filter((x) => x !== c.id) })}
+                        className="mt-0.5"
+                      />
+                      <span className="min-w-0">
+                        <span className="block font-medium">{t(c.label)}</span>
+                        <span className="block truncate font-mono text-[10px] text-muted-foreground">{c.path}</span>
+                      </span>
+                    </label>
+                  ))}
                 </div>
               </FormField>
+            )}
 
-              <FormField id="rule-types" label={t("Типы файлов")} hint={t("Шаблоны вида *.zip. Пусто или * — удаляются все файлы в папке")} hintId="rule-types-hint">
-                <CustomMultiSelect id="rule-types-multiselect" value={draft.fileTypes} onChange={(v) => setDraft({ ...draft, fileTypes: v })} presets={TYPE_PRESETS} />
-              </FormField>
-
-              <FormField id="rule-age" label={t("Возраст файлов")} hint={t("Удалять только файлы старше указанного числа дней; пусто — без ограничения по возрасту")} hintId="rule-age-hint" htmlFor="rule-age-input">
-                <Input id="rule-age-input" type="number" min={0} value={draft.olderThanDays} onChange={(e) => setDraft({ ...draft, olderThanDays: e.target.value })} placeholder={t("например 15")} />
-              </FormField>
-            </>
-          )}
-
-          <FormField id="rule-trigger" label={t("Условие срабатывания")} hint={t("Когда правило запускается: по расписанию или при выходе диска за порог")} hintId="rule-trigger-hint">
-            <CustomSelect id="rule-trigger-select" value={draft.triggerType} onChange={(v) => setDraft({ ...draft, triggerType: v as TriggerType })} options={triggerOptions} ariaLabel={t("Тип триггера")} />
-          </FormField>
-
-          {draft.triggerType === "schedule" && (
-            <SchedulePicker
-              idPrefix="rule"
-              value={{ intervalHours: draft.intervalHours, scheduleDays: draft.scheduleDays, scheduleTime: draft.scheduleTime, mode: draft.scheduleMode }}
-              onChange={(v) => setDraft({ ...draft, intervalHours: v.intervalHours, scheduleDays: v.scheduleDays, scheduleTime: v.scheduleTime, scheduleMode: v.mode })}
-              intervalLabel={t("Интервал запуска, ч")}
-              intervalHint={t("Как часто повторять очистку")}
-            />
-          )}
-          {draft.triggerType === "usage" && (
-            <FormField id="rule-usage" label={t("Запуск при занятости диска ≥, %")} hint={t("Правило сработает, когда занятое место превысит порог")} hintId="rule-usage-hint" htmlFor="rule-usage-input">
-              <Input id="rule-usage-input" type="number" min={1} max={99} value={draft.usagePercent} onChange={(e) => setDraft({ ...draft, usagePercent: e.target.value })} />
-            </FormField>
-          )}
-          {draft.triggerType === "freespace" && (
-            <FormField id="rule-freespace" label={t("Запуск при остатке <, МБ")} hint={t("Например 20480 МБ = 20 ГБ")} hintId="rule-freespace-hint" htmlFor="rule-freespace-input">
-              <Input id="rule-freespace-input" type="number" min={1} value={draft.freeSpaceMb} onChange={(e) => setDraft({ ...draft, freeSpaceMb: e.target.value })} />
-            </FormField>
-          )}
-          {draft.triggerType === "manual" && (
-            <div className="rounded-lg border border-dashed border-border bg-muted/30 px-3 py-2 text-xs text-muted-foreground" id="rule-manual-hint">
-              {t("Правило будет запускаться только вручную — кнопкой «Запустить» в карточке.")}</div>
-          )}
-
-          <div className="space-y-3 pt-1" id="rule-flags">
             {draft.kind === "files" && (
               <>
-                <SwitchRow id="rule-subfolders" mutedLabel label={t("Включая вложенные папки")} checked={draft.includeSubfolders} onChange={(v) => setDraft({ ...draft, includeSubfolders: v })} />
-                <SwitchRow id="rule-empty-folders" mutedLabel label={t("Удалять пустые папки после очистки")} checked={draft.deleteEmptyFolders} onChange={(v) => setDraft({ ...draft, deleteEmptyFolders: v })} />
+                <FormField id="rule-path" label={t("Папка")} hint={t("Какая папка очищается. Для сетевых ресурсов используйте UNC-путь, например \\\\NAS-HOME\\Media\\Downloads")} hintId="rule-path-hint" htmlFor="rule-path-input">
+                  <div className="flex items-center gap-2">
+                    <Input id="rule-path-input" value={draft.path} onChange={(e) => setDraft({ ...draft, path: e.target.value })} placeholder={t("\\\\NAS-HOME\\Media\\Downloads или C:\\Temp")} className="font-mono text-xs" />
+                    <Button id="rule-path-browse" variant="outline" size="icon" disabled={pickingPath} title={t("Выбрать папку в проводнике")} aria-label={t("Выбрать папку")} onClick={async () => { setPickingPath(true); try { const picked = await pickFolder(); if (picked) setDraft({ ...draft, path: picked }); } finally { setPickingPath(false); } }}>
+                      {pickingPath ? <Spinner className="h-4 w-4" /> : <FolderOpen className="h-4 w-4" />}
+                    </Button>
+                  </div>
+                </FormField>
+
+                {/* диск и возраст рядом — экономим высоту */}
+                <div className="grid gap-4 sm:grid-cols-2" id="rule-disk-age">
+                  <FormField id="rule-disk" label={t("Диск")} hint={t("«Все диски» — правило применяется к каждому тому")} hintId="rule-disk-hint">
+                    <CustomSelect id="rule-disk-select" value={draft.diskId} onChange={(v) => setDraft({ ...draft, diskId: v })} options={diskOptions} ariaLabel={t("Диск правила")} />
+                  </FormField>
+
+                  <FormField id="rule-age" label={t("Возраст файлов, дней")} hint={t("Пусто — без ограничения по возрасту")} hintId="rule-age-hint" htmlFor="rule-age-input">
+                    <Input id="rule-age-input" type="number" min={0} value={draft.olderThanDays} onChange={(e) => setDraft({ ...draft, olderThanDays: e.target.value })} placeholder={t("например 15")} />
+                  </FormField>
+                </div>
+
+                <FormField id="rule-types" label={t("Типы файлов")} hint={t("Шаблоны вида *.zip. Пусто или * — удаляются все файлы в папке")} hintId="rule-types-hint">
+                  <CustomMultiSelect id="rule-types-multiselect" value={draft.fileTypes} onChange={(v) => setDraft({ ...draft, fileTypes: v })} presets={TYPE_PRESETS} />
+                </FormField>
               </>
             )}
-            <SwitchRow id="rule-enabled" mutedLabel label={t("Правило включено")} checked={draft.enabled} onChange={(v) => setDraft({ ...draft, enabled: v })} />
+          </div>
+
+          {/* правая колонка: условие, расписание и переключатели */}
+          <div className="min-w-0 space-y-4 lg:border-l lg:border-border lg:pl-6" id="rule-col-schedule">
+            <FormField id="rule-trigger" label={t("Условие срабатывания")} hint={t("Когда правило запускается: по расписанию или при выходе диска за порог")} hintId="rule-trigger-hint">
+              <CustomSelect id="rule-trigger-select" value={draft.triggerType} onChange={(v) => setDraft({ ...draft, triggerType: v as TriggerType })} options={triggerOptions} ariaLabel={t("Тип триггера")} />
+            </FormField>
+
+            {draft.triggerType === "schedule" && (
+              <SchedulePicker
+                idPrefix="rule"
+                value={{ intervalHours: draft.intervalHours, scheduleDays: draft.scheduleDays, scheduleTime: draft.scheduleTime, mode: draft.scheduleMode }}
+                onChange={(v) => setDraft({ ...draft, intervalHours: v.intervalHours, scheduleDays: v.scheduleDays, scheduleTime: v.scheduleTime, scheduleMode: v.mode })}
+                intervalLabel={t("Интервал запуска, ч")}
+                intervalHint={t("Как часто повторять очистку")}
+              />
+            )}
+            {draft.triggerType === "usage" && (
+              <FormField id="rule-usage" label={t("Запуск при занятости диска ≥, %")} hint={t("Правило сработает, когда занятое место превысит порог")} hintId="rule-usage-hint" htmlFor="rule-usage-input">
+                <Input id="rule-usage-input" type="number" min={1} max={99} value={draft.usagePercent} onChange={(e) => setDraft({ ...draft, usagePercent: e.target.value })} />
+              </FormField>
+            )}
+            {draft.triggerType === "freespace" && (
+              <FormField id="rule-freespace" label={t("Запуск при остатке <, МБ")} hint={t("Например 20480 МБ = 20 ГБ")} hintId="rule-freespace-hint" htmlFor="rule-freespace-input">
+                <Input id="rule-freespace-input" type="number" min={1} value={draft.freeSpaceMb} onChange={(e) => setDraft({ ...draft, freeSpaceMb: e.target.value })} />
+              </FormField>
+            )}
+            {draft.triggerType === "manual" && (
+              <div className="rounded-lg border border-dashed border-border bg-muted/30 px-3 py-2 text-xs text-muted-foreground" id="rule-manual-hint">
+                {t("Правило будет запускаться только вручную — кнопкой «Запустить» в карточке.")}</div>
+            )}
+
+            <div className="space-y-3 pt-1" id="rule-flags">
+              {draft.kind === "files" && (
+                <>
+                  <SwitchRow id="rule-subfolders" mutedLabel label={t("Включая вложенные папки")} checked={draft.includeSubfolders} onChange={(v) => setDraft({ ...draft, includeSubfolders: v })} />
+                  <SwitchRow id="rule-empty-folders" mutedLabel label={t("Удалять пустые папки после очистки")} checked={draft.deleteEmptyFolders} onChange={(v) => setDraft({ ...draft, deleteEmptyFolders: v })} />
+                </>
+              )}
+              <SwitchRow id="rule-enabled" mutedLabel label={t("Правило включено")} checked={draft.enabled} onChange={(v) => setDraft({ ...draft, enabled: v })} />
+            </div>
           </div>
         </div>
       </Dialog>

@@ -11,6 +11,7 @@ const SIZE_CLASS: Record<string, string> = {
   sm: "max-w-sm",
   md: "max-w-xl",
   lg: "max-w-2xl",
+  xl: "max-w-4xl",
   fullsize: "h-[90vh] w-[94vw] max-w-none",
 };
 
