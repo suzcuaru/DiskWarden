@@ -17,6 +17,7 @@ mod notify;
 mod ops;
 mod routes;
 mod service;
+mod update;
 #[path = "service/smart_core.rs"]
 mod smart_core;
 mod smart;

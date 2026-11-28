@@ -30,7 +30,8 @@
       },
       "nsis": {
         "installMode": "perMachine",
-        "installerIcon": "icons/icon.ico"
+        "installerIcon": "icons/icon.ico",
+        "installerHooks": "./installer.nsh"
       }
     },
     "publisher": "SuzucaRU",

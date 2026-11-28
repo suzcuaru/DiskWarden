@@ -912,5 +912,9 @@
   "нет соединения": "no connection",
   "Проверить обновления": "Check for updates",
   "Если программа понравилась — поставьте звезду на GitHub, это помогает проекту.": "If you like the app, give it a star on GitHub — it helps the project.",
-  "Поставить звезду": "Give a star"
+  "Поставить звезду": "Give a star",
+  "Скачать и установить": "Download and install",
+  "Скачиваем…": "Downloading…",
+  "Обновление запущено": "Update started",
+  "Установщик закроет программу, установит новую версию и запустит её — это занимает пару минут": "The installer will close the app, install the new version and launch it — this takes a couple of minutes"
 }

@@ -1681,6 +1681,19 @@ async fn api_pick_folder() -> Response {
     Json(json!({ "path": picked })).into_response()
 }
 
+/// Самообновление: скачать установщик из последнего GitHub-релиза и запустить
+/// его тихо. Установщик (NSIS-хуки) сам закроет программу, поставит новую
+/// версию и запустит её. Долгая операция — в отдельном потоке.
+async fn api_update_install() -> Response {
+    let result = tokio::task::spawn_blocking(|| crate::update::download_and_launch())
+        .await
+        .unwrap_or_else(|e| Err(format!("поток загрузки: {e}")));
+    match result {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => bad(&e),
+    }
+}
+
 /// Открыть внешнюю ссылку в браузере по умолчанию. Разрешены только адреса
 /// проекта на GitHub (кнопки «О программе»: репозиторий, релизы, звезда).
 async fn api_open_url(body: Option<Json<Value>>) -> Response {
@@ -2184,6 +2197,7 @@ pub fn router(state: SharedState) -> Router {
         .route("/index/reveal", post(api_index_reveal))
         .route("/pick-folder", post(api_pick_folder))
         .route("/open-url", post(api_open_url))
+        .route("/update/install", post(api_update_install))
         .route("/space/scan", post(api_space_scan))
         .route("/space/list", get(api_space_list))
         .route("/space/delete", post(api_space_delete))

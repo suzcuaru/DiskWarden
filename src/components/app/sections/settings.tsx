@@ -3,7 +3,7 @@
 import { useI18n, t } from "@/lib/i18n";
 
 import { useEffect, useState, type ReactNode } from "react";
-import { Github, HardDrive, Minus, Monitor, Plus, RefreshCw, Star, Type, Wrench } from "lucide-react";
+import { Download, Github, HardDrive, Minus, Monitor, Plus, RefreshCw, Star, Type, Wrench } from "lucide-react";
 import { useTheme } from "next-themes";
 import { toast } from "@/hooks/use-toast";
 import { Button } from "@/components/ui/button";
@@ -65,7 +65,23 @@ export function SettingsSection({ state, refresh }: SettingsSectionProps) {
   const [resetting, setResetting] = useState(false);
   const [view, setView] = useState<SettingsView>("general");
   const [upd, setUpd] = useState<UpdState | null>(null);
+  const [installing, setInstalling] = useState(false);
   const { setTheme } = useTheme();
+
+  /** Скачать установщик из релиза и запустить в режиме обновления: ядро
+   * скачивает Setup, установщик закрывает программу, ставит новую и запускает её. */
+  const installUpdate = async () => {
+    if (upd?.state !== "available") return;
+    setInstalling(true);
+    try {
+      const r = await fetchJson<{ ok: boolean }>("/api/update/install", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+      if (r?.ok) {
+        toast({ title: t("Обновление запущено"), description: t("Установщик закроет программу, установит новую версию и запустит её — это занимает пару минут") });
+      }
+    } finally {
+      setInstalling(false);
+    }
+  };
 
   /** Последний релиз GitHub сравнивается с текущей версией ядра. */
   const checkUpdate = async () => {
@@ -627,6 +643,15 @@ export function SettingsSection({ state, refresh }: SettingsSectionProps) {
                       >
                         {t("Открыть страницу релиза")}
                       </button>
+                      <Button
+                        id="btn-settings-update-install"
+                        size="sm"
+                        disabled={installing}
+                        onClick={() => void installUpdate()}
+                        className="ml-2 gap-1.5"
+                      >
+                        {installing ? <Spinner className="h-3.5 w-3.5" /> : <Download className="h-3.5 w-3.5" />}
+                        {installing ? t("Скачиваем…") : t("Скачать и установить")}</Button>
                     </span>
                   )}
                   {upd?.state === "error" && <span className="text-destructive">{t("Не удалось проверить обновления")} — {upd.err}</span>}
