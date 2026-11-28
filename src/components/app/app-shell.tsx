@@ -425,8 +425,6 @@ export function AppShell() {
       {/* статус-бар: всегда прижат к низу окна, не является частью вкладок */}
       <footer className="z-30 shrink-0 select-none border-t border-border bg-background/85 backdrop-blur" id="app-footer">
         <div className="flex w-full items-center gap-1 px-3 py-1.5 text-[11px] text-muted-foreground">
-          {/* слева — только версия; вся информация прижата вправо */}
-          <span className="flex items-center rounded border border-border bg-muted px-1 py-px font-mono text-[10px] font-normal text-muted-foreground">{state?.version ?? ""}</span>
           <div className="ml-auto flex items-center gap-1">
             {/* сюда вкладки порталы своих действий (например, «Проверить выбранные» очистки) */}
             <div id="statusbar-actions" className="mr-1 flex items-center" />
@@ -483,6 +481,8 @@ export function AppShell() {
                 </span>
               </>
             )}
+            {/* версия — в крайнем правом углу статус-бара */}
+            <span className="ml-auto flex items-center rounded border border-border bg-muted px-1 py-px font-mono text-[10px] font-normal text-muted-foreground">{state?.version ?? ""}</span>
           </div>
         </div>
       </footer>
