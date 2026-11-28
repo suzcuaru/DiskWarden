@@ -370,8 +370,9 @@ export function AppShell() {
           </nav>
         </aside>
 
-        {/* контент — единственная прокручиваемая область */}
-        <main
+        {/* контент + статус-бар — колонка справа от сайдбара */}
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+          <main
           ref={mainRef}
           className="app-scroll min-h-0 min-w-0 flex-1 overflow-y-auto px-4 py-5 sm:px-6"
           id="app-main"
@@ -420,10 +421,9 @@ export function AppShell() {
             </div>
           )}
         </main>
-      </div>
 
-      {/* статус-бар: всегда прижат к низу окна, не является частью вкладок */}
-      <footer className="z-30 shrink-0 select-none border-t border-border bg-background/85 backdrop-blur" id="app-footer">
+        {/* статус-бар: упирается в боковую панель; сайдбар тянется до нижнего края экрана */}
+        <footer className="z-30 shrink-0 select-none border-t border-border bg-background/85 backdrop-blur" id="app-footer">
         <div className="flex w-full items-center gap-1 px-3 py-1.5 text-[11px] text-muted-foreground">
           <div className="ml-auto flex items-center gap-1">
             {/* сюда вкладки порталы своих действий (например, «Проверить выбранные» очистки) */}
@@ -486,7 +486,8 @@ export function AppShell() {
           </div>
         </div>
       </footer>
-
+        </div>
+      </div>
     </div>
   );
 }
