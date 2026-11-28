@@ -770,6 +770,7 @@ pub struct DirStat {
 }
 
 #[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")] // фронтенд ждёт diskId/totalBytes/freeBytes/…
 pub struct SpaceScan {
     pub disk_id: String,
     pub target: String,
@@ -787,6 +788,7 @@ pub struct SpaceScan {
 
 /// Живой прогресс анализа тома (прогресс-бар с процентами и кнопка «Отменить»).
 #[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SpaceProgress {
     /// обработано файлов
     pub files: i64,
