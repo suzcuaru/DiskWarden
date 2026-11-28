@@ -21,7 +21,20 @@ fn mtime_ms(md: &fs::Metadata) -> i64 {
 }
 
 fn fmt_gb(b: i64) -> String {
-    format!("{:.1} ГБ", b as f64 / GB as f64)
+    // адаптивные единицы: «212 Б» / «14.5 КБ» / «3.2 МБ» / «1.4 ГБ» / «2.1 ТБ» —
+    // иначе даже мегабайты печатались «0.0 ГБ» и журнал выглядел сломанным
+    let v = b as f64;
+    if v >= GB as f64 * 1024.0 {
+        format!("{:.1} ТБ", v / (GB as f64 * 1024.0))
+    } else if v >= GB as f64 {
+        format!("{:.1} ГБ", v / GB as f64)
+    } else if v >= MB as f64 {
+        format!("{:.1} МБ", v / MB as f64)
+    } else if v >= 1024.0 {
+        format!("{:.1} КБ", v / 1024.0)
+    } else {
+        format!("{b} Б")
+    }
 }
 
 /// Публичный форматтер «N.N ГБ» для сообщений журнала.
@@ -419,13 +432,12 @@ pub fn quick_cleanup(conn: &Conn, sys_disk: Option<&RealDisk>) -> (i64, Vec<(Str
         freed += bytes;
         tasks.push((label, bytes));
     }
-    log_event(
-        conn,
-        "cleanup",
-        "success",
-        &format!("Быстрая очистка (из трея): освобождено {}", fmt_gb(freed)),
-        None,
-    );
+    let (sev, summary) = if freed == 0 {
+        ("info", "Быстрая очистка (из трея): нечего очищать — уже чисто".to_string())
+    } else {
+        ("success", format!("Быстрая очистка (из трея): освобождено {}", fmt_gb(freed)))
+    };
+    log_event(conn, "cleanup", sev, &summary, None);
     (freed, tasks)
 }
 
@@ -508,8 +520,12 @@ pub fn run_cleanup_rule(conn: &Conn, rule_id: &str, reason: &str) -> Option<(i64
                 }
                 let (freed, files, failed) = clean_junk(conn, &cats, &disks);
                 let extra = if failed > 0 { format!(", не удалось удалить {failed}") } else { String::new() };
-                let msg = format!("Правило «{name}» ({reason}): мусор очищен — {} ({} файлов{})", gb_label(freed), files, extra);
-                log_event(conn, "cleanup", "success", &msg, None);
+                let (msg, sev) = if freed == 0 && files == 0 {
+                    (format!("Правило «{name}» ({reason}): мусор не найден — уже чисто"), "info")
+                } else {
+                    (format!("Правило «{name}» ({reason}): мусор очищен — {} ({} файлов{})", gb_label(freed), files, extra), "success")
+                };
+                log_event(conn, "cleanup", sev, &msg, None);
                 (freed, files)
             } else {
                 let roots: Vec<PathBuf> = disks.iter().map(|d| PathBuf::from(&d.target)).collect();
@@ -597,8 +613,12 @@ pub fn run_cleanup_rule(conn: &Conn, rule_id: &str, reason: &str) -> Option<(i64
         let _ = &mut empty_dirs;
     }
 
-    let msg = format!("Правило «{name}» ({reason}): удалено {files} файлов, освобождено {}", fmt_gb(freed));
-    log_event(conn, "cleanup", "success", &msg, Some(&format!(r#"{{"freedBytes":{}}}"#, freed)));
+    let msg = if files == 0 {
+        format!("Правило «{name}» ({reason}): нечего удалять — папка уже чиста")
+    } else {
+        format!("Правило «{name}» ({reason}): удалено {files} файлов, освобождено {}", fmt_gb(freed))
+    };
+    log_event(conn, "cleanup", if files == 0 { "info" } else { "success" }, &msg, Some(&format!(r#"{{"freedBytes":{}}}"#, freed)));
     let _ = conn.execute(
         "UPDATE CleanupRule SET lastRunAt=?1, lastRunResult=?2 WHERE id=?3",
         params![now_ms(), msg, rule_id],

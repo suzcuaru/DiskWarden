@@ -838,5 +838,6 @@
   "Хранилище": "Storage",
   "Сброс данных": "Data reset",
   "Поведение": "Behavior",
-  "Уведомления": "Notifications"
+  "Уведомления": "Notifications",
+  "Событие": "Event"
 }

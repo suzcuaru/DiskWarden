@@ -253,7 +253,20 @@ fn toggle_autostart(app: &tauri::AppHandle) {
 }
 
 fn fmt_gb(b: i64) -> String {
-    format!("{:.1} ГБ", b as f64 / 1024.0 / 1024.0 / 1024.0)
+    // адаптивные единицы (см. ops::fmt_gb): «свободно 0.0 ГБ» вводило в заблуждение
+    let v = b as f64;
+    let (gb, mb, kb) = (1024.0 * 1024.0 * 1024.0, 1024.0 * 1024.0, 1024.0);
+    if v >= gb * 1024.0 {
+        format!("{:.1} ТБ", v / (gb * 1024.0))
+    } else if v >= gb {
+        format!("{:.1} ГБ", v / gb)
+    } else if v >= mb {
+        format!("{:.1} МБ", v / mb)
+    } else if v >= kb {
+        format!("{:.1} КБ", v / kb)
+    } else {
+        format!("{b} Б")
+    }
 }
 
 fn pct_of(d: &dto::RealDisk) -> f64 {

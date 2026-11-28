@@ -948,11 +948,16 @@ async fn api_cleanup_run(State(st): State<SharedState>, body: Option<Json<Value>
     }
     let scope = sel.iter().map(|d| d.target.clone()).collect::<Vec<_>>().join(", ");
     let failed_suffix = if failed_total > 0 { format!(", не удалось удалить {failed_total} (заняты или нет доступа)") } else { String::new() };
+    let (sev_total, summary) = if freed_total == 0 && files_total == 0 {
+        ("info", format!("Очистка {scope}: нечего очищать — уже чисто"))
+    } else {
+        ("success", format!("Очистка {scope} завершена: всего освобождено {} ({files_total} файлов{})", ops::gb_label(freed_total), failed_suffix))
+    };
     db::log_event(
         &conn,
         "cleanup",
-        "success",
-        &format!("Очистка {scope} завершена: всего освобождено {} ({files_total} файлов{})", ops::gb_label(freed_total), failed_suffix),
+        sev_total,
+        &summary,
         Some(&format!(r#"{{"disks":{:?},"categories":{:?},"freedBytes":{}}}"#, sel.iter().map(|d| d.code.clone()).collect::<Vec<_>>(), categories, freed_total)),
     );
     Json(json!({

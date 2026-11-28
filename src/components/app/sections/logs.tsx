@@ -2,7 +2,7 @@
 
 import { t, numberLocale , lazy } from "@/lib/i18n";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
 import { Braces, ChevronDown, FileDown, RefreshCw, ScrollText, Search, Trash2 } from "lucide-react";
 import { toast } from "@/hooks/use-toast";
 import { Button } from "@/components/ui/button";
@@ -11,7 +11,7 @@ import { cn } from "@/lib/utils";
 import { fmtTime } from "@/lib/format";
 import { fetchJson } from "@/lib/client-api";
 import { CustomSelect, Segmented } from "../custom-select";
-import { CAT_META, CatBadge, ConfirmOverlay, EmptyState, PageHeader, Panel, SevBadge, Spinner } from "../ui-kit";
+import { CAT_META, CatBadge, ConfirmOverlay, DataTable, EmptyState, PageHeader, Panel, SevBadge, Spinner, Th } from "../ui-kit";
 import type { SelectOption } from "../custom-select";
 import type { LogDTO, StateDTO } from "@/lib/types";
 
@@ -191,40 +191,68 @@ export function LogsSection({ state, refresh }: LogsSectionProps) {
             className="m-4 border-none py-8"
           />
         ) : (
-          <div className="app-scroll min-h-0 flex-1 overflow-y-auto">
-            {logs.map((log) => (
-              <div key={log.id} id={`log-row-${log.id}`} data-testid="log-row" className="border-b border-border last:border-b-0">
-                <button
-                  type="button"
-                  className="flex w-full items-center gap-2 px-3 py-2 text-left transition-colors hover:bg-accent/40"
-                  onClick={() => setExpanded(expanded === log.id ? null : log.id)}
-                  aria-expanded={expanded === log.id}
-                >
-                  <span className="w-14 shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums">{fmtTime(log.createdAt)}</span>
-                  <span className="hidden shrink-0 sm:block">
-                    <CatBadge category={log.category} />
-                  </span>
-                  <SevBadge severity={log.severity} />
-                  <span className="min-w-0 flex-1 truncate text-xs">{log.message}</span>
-                  {log.details && <ChevronDown className={cn("h-3.5 w-3.5 shrink-0 text-muted-foreground transition-transform", expanded === log.id && "rotate-180")} />}
-                </button>
-                {expanded === log.id && (
-                  <div className="border-t border-border bg-muted/20 px-4 py-3" id={`log-details-${log.id}`}>
-                    {log.details ? (
-                      <pre className="app-scroll max-h-52 overflow-auto whitespace-pre-wrap break-all rounded-lg bg-muted/50 p-3 font-mono text-[11px] leading-relaxed text-foreground/80">
-                        {JSON.stringify(JSON.parse(log.details), null, 2)}
-                      </pre>
-                    ) : (
-                      <div className="text-xs text-muted-foreground">{t("Дополнительных данных нет")}</div>
+          <DataTable
+            id="logs-table"
+            testId="logs-table"
+            scrollClassName="app-scroll h-full"
+            minWidth="min-w-[40rem]"
+            head={
+              <tr>
+                <Th className="w-16">{t("Время")}</Th>
+                <Th className="w-28">{t("Категория")}</Th>
+                <Th className="w-24">{t("Уровень")}</Th>
+                <Th>{t("Событие")}</Th>
+                <Th className="w-8" />
+              </tr>
+            }
+            rows={
+              <>
+                {logs.map((log) => (
+                  <Fragment key={log.id}>
+                    <tr
+                      id={`log-row-${log.id}`}
+                      data-testid="log-row"
+                      onClick={() => setExpanded(expanded === log.id ? null : log.id)}
+                      aria-expanded={expanded === log.id}
+                      className={cn("cursor-pointer border-b border-border transition-colors hover:bg-accent/40", expanded === log.id && "bg-accent/30")}
+                    >
+                      <td className="whitespace-nowrap px-3 py-2 font-mono text-[11px] text-muted-foreground tabular-nums">{fmtTime(log.createdAt)}</td>
+                      <td className="px-2 py-2">
+                        <span className="hidden sm:block">
+                          <CatBadge category={log.category} />
+                        </span>
+                      </td>
+                      <td className="px-2 py-2">
+                        <SevBadge severity={log.severity} />
+                      </td>
+                      <td className="w-full max-w-0 px-3 py-2 text-xs">
+                        <span className="block truncate">{log.message}</span>
+                      </td>
+                      <td className="px-2 py-2 text-muted-foreground">
+                        {log.details && <ChevronDown className={cn("h-3.5 w-3.5 transition-transform", expanded === log.id && "rotate-180")} />}
+                      </td>
+                    </tr>
+                    {expanded === log.id && (
+                      <tr id={`log-details-${log.id}`}>
+                        <td colSpan={5} className="border-b border-border bg-muted/20 px-4 py-3">
+                          {log.details ? (
+                            <pre className="app-scroll max-h-52 overflow-auto whitespace-pre-wrap break-all rounded-lg bg-muted/50 p-3 font-mono text-[11px] leading-relaxed text-foreground/80">
+                              {JSON.stringify(JSON.parse(log.details), null, 2)}
+                            </pre>
+                          ) : (
+                            <div className="text-xs text-muted-foreground">{t("Дополнительных данных нет")}</div>
+                          )}
+                          <div className="mt-2 font-mono text-[10px] text-muted-foreground/60">
+                            {new Date(log.createdAt).toLocaleString(numberLocale)}  · {log.category}  · {log.severity}
+                          </div>
+                        </td>
+                      </tr>
                     )}
-                    <div className="mt-2 font-mono text-[10px] text-muted-foreground/60">
-                      {new Date(log.createdAt).toLocaleString(numberLocale)}  · {log.category}  · {log.severity}
-                    </div>
-                  </div>
-                )}
-              </div>
-            ))}
-          </div>
+                  </Fragment>
+                ))}
+              </>
+            }
+          />
         )}
       </Panel>
 
