@@ -317,15 +317,15 @@ function ListRow({ disk, onOpen }: { disk: DiskDTO; onOpen: () => void }) {
       </div>
 
       {/* занятость: бар, под ним занято/свободно в две мини-колонки */}
-      <div className="w-44 shrink-0">
+      <div className="w-56 shrink-0">
         <ProgressBar value={disk.usagePercent} fillClassName={usageFill} ariaLabel={t("Занято {v1}%", { v1: (disk.usagePercent.toFixed(1)) })} />
         <div className="mt-1 flex gap-4 text-[11px] leading-tight text-muted-foreground tabular-nums">
           <div>
-            <div>{t("занято")} {fmtBytes(disk.usedBytes, 1)} {t("из")}</div>
+            <div>{t("Занято")} {fmtBytes(disk.usedBytes, 1)} {t("из")}</div>
             <div className="font-medium text-foreground/80">{fmtBytes(disk.totalBytes, 0)}</div>
           </div>
           <div>
-            <div>{t("свободно")}</div>
+            <div>{t("Свободно")}</div>
             <div className="font-medium text-foreground/80">{fmtBytes(disk.freeBytes, 1)}</div>
           </div>
         </div>
@@ -354,16 +354,18 @@ function ListRow({ disk, onOpen }: { disk: DiskDTO; onOpen: () => void }) {
       {/* ресурс: подпись + мини-бар + проценты в одну строку */}
       {lifePct !== null && (
         <div
-          className="flex w-36 shrink-0 items-center gap-1.5"
+          className="flex w-44 shrink-0 items-center gap-1.5"
           title={t("Остаток ресурса носителя{v1}", { v1: life?.powerOnHours != null ? ` · ${t("наработка {v1} ч", { v1: life.powerOnHours.toLocaleString(numberLocale) })}` : "" })}
         >
-          <span className="text-xs text-muted-foreground">{t("ресурс")}</span>
-          <ProgressBar className="w-14" size="h-1" value={lifePct} fillClassName={toneFill[lifeLevel(lifePct)]} ariaLabel={t("Остаток ресурса")} />
+          <span className="text-xs text-muted-foreground">{t("Ресурс")}</span>
+          <ProgressBar className="w-24" size="h-1" value={lifePct} fillClassName={toneFill[lifeLevel(lifePct)]} ariaLabel={t("Остаток ресурса")} />
           <span className={cn("text-xs font-semibold tabular-nums", lifeTone)}>{lifePct} %</span>
         </div>
       )}
 
-      <HealthBadge health={disk.health} />
+      <span className="inline-flex items-center rounded-md border border-border bg-muted/30 px-2 py-1" data-testid={`health-chip-${disk.code}`}>
+        <HealthBadge health={disk.health} />
+      </span>
 
       {disk.kind === "network" && (
         <span className="inline-flex items-center gap-1 text-xs text-muted-foreground tabular-nums">
@@ -402,7 +404,7 @@ function DiskTable({ disks, onOpenDisk }: { disks: DiskDTO[]; onOpenDisk: (diskI
           <Th className="w-56">{t("Занято")}</Th>
           <Th className="text-right">{t("Свободно")}</Th>
           <Th className="text-right">{t("Температура")}</Th>
-          <Th className="text-right">{t("ресурс")}</Th>
+          <Th className="text-right">{t("Ресурс")}</Th>
           <Th className="text-center">{t("Состояние")}</Th>
           <Th />
         </tr>

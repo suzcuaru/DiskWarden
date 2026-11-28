@@ -126,9 +126,9 @@ export function AppShell() {
         )}
       </button>
     );
-    if (!rail) return btn;
+    // подсказка нужна в обоих режимах: в развёрнутой панели подписи обрезаются
     return (
-      <CustomTooltip key={item.id} id={`nav-tt-${item.id}`} side="right" content={<span><b className="font-semibold">{item.label}</b> — {item.desc}</span>}>
+      <CustomTooltip key={item.id} id={`nav-tt-${item.id}`} side="right" content={<span className="whitespace-nowrap"><b className="font-semibold">{item.label}</b> — {item.desc}</span>}>
         {btn}
       </CustomTooltip>
     );
@@ -432,7 +432,7 @@ export function AppShell() {
               <>
                 <span className="flex items-center gap-1.5" id="footer-engine" data-paused={state.settings.rulesPaused}>
                   <EngineDot paused={state.settings.rulesPaused} />
-                  {state.settings.rulesPaused ? t("пауза правил") : t("работает")}
+                  {state.settings.rulesPaused ? t("Пауза правил") : t("Работает")}
                 </span>
                 <BarSep />
                 <span className="flex items-center gap-1" id="footer-disks">
@@ -461,7 +461,7 @@ export function AppShell() {
                     <BarSep />
                     <span className="flex items-center gap-1" id="footer-rules">
                       <Activity className="h-3 w-3" />
-                      {state.stats.activeRules} {t("актив.")}
+                      {state.stats.activeRules} {t("Актив.")}
                     </span>
                   </>
                 )}
@@ -470,7 +470,7 @@ export function AppShell() {
                     <BarSep />
                     <span className="flex items-center gap-1" id="footer-index">
                       <Database className="h-3 w-3" />
-                      {state.stats.indexedFiles.toLocaleString(numberLocale)} {t("в индексе")}
+                      {state.stats.indexedFiles.toLocaleString(numberLocale)} {t("В индексе")}
                     </span>
                   </>
                 )}
