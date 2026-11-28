@@ -7,6 +7,7 @@ import { AlertTriangle, Database, HardDrive, Signal } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { fmtBytes } from "@/lib/format";
 import { Badge, DataTable, Th, DiskIcon, ProgressBar, EmptyState, HealthBadge, PageHeader, Segmented, Sparkline, StatTile, TemperatureBadge, diskAlertLevel, alertOutline, usageLevel, lifeLevel, toneText, toneFill } from "../ui-kit";
+import { CustomTooltip } from "../custom-tooltip";
 import { Button } from "@/components/ui/button";
 import type { DiskDTO, StateDTO } from "@/lib/types";
 
@@ -232,14 +233,20 @@ function CardView({ disk, onOpen }: { disk: DiskDTO; onOpen: () => void }) {
     >
       <div className="space-y-3">
         <div className="flex items-center gap-2">
-          <DiskIcon kind={disk.kind} className={iconTone(alert)} />          <div className="min-w-0 flex-1 truncate text-sm font-semibold" title={disk.name}>{disk.name}</div>
+          <DiskIcon kind={disk.kind} className={iconTone(alert)} />
+          {/* полное имя — в кастомной подсказке, не в системном title */}
+          <CustomTooltip id={`ov-name-${disk.code}`} className="min-w-0 flex-1" content={<span className="break-all font-semibold">{disk.name}</span>}>
+            <div className="min-w-0 truncate text-sm font-semibold">{disk.name}</div>
+          </CustomTooltip>
         </div>
         <div className="flex flex-nowrap items-center gap-1.5 overflow-hidden">
           {disk.isSystem && <span className="shrink-0 whitespace-nowrap text-sm font-medium text-muted-foreground">{t("Системный")}</span>}
           <Badge variant={disk.kind === "network" ? "teal" : "neutral"} testId={`kind-badge-${disk.kind}`}>
             {disk.kind === "network" ? t("Сеть · {v1}", { v1: (disk.protocol ?? "SMB") }) : t("Локальный")}
           </Badge>
-          <span className="ml-auto truncate text-[11px] text-muted-foreground" title={disk.model}>{disk.model}</span>
+          <CustomTooltip id={`ov-model-${disk.code}`} className="ml-auto min-w-0" content={<span className="break-all">{disk.model}</span>}>
+            <span className="min-w-0 truncate text-[11px] text-muted-foreground">{disk.model}</span>
+          </CustomTooltip>
         </div>
 
         <div className="flex items-end justify-between gap-3">
@@ -310,10 +317,14 @@ function ListRow({ disk, onOpen }: { disk: DiskDTO; onOpen: () => void }) {
       {/* имя + «Системный», под ними модель */}
       <div className="w-44 min-w-0">
         <div className="flex items-center gap-1.5">
-          <span className="truncate text-[15px] font-semibold" title={disk.name}>{disk.name}</span>
+          <CustomTooltip id={`ov-lname-${disk.code}`} className="min-w-0" content={<span className="break-all font-semibold">{disk.name}</span>}>
+            <span className="min-w-0 truncate text-[15px] font-semibold">{disk.name}</span>
+          </CustomTooltip>
           {disk.isSystem && <span className="shrink-0 whitespace-nowrap text-xs font-medium text-muted-foreground">{t("Системный")}</span>}
         </div>
-        <div className="truncate text-xs text-muted-foreground" title={disk.model}>{disk.model}</div>
+        <CustomTooltip id={`ov-lmodel-${disk.code}`} className="min-w-0" content={<span className="break-all">{disk.model}</span>}>
+          <div className="min-w-0 truncate text-xs text-muted-foreground">{disk.model}</div>
+        </CustomTooltip>
       </div>
 
       {/* занятость: бар, под ним занято/свободно в две мини-колонки */}
@@ -427,12 +438,16 @@ function DiskTable({ disks, onOpenDisk }: { disks: DiskDTO[]; onOpenDisk: (diskI
                 <td className="px-3 py-2">
                   <span className="flex items-center gap-2">
                     <DiskIcon kind={d.kind} className={iconTone(diskAlertLevel(d))} />
-                    <span className="truncate font-medium" title={d.name}>{d.name}</span>
+                    <CustomTooltip id={`ov-tname-${d.code}`} className="min-w-0" content={<span className="break-all font-semibold">{d.name}</span>}>
+                      <span className="min-w-0 truncate font-medium">{d.name}</span>
+                    </CustomTooltip>
                     {d.isSystem && <span className="shrink-0 whitespace-nowrap text-sm font-medium text-muted-foreground">{t("Системный")}</span>}
                   </span>
                 </td>
                 <td className="hidden px-3 py-2 sm:table-cell">
-                  <span className="block max-w-48 truncate text-xs text-muted-foreground" title={d.model}>{d.model}</span>
+                  <CustomTooltip id={`ov-tmodel-${d.code}`} className="max-w-48 min-w-0" content={<span className="break-all">{d.model}</span>}>
+                    <span className="block w-full truncate text-xs text-muted-foreground">{d.model}</span>
+                  </CustomTooltip>
                 </td>
                 <td className="px-3 py-2">
                   <ProgressBar value={d.usagePercent} fillClassName={usageFill} ariaLabel={t("Занято {v1}%", { v1: (d.usagePercent.toFixed(1)) })} />
