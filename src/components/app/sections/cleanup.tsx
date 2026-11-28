@@ -351,7 +351,6 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
               id="btn-junk-scan-system"
               onClick={() => void proceedSystem()}
               disabled={scanning}
-              className="h-6 gap-1.5 px-2 text-[11px]"
               title={t("Системный мусор: временные файлы, кэши, старые загрузки и корзина — один на весь компьютер, диски не участвуют")}
             >
               {scanning ? <Spinner className="h-3 w-3" /> : <Sparkles className="h-3 w-3" />}
@@ -361,7 +360,6 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
               id="btn-junk-scan"
               onClick={() => void proceedDisks()}
               disabled={scanning || disks.length === 0}
-              className="h-6 min-w-36 gap-1.5 px-2 text-[11px]"
               title={t("Умный поиск мусора на выбранных дисках: крупные файлы, старые файлы и известный мусор. Игры, система и Program Files не трогаются. Дубликаты — отдельной опцией ниже.")}
             >
               {scanning ? <Spinner className="h-3 w-3" /> : <Search className="h-3 w-3" />}
