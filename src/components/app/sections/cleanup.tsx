@@ -12,7 +12,6 @@ import { cn } from "@/lib/utils";
 import { fmtBytes, fmtDateTime } from "@/lib/format";
 import { fetchJson } from "@/lib/client-api";
 import { Dialog, Badge, PageHeader, ProgressBar, Spinner, ConfirmOverlay, DiskPicker, RingProgress, SwitchRow } from "../ui-kit";
-import { createPortal } from "react-dom";
 import type { DuplicateGroup, DiskDTO, JunkCategoryResult, StateDTO } from "@/lib/types";
 
 interface ScanResponse {
@@ -221,15 +220,24 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
 
   const modalOpen = scan !== null || scanning || dup !== null;
   const busy = phase === "cleaning" || phase === "dupdeleting";
-  // слот кнопки сканирования в статус-баре (портал; вкладка монтируется позже футера)
-  const statusbar = typeof document !== "undefined" ? document.getElementById("statusbar-actions") : null;
-
   return (
     <div className="space-y-4" data-testid="section-cleanup">
       <PageHeader
         id="cleanup-header"
         title={t("Очистка")}
         description={t("Проверьте диски: программа найдёт мусор (корзина, временные файлы, кэши), а по желанию — и дубликаты. Перед удалением всегда показывается подтверждение.")}
+        actions={
+          <Button
+            id="btn-junk-scan"
+            onClick={() => void proceed()}
+            disabled={scanning || disks.length === 0}
+            className="h-6 min-w-36 gap-1.5 px-2 text-[11px]"
+            title={t("Системный мусор общий для всего компьютера, а корзина включает все локальные диски — поэтому при выборе нескольких локальных дисков он считается один раз. Для сетевых ресурсов добавляются их временные папки и кэш превью.")}
+          >
+            {scanning ? <Spinner className="h-3 w-3" /> : <Search className="h-3 w-3" />}
+            {scanning ? t("Проверяем…") : t("Проверить выбранные")}
+          </Button>
+        }
       />
 
       {/* панель-обёртка убрана по просьбе пользователя; кнопка сканирования переехала в статус-бар */}
@@ -313,22 +321,6 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
             {disks.length === 1 && state.disks.length > 1 ? " · " + t("по умолчанию только системный диск — отметьте другие, чтобы проверить и их") : ""}
           </p>
       </div>
-
-      {/* кнопка «Проверить выбранные» живёт в статус-баре (портал в #statusbar-actions) */}
-      {statusbar &&
-        createPortal(
-          <Button
-            id="btn-junk-scan"
-            onClick={() => void proceed()}
-            disabled={scanning || disks.length === 0}
-            className="mr-1 h-6 min-w-36 gap-1.5 px-2 text-[11px]"
-            title={t("Системный мусор общий для всего компьютера, а корзина включает все локальные диски — поэтому при выборе нескольких локальных дисков он считается один раз. Для сетевых ресурсов добавляются их временные папки и кэш превью.")}
-          >
-            {scanning ? <Spinner className="h-3 w-3" /> : <Search className="h-3 w-3" />}
-            {scanning ? t("Проверяем…") : t("Проверить выбранные")}
-          </Button>,
-          statusbar,
-        )}
 
       {/* ── окно результата: AppDialog дизайн-системы (Escape/фокус — от Radix) ── */}
       <Dialog
