@@ -226,7 +226,7 @@ export function IndexSection({ refresh }: IndexSectionProps) {
       )}
 
       <div className="rounded-xl border border-dashed border-border bg-muted/30 px-4 py-3 text-xs leading-relaxed text-muted-foreground" id="index-note">
-        {t("Индекс: %APPDATA%\\DiskWarden\\index.db. Большие тома (от 16 ТБ) включайте точечно.")}</div>
+        {t("Индекс: %ProgramData%\\DiskWarden\\data.db (таблица IndexedFile) — общий для всех пользователей. Большие тома (от 16 ТБ) включайте точечно.")}</div>
         </>
       )}
     </div>

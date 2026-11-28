@@ -267,7 +267,7 @@ export function SettingsSection({ state, refresh }: SettingsSectionProps) {
                 ]}
               />
               <p className="text-[11px] leading-relaxed text-muted-foreground">
-                {t("Свой язык — файл-словарь (например de.json) в папке locales у программы или в %APPDATA%\\DiskWarden\\locales и перезапуск.")}
+                {t("Свой язык — файл-словарь (например de.json) в папке locales у программы или в %ProgramData%\\DiskWarden\\locales и перезапуск.")}
               </p>
             </div>
           </Section>
@@ -512,9 +512,9 @@ export function SettingsSection({ state, refresh }: SettingsSectionProps) {
           </Section>
 
           <Section id="settings-data-storage" title={t("Хранилище")}>
-            <PathChip id="setting-config-path" label={t("Конфигурация")} value="%APPDATA%\DiskWarden\data.db (таблица AppSetting)" />
-            <PathChip id="setting-db-path" label={t("База данных")} value="%APPDATA%\DiskWarden\data.db" />
-            <PathChip id="setting-index-path" label={t("Поисковый индекс")} value="%APPDATA%\DiskWarden\data.db (таблица IndexedFile)" />
+            <PathChip id="setting-config-path" label={t("Конфигурация")} value="%ProgramData%\DiskWarden\data.db (таблица AppSetting)" />
+            <PathChip id="setting-db-path" label={t("База данных")} value="%ProgramData%\DiskWarden\data.db" />
+            <PathChip id="setting-index-path" label={t("Поисковый индекс")} value="%ProgramData%\DiskWarden\data.db (таблица IndexedFile)" />
           </Section>
 
           {/* опасное действие — визуально отделено боксом */}

@@ -863,5 +863,9 @@
   "Удалено {v1} ({v2})": "Deleted {v1} ({v2})",
   "Файлы можно восстановить из корзины": "Files can be restored from the Recycle Bin",
   "Удалено безвозвратно": "Deleted permanently",
-  "Не удалось проанализировать диск": "Failed to analyze the disk"
+  "Не удалось проанализировать диск": "Failed to analyze the disk",
+  "Свой язык — файл-словарь (например de.json) в папке locales у программы или в %ProgramData%\\DiskWarden\\locales (общий для всех пользователей) и перезапуск.": "Custom language — put a dictionary file (e.g. de.json) into the locales folder next to the program or into %ProgramData%\\DiskWarden\\locales (shared by all users) and restart.",
+  "Индекс: %ProgramData%\\DiskWarden\\data.db (таблица IndexedFile) — общий для всех пользователей. Большие тома (от 16 ТБ) включайте точечно.": "Index: %ProgramData%\\DiskWarden\\data.db (IndexedFile table) — shared by all users. Enable huge volumes (16 TB+) selectively.",
+  "Свой язык — файл-словарь (например de.json) в папке locales у программы или в %ProgramData%\\\\DiskWarden\\\\locales (общий для всех пользователей) и перезапуск.": "Custom language — put a dictionary file (e.g. de.json) into the locales folder next to the program or into %ProgramData%\\DiskWarden\\locales (shared by all users) and restart.",
+  "Свой язык — файл-словарь (например de.json) в папке locales у программы или в %ProgramData%\\DiskWarden\\locales и перезапуск.": "Custom language — put a dictionary file (e.g. de.json) into the locales folder next to the program or into %ProgramData%\\DiskWarden\\locales (shared by all users) and restart."
 }

@@ -16,7 +16,7 @@
 
 ## Технологии
 
-- **Ядро**: Rust + Tauri 2, встроенный HTTP-сервер axum (`/api/*`), SQLite (rusqlite) в `%APPDATA%\DiskWarden\data.db`.
+- **Ядро**: Rust + Tauri 2, встроенный HTTP-сервер axum (`/api/*`), SQLite (rusqlite) в `%ProgramData%\DiskWarden\data.db`.
 - **Фронтенд**: Next.js (static export в `out/`), React, Tailwind CSS, Radix UI, ui-kit (`ui-kit.tsx`).
 - **Только Windows**: WMI и Win32-ioctl, требуется права администратора (манифест `requireAdministrator`).
 

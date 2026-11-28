@@ -8,8 +8,12 @@ use std::sync::Mutex;
 
 pub struct Db(pub Mutex<Connection>);
 
-/// Папка данных приложения (Windows: %APPDATA%\DiskWarden).
+/// Папка данных приложения. Данные ОБЩИЕ для всех пользователей:
+/// Windows — %ProgramData%\DiskWarden (программа ставится perMachine в Program Files).
 pub fn data_dir() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("ProgramData") {
+        return Some(PathBuf::from(p).join("DiskWarden"));
+    }
     if let Ok(p) = std::env::var("APPDATA") {
         return Some(PathBuf::from(p).join("DiskWarden"));
     }
@@ -19,9 +23,59 @@ pub fn data_dir() -> Option<PathBuf> {
     None
 }
 
+static ENSURE_ONCE: std::sync::Once = std::sync::Once::new();
+static MIGRATED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Создать папку данных, при первом запуске после обновления перенести базу из
+/// старого персонального %APPDATA%\DiskWarden (база + WAL + свои переводы) и
+/// открыть группе «Пользователи» (SID S-1-5-32-545, не зависит от языка системы)
+/// право на изменение — иначе база в ProgramData была бы записываема только
+/// тем пользователем, который её создал.
+fn ensure_data_dir(base: &PathBuf) {
+    ENSURE_ONCE.call_once(|| {
+        let _ = std::fs::create_dir_all(base);
+        if let Ok(app) = std::env::var("APPDATA") {
+            let old = PathBuf::from(app).join("DiskWarden");
+            let new_db = base.join("data.db");
+            let old_db = old.join("data.db");
+            if old.is_dir() && !new_db.exists() && old_db.exists() {
+                for name in ["data.db", "data.db-wal", "data.db-shm"] {
+                    let from = old.join(name);
+                    if from.exists() {
+                        let _ = std::fs::copy(&from, base.join(name));
+                    }
+                }
+                // пользовательские переводы тоже становятся общими
+                let old_loc = old.join("locales");
+                if old_loc.is_dir() {
+                    let new_loc = base.join("locales");
+                    let _ = std::fs::create_dir_all(&new_loc);
+                    if let Ok(rd) = std::fs::read_dir(&old_loc) {
+                        for f in rd.flatten() {
+                            if f.path().extension().is_some_and(|e| e.eq_ignore_ascii_case("json")) {
+                                let _ = std::fs::copy(f.path(), new_loc.join(f.file_name()));
+                            }
+                        }
+                    }
+                }
+                MIGRATED.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                let dir = base.to_string_lossy().to_string();
+                let _ = std::process::Command::new("icacls")
+                    .args([&dir, "/grant", "*S-1-5-32-545:(OI)(CI)M", "/T", "/Q"])
+                    .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+                    .output();
+            }
+        }
+    });
+}
+
 pub fn db_path() -> PathBuf {
     let base = data_dir().unwrap_or_else(|| PathBuf::from("."));
-    let _ = std::fs::create_dir_all(&base);
+    ensure_data_dir(&base);
     base.join("data.db")
 }
 
@@ -30,6 +84,9 @@ pub fn open() -> Connection {
     // WAL + таймаут: параллельные соединения (движок, индексация, API) не конфликтуют
     let _ = conn.busy_timeout(std::time::Duration::from_secs(10));
     let _ = conn.pragma_update(None, "journal_mode", "WAL");
+    if MIGRATED.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        log_event(&conn, "system", "info", "База данных перенесена в общую папку ProgramData — теперь она одна на всех пользователей", None);
+    }
     conn.execute_batch(
         r#"
         CREATE TABLE IF NOT EXISTS DiskHistory (
