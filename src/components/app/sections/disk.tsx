@@ -372,24 +372,39 @@ function DiskHistoryTab({ details, disk, activity, range, setRange, loading, pol
         </Panel>
       )}
 
-      {/* секторы 05/197/198 — многослойный ступенчатый график */}
-      {hasSectors && (
+      {/* текущая скорость чтения/записи — только для локальных дисков */}
+      {details.kind !== "network" ? (
         <Panel
-          id="disk-tab-sector-history"
-          title={t("Состояние секторов")}
-          hintId="hint-sector-history"
-          hint={t("Счётчики SMART 05 (переназначенные), 197 (нестабильные) и 198 (неисправимые) на момент каждой записи истории. Рост значений — признак износа носителя.")}
-          icon={<AlertTriangle className="h-4 w-4 text-destructive" />}
+          id="disk-tab-activity-history"
+          title={t("Текущая нагрузка")}
+          hintId="hint-activity-history"
+          hint={t("Скорость чтения и записи физического диска в реальном времени; обновление раз в {v1} сек.", { v1: pollActivitySec })}
+          icon={<Activity className="h-4 w-4 text-info" />}
           actions={
-            <span className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
-              <span className="inline-flex items-center gap-1.5"><span aria-hidden className="h-1.5 w-1.5 rounded-full bg-destructive" />{t("Переназначенные")}</span>
-              <span className="inline-flex items-center gap-1.5"><span aria-hidden className="h-1.5 w-1.5 rounded-full bg-warning" />{t("Нестабильные")}</span>
-              <span className="inline-flex items-center gap-1.5"><span aria-hidden className="h-1.5 w-1.5 rounded-full bg-info" />{t("Неисправимые")}</span>
+            <span className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs">
+              <span className="inline-flex items-center gap-1.5 text-muted-foreground">
+                <span aria-hidden className="h-1.5 w-1.5 rounded-full bg-info" />
+                {t("чтение")} <b className="font-semibold text-foreground tabular-nums">{fmtRate(activity.at(-1)?.r ?? 0)}</b>
+              </span>
+              <span className="inline-flex items-center gap-1.5 text-muted-foreground">
+                <span aria-hidden className="h-1.5 w-1.5 rounded-full bg-success" />
+                {t("запись")} <b className="font-semibold text-foreground tabular-nums">{fmtRate(activity.at(-1)?.w ?? 0)}</b>
+              </span>
             </span>
           }
         >
-          <SectorHistoryChart points={details.history} range={range} />
+          <ActivityChart points={activity} height={190} />
         </Panel>
+      ) : (
+        <SmartUnavailableBox
+          id="disk-tab-activity-network"
+          tone="teal"
+          icon={<Signal className="h-4 w-4 text-teal-500" />}
+          title={t("Текущая нагрузка недоступна")}
+          hintId="hint-activity-network"
+          hint={t("Скорость чтения и записи измеряется для локальных дисков через счётчики Windows.")}
+          body={<>{details.target} — {t("нагрузка сетевого тома не измеряется; доступна история занятости и задержки доступа")}</>}
+        />
       )}
 
       {/* температура по записям истории */}
@@ -426,39 +441,24 @@ function DiskHistoryTab({ details, disk, activity, range, setRange, loading, pol
         </Panel>
       )}
 
-      {/* текущая скорость чтения/записи — только для локальных дисков */}
-      {details.kind !== "network" ? (
+      {/* секторы 05/197/198 — многослойный ступенчатый график */}
+      {hasSectors && (
         <Panel
-          id="disk-tab-activity-history"
-          title={t("Текущая нагрузка")}
-          hintId="hint-activity-history"
-          hint={t("Скорость чтения и записи физического диска в реальном времени; обновление раз в {v1} сек.", { v1: pollActivitySec })}
-          icon={<Activity className="h-4 w-4 text-info" />}
+          id="disk-tab-sector-history"
+          title={t("Состояние секторов")}
+          hintId="hint-sector-history"
+          hint={t("Счётчики SMART 05 (переназначенные), 197 (нестабильные) и 198 (неисправимые) на момент каждой записи истории. Рост значений — признак износа носителя.")}
+          icon={<AlertTriangle className="h-4 w-4 text-destructive" />}
           actions={
-            <span className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs">
-              <span className="inline-flex items-center gap-1.5 text-muted-foreground">
-                <span aria-hidden className="h-1.5 w-1.5 rounded-full bg-info" />
-                {t("чтение")} <b className="font-semibold text-foreground tabular-nums">{fmtRate(activity.at(-1)?.r ?? 0)}</b>
-              </span>
-              <span className="inline-flex items-center gap-1.5 text-muted-foreground">
-                <span aria-hidden className="h-1.5 w-1.5 rounded-full bg-success" />
-                {t("запись")} <b className="font-semibold text-foreground tabular-nums">{fmtRate(activity.at(-1)?.w ?? 0)}</b>
-              </span>
+            <span className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+              <span className="inline-flex items-center gap-1.5"><span aria-hidden className="h-1.5 w-1.5 rounded-full bg-destructive" />{t("Переназначенные")}</span>
+              <span className="inline-flex items-center gap-1.5"><span aria-hidden className="h-1.5 w-1.5 rounded-full bg-warning" />{t("Нестабильные")}</span>
+              <span className="inline-flex items-center gap-1.5"><span aria-hidden className="h-1.5 w-1.5 rounded-full bg-info" />{t("Неисправимые")}</span>
             </span>
           }
         >
-          <ActivityChart points={activity} height={190} />
+          <SectorHistoryChart points={details.history} range={range} />
         </Panel>
-      ) : (
-        <SmartUnavailableBox
-          id="disk-tab-activity-network"
-          tone="teal"
-          icon={<Signal className="h-4 w-4 text-teal-500" />}
-          title={t("Текущая нагрузка недоступна")}
-          hintId="hint-activity-network"
-          hint={t("Скорость чтения и записи измеряется для локальных дисков через счётчики Windows.")}
-          body={<>{details.target} — {t("нагрузка сетевого тома не измеряется; доступна история занятости и задержки доступа")}</>}
-        />
       )}
     </div>
   );
