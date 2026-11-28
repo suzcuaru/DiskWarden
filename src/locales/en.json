@@ -819,5 +819,13 @@
   "Флешки и внешние USB-диски появляются во всех вкладках вместе с постоянными — подключённый носитель виден через несколько секунд. По умолчанию включено.": "Flash drives and external USB disks appear in every tab alongside fixed ones — a connected drive shows up within a few seconds. Enabled by default.",
   "Съёмный носитель (USB)": "Removable media (USB)",
   "без изменений": "no change",
-  "мало данных": "not enough data"
+  "мало данных": "not enough data",
+  "Способ запуска": "Run mode",
+  "Либо повтор через интервал, либо дни недели и точное время — одно из двух": "Either repeat on an interval, or weekdays plus an exact time — one of the two",
+  "По интервалу": "By interval",
+  "По расписанию": "On schedule",
+  "Часы и минуты в 24-часовом формате": "Hours and minutes in 24-hour format",
+  "Укажите время запуска": "Set the start time",
+  "Часы": "Hours",
+  "Минуты": "Minutes"
 }

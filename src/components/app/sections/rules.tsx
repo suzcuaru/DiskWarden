@@ -58,7 +58,14 @@ interface RuleDraft {
   scheduleDays: number[];
   /** «ЧЧ:ММ» или "" — по интервалу */
   scheduleTime: string;
+  /** способ запуска по расписанию: интервал ИЛИ дни+время — взаимоисключающие */
+  scheduleMode: ScheduleMode;
 }
+
+type ScheduleMode = "interval" | "time";
+
+const HOUR_OPTIONS = Array.from({ length: 24 }, (_, h) => ({ value: String(h).padStart(2, "0"), label: String(h).padStart(2, "0") }));
+const MINUTE_OPTIONS = Array.from({ length: 60 }, (_, m) => ({ value: String(m).padStart(2, "0"), label: String(m).padStart(2, "0") }));
 
 const emptyDraft: RuleDraft = {
   name: "",
@@ -78,6 +85,7 @@ const emptyDraft: RuleDraft = {
   enabled: true,
   scheduleDays: [],
   scheduleTime: "",
+  scheduleMode: "interval",
 };
 
 interface RulesSectionProps {
@@ -145,6 +153,7 @@ export function RulesSection({ state, refresh }: RulesSectionProps) {
       enabled: r.enabled,
       scheduleDays: r.scheduleDays ?? [],
       scheduleTime: r.scheduleTime ?? "",
+      scheduleMode: (r.scheduleTime ?? "") !== "" ? "time" : "interval",
     });
     setDialogOpen(true);
   };
@@ -156,6 +165,11 @@ export function RulesSection({ state, refresh }: RulesSectionProps) {
     }
     if (draft.kind !== "files" && draft.diskIds.length === 0) {
       toast({ title: t("Выберите хотя бы один диск"), variant: "destructive" });
+      return;
+    }
+    const isTimed = draft.triggerType === "schedule" && draft.scheduleMode === "time";
+    if (isTimed && !/^\d{2}:\d{2}$/.test(draft.scheduleTime)) {
+      toast({ title: t("Укажите время запуска"), variant: "destructive" });
       return;
     }
     setSaving(true);
@@ -171,14 +185,14 @@ export function RulesSection({ state, refresh }: RulesSectionProps) {
         fileTypes: draft.fileTypes.length ? draft.fileTypes.join(",") : "*",
         olderThanDays: draft.olderThanDays === "" ? null : Number(draft.olderThanDays),
         triggerType: draft.triggerType,
-        intervalHours: draft.triggerType === "schedule" && draft.intervalHours !== "" ? Number(draft.intervalHours) : null,
+        intervalHours: draft.triggerType === "schedule" && !isTimed && draft.intervalHours !== "" ? Number(draft.intervalHours) : null,
         usagePercent: draft.triggerType === "usage" && draft.usagePercent !== "" ? Number(draft.usagePercent) : null,
         freeSpaceMb: draft.triggerType === "freespace" && draft.freeSpaceMb !== "" ? Number(draft.freeSpaceMb) : null,
         includeSubfolders: draft.includeSubfolders,
         deleteEmptyFolders: draft.deleteEmptyFolders,
         enabled: draft.enabled,
-        scheduleDays: draft.scheduleDays,
-        scheduleTime: draft.triggerType === "schedule" ? draft.scheduleTime : "",
+        scheduleDays: isTimed ? draft.scheduleDays : [],
+        scheduleTime: isTimed ? draft.scheduleTime : "",
       };
       const res = await fetchJson<{ ok?: boolean; error?: string }>(editing ? `/api/rules/${editing.id}` : "/api/rules", {
         method: editing ? "PUT" : "POST",
@@ -455,24 +469,28 @@ export function RulesSection({ state, refresh }: RulesSectionProps) {
 
           {draft.triggerType === "schedule" && (
             <>
-              <FormField id="rule-interval" label={t("Интервал запуска, ч")} hint={t("Как часто повторять очистку")} hintId="rule-interval-hint" htmlFor="rule-interval-input">
-                <Input id="rule-interval-input" type="number" min={1} value={draft.intervalHours} onChange={(e) => setDraft({ ...draft, intervalHours: e.target.value })} />
+              {/* одно из двух: интервал ИЛИ дни недели + точное время */}
+              <FormField id="rule-schedule-kind" label={t("Способ запуска")} hint={t("Либо повтор через интервал, либо дни недели и точное время — одно из двух")} hintId="rule-schedule-kind-hint">
+                <Segmented<ScheduleMode>
+                  id="rule-schedule-mode"
+                  ariaLabel={t("Способ запуска")}
+                  value={draft.scheduleMode}
+                  onChange={(v) => setDraft({ ...draft, scheduleMode: v, scheduleTime: v === "time" && draft.scheduleTime === "" ? "09:00" : draft.scheduleTime })}
+                  options={[
+                    { value: "interval", label: t("По интервалу") },
+                    { value: "time", label: t("По расписанию") },
+                  ]}
+                />
               </FormField>
 
-              {/* вместо интервала можно задать точное время запуска раз в сутки */}
-              <FormField id="rule-time" label={t("Время запуска")} hint={t("Пусто — по интервалу выше; иначе правило запустится раз в день в это время")} hintId="rule-time-hint" htmlFor="rule-time-input">
-                <div className="flex items-center gap-2">
-                  <Input id="rule-time-input" type="time" value={draft.scheduleTime} onChange={(e) => setDraft({ ...draft, scheduleTime: e.target.value })} className="w-36" />
-                  {draft.scheduleTime !== "" && (
-                    <Button id="rule-time-clear" size="sm" variant="ghost" onClick={() => setDraft({ ...draft, scheduleTime: "" })}>
-                      {t("убрать")}
-                    </Button>
-                  )}
-                </div>
-              </FormField>
-
-              {/* дни недели: пусто — каждый день */}
-              <FormField id="rule-days" label={t("Дни недели")} hint={t("Ничего не отмечено — запускать каждый день")} hintId="rule-days-hint">
+              {draft.scheduleMode === "interval" ? (
+                <FormField id="rule-interval" label={t("Интервал запуска, ч")} hint={t("Как часто повторять очистку")} hintId="rule-interval-hint" htmlFor="rule-interval-input">
+                  <Input id="rule-interval-input" type="number" min={1} value={draft.intervalHours} onChange={(e) => setDraft({ ...draft, intervalHours: e.target.value })} />
+                </FormField>
+              ) : (
+                <>
+                  {/* дни недели: пусто — каждый день */}
+                  <FormField id="rule-days" label={t("Дни недели")} hint={t("Ничего не отмечено — запускать каждый день")} hintId="rule-days-hint">
                 <div className="flex flex-wrap items-center gap-1.5" id="rule-days-chips">
                   {WD_KEYS.map((w, i) => {
                     const on = draft.scheduleDays.includes(i);
@@ -505,6 +523,17 @@ export function RulesSection({ state, refresh }: RulesSectionProps) {
                   </span>
                 </div>
               </FormField>
+
+                  {/* время: свои компактные селекты 24ч вместо системного AM/PM-пикера */}
+                  <FormField id="rule-time" label={t("Время запуска")} hint={t("Часы и минуты в 24-часовом формате")} hintId="rule-time-hint">
+                    <div className="flex items-center gap-2" id="rule-time-picker">
+                      <CustomSelect id="rule-time-hour" compact className="w-[4.5rem]" ariaLabel={t("Часы")} value={draft.scheduleTime.slice(0, 2)} onChange={(h) => setDraft({ ...draft, scheduleTime: `${h}:${draft.scheduleTime.slice(3, 5) || "00"}` })} options={HOUR_OPTIONS} />
+                      <span className="font-mono text-sm font-semibold text-muted-foreground">:</span>
+                      <CustomSelect id="rule-time-minute" compact className="w-[4.5rem]" ariaLabel={t("Минуты")} value={draft.scheduleTime.slice(3, 5)} onChange={(m) => setDraft({ ...draft, scheduleTime: `${draft.scheduleTime.slice(0, 2)}:${m}` })} options={MINUTE_OPTIONS} />
+                    </div>
+                  </FormField>
+                </>
+              )}
             </>
           )}
           {draft.triggerType === "usage" && (
