@@ -3,7 +3,7 @@
 import { useI18n, t } from "@/lib/i18n";
 
 import { useEffect, useState, type ReactNode } from "react";
-import { Minus, Monitor, Plus, Type, Wrench } from "lucide-react";
+import { Github, HardDrive, Minus, Monitor, Plus, RefreshCw, Star, Type, Wrench } from "lucide-react";
 import { useTheme } from "next-themes";
 import { toast } from "@/hooks/use-toast";
 import { Button } from "@/components/ui/button";
@@ -11,9 +11,9 @@ import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { cn } from "@/lib/utils";
 import { CustomSelect, Segmented } from "../custom-select";
-import { PageHeader, Panel, SettingSwitch, Spinner } from "../ui-kit";
+import { Badge, PageHeader, Panel, SettingSwitch, Spinner } from "../ui-kit";
 import { InfoHint } from "../custom-tooltip";
-import { fetchJson } from "@/lib/client-api";
+import { fetchJson, openUrl } from "@/lib/client-api";
 import { ConfirmOverlay } from "../ui-kit";
 import type { SettingsDTO, StateDTO } from "@/lib/types";
 
@@ -23,7 +23,27 @@ interface SettingsSectionProps {
 }
 
 /** Подразделы настроек: переключатель в шапке вкладки. */
-type SettingsView = "general" | "network" | "monitoring" | "data";
+type SettingsView = "general" | "network" | "monitoring" | "data" | "about";
+
+const GH_REPO_URL = "https://github.com/suzcuaru/DiskWarden";
+
+/** Сравнение версий «2.6.0»: >0 — a новее b. */
+function compareVer(a: string, b: string): number {
+  const pa = a.split(".").map((x) => parseInt(x, 10) || 0);
+  const pb = b.split(".").map((x) => parseInt(x, 10) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const d = (pa[i] ?? 0) - (pb[i] ?? 0);
+    if (d !== 0) return d;
+  }
+  return 0;
+}
+
+/** Результат проверки обновлений (последний релиз GitHub). */
+type UpdState =
+  | { state: "checking" }
+  | { state: "latest" }
+  | { state: "available"; tag: string; url: string }
+  | { state: "error"; err: string };
 
 /**
  * Лёгкая группа настроек: заголовок-ярлык и строки без панели-картона.
@@ -44,7 +64,25 @@ export function SettingsSection({ state, refresh }: SettingsSectionProps) {
   const [resetOpen, setResetOpen] = useState(false);
   const [resetting, setResetting] = useState(false);
   const [view, setView] = useState<SettingsView>("general");
+  const [upd, setUpd] = useState<UpdState | null>(null);
   const { setTheme } = useTheme();
+
+  /** Последний релиз GitHub сравнивается с текущей версией ядра. */
+  const checkUpdate = async () => {
+    setUpd({ state: "checking" });
+    try {
+      const r = await fetch("https://api.github.com/repos/suzcuaru/DiskWarden/releases/latest", { headers: { Accept: "application/vnd.github+json" } });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const j = (await r.json()) as { tag_name?: string; html_url?: string };
+      const tag = String(j.tag_name ?? "").trim();
+      if (!tag) throw new Error("нет тега релиза");
+      const url = String(j.html_url || `${GH_REPO_URL}/releases/latest`);
+      if (compareVer(tag.replace(/^v/i, ""), state.version) > 0) setUpd({ state: "available", tag, url });
+      else setUpd({ state: "latest" });
+    } catch (e) {
+      setUpd({ state: "error", err: e instanceof Error ? e.message : t("нет соединения") });
+    }
+  };
 
   const patch = async (key: string, value: Record<string, unknown>) => {
     setSavingKey(key);
@@ -132,6 +170,7 @@ export function SettingsSection({ state, refresh }: SettingsSectionProps) {
               { value: "network", label: t("Сеть и доступ") },
               { value: "monitoring", label: t("Мониторинг") },
               { value: "data", label: t("Данные") },
+              { value: "about", label: t("О программе") },
             ]}
           />
         }
@@ -139,7 +178,7 @@ export function SettingsSection({ state, refresh }: SettingsSectionProps) {
 
       {/* ── Общие: поведение, уведомления, оформление, язык ── */}
       {view === "general" && (
-        <div className="max-w-2xl space-y-8" id="settings-tab-general">
+        <div className="mx-auto w-full max-w-4xl space-y-8" id="settings-tab-general">
           <Section id="settings-general-behavior" title={t("Поведение")}>
             <SettingSwitch
               id="setting-autostart"
@@ -276,7 +315,7 @@ export function SettingsSection({ state, refresh }: SettingsSectionProps) {
 
       {/* ── Сеть и доступ: веб-доступ, API, диски ── */}
       {view === "network" && (
-        <div className="max-w-2xl space-y-8" id="settings-tab-network">
+        <div className="mx-auto w-full max-w-4xl space-y-8" id="settings-tab-network">
           <Section id="settings-network-web" title={t("Веб-доступ")}>
             <SettingSwitch
               id="setting-lan-access"
@@ -393,7 +432,7 @@ export function SettingsSection({ state, refresh }: SettingsSectionProps) {
 
       {/* ── Мониторинг: частота проверки, мониторы DWM ── */}
       {view === "monitoring" && (
-        <div className="max-w-2xl space-y-8" id="settings-tab-monitoring">
+        <div className="mx-auto w-full max-w-4xl space-y-8" id="settings-tab-monitoring">
           <Section id="settings-monitoring-poll" title={t("Частота проверки")}>
             <div className="flex items-center justify-between gap-3">
               <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
@@ -465,7 +504,7 @@ export function SettingsSection({ state, refresh }: SettingsSectionProps) {
 
       {/* ── Данные: журнал и история, хранилище, опасная зона ── */}
       {view === "data" && (
-        <div className="max-w-2xl space-y-8" id="settings-tab-data">
+        <div className="mx-auto w-full max-w-4xl space-y-8" id="settings-tab-data">
           <Section id="settings-data-logs" title={t("Журнал и история")}>
             <div className="flex items-center justify-between gap-3">
               <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
@@ -529,6 +568,85 @@ export function SettingsSection({ state, refresh }: SettingsSectionProps) {
               <Button id="btn-settings-reset" variant="outline" size="sm" onClick={() => setResetOpen(true)} disabled={resetting} className="border-destructive/40 text-destructive hover:bg-destructive/10 hover:text-destructive">
                 {resetting ? <Spinner className="h-3.5 w-3.5" /> : <Wrench className="h-3.5 w-3.5" />}
                 {t("Сбросить данные")}</Button>
+            </div>
+          </Section>
+        </div>
+      )}
+
+      {/* ── О программе: версия, автор, лицензия, обновления, GitHub ── */}
+      {view === "about" && (
+        <div className="mx-auto w-full max-w-3xl space-y-8" id="settings-tab-about">
+          <Section id="settings-about-program" title={t("Программа")}>
+            <div className="flex flex-wrap items-center gap-3 rounded-xl border border-border bg-muted/25 px-4 py-3" id="settings-about-card">
+              <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-success/10">
+                <HardDrive className="h-6 w-6 text-success" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-sm font-semibold">DiskWarden</span>
+                  <Badge variant="neutral" className="font-mono tabular-nums">{state.version}</Badge>
+                  <Badge variant="success">Apache-2.0</Badge>
+                </div>
+                <div className="mt-0.5 text-[11px] text-muted-foreground">{t("Мониторинг дисков, очистка мусора, автоархивация и мгновенный поиск файлов.")}</div>
+              </div>
+            </div>
+            <div className="flex items-center justify-between gap-3 rounded-xl border border-border bg-muted/25 px-3 py-2" id="settings-about-author">
+              <span className="shrink-0 text-xs text-muted-foreground">{t("Автор")}</span>
+              <span className="text-xs font-medium">suzcuaru</span>
+            </div>
+            <div className="flex items-center justify-between gap-3 rounded-xl border border-border bg-muted/25 px-3 py-2" id="settings-about-license">
+              <span className="shrink-0 text-xs text-muted-foreground">{t("Лицензия")}</span>
+              <span className="text-xs font-medium">Apache-2.0</span>
+            </div>
+            <div className="flex items-center justify-between gap-3 rounded-xl border border-border bg-muted/25 px-3 py-2" id="settings-about-source">
+              <span className="shrink-0 text-xs text-muted-foreground">{t("Исходный код")}</span>
+              <Button id="btn-settings-github" variant="outline" size="sm" className="gap-1.5" onClick={() => void openUrl(GH_REPO_URL)}>
+                <Github className="h-3.5 w-3.5" />
+                GitHub</Button>
+            </div>
+          </Section>
+
+          <Section id="settings-about-update" title={t("Обновления")}>
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-muted/25 px-3 py-2.5" id="settings-update-row">
+              <div className="min-w-0">
+                <div className="text-xs font-medium">{t("Проверка обновлений")}</div>
+                <div className="mt-0.5 text-[11px] text-muted-foreground" id="settings-update-status">
+                  {upd === null && t("Сверить установленную версию с последним релизом на GitHub")}
+                  {upd?.state === "checking" && (
+                    <span className="inline-flex items-center gap-1.5"><Spinner className="h-3 w-3" />{t("Проверяем…")}</span>
+                  )}
+                  {upd?.state === "latest" && <span className="font-medium text-success">{t("Установлена последняя версия")}</span>}
+                  {upd?.state === "available" && (
+                    <span className="font-medium text-warning">
+                      {t("Доступна новая версия")}{" "}{upd.tag}
+                      <button
+                        id="btn-settings-update-open"
+                        type="button"
+                        className="ml-2 underline underline-offset-2 hover:text-foreground"
+                        onClick={() => void openUrl(upd.url)}
+                      >
+                        {t("Открыть страницу релиза")}
+                      </button>
+                    </span>
+                  )}
+                  {upd?.state === "error" && <span className="text-destructive">{t("Не удалось проверить обновления")} — {upd.err}</span>}
+                </div>
+              </div>
+              <Button id="btn-settings-check-update" variant="outline" size="sm" onClick={() => void checkUpdate()} disabled={upd?.state === "checking"} className="gap-1.5">
+                {upd?.state === "checking" ? <Spinner className="h-3.5 w-3.5" /> : <RefreshCw className="h-3.5 w-3.5" />}
+                {t("Проверить обновления")}</Button>
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-success/25 bg-success/5 px-3 py-2.5" id="settings-star-row">
+              <div className="min-w-0 text-[11px] text-muted-foreground">{t("Если программа понравилась — поставьте звезду на GitHub, это помогает проекту.")}</div>
+              <Button
+                id="btn-settings-star"
+                variant="outline"
+                size="sm"
+                className="gap-1.5 border-warning/40 text-warning hover:bg-warning/10 hover:text-warning"
+                onClick={() => void openUrl(`${GH_REPO_URL}/stargazers`)}
+              >
+                <Star className="h-3.5 w-3.5" />
+                {t("Поставить звезду")}</Button>
             </div>
           </Section>
         </div>

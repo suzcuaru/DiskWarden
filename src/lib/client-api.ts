@@ -11,6 +11,16 @@ export async function pickFolder(): Promise<string | null> {
   return r?.path ?? null;
 }
 
+/** Открыть внешнюю ссылку в браузере по умолчанию (ядро разрешает только GitHub проекта). */
+export async function openUrl(url: string): Promise<boolean> {
+  const r = await fetchJson<{ ok: boolean }>("/api/open-url", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ url }),
+  });
+  return r?.ok === true;
+}
+
 export async function fetchJson<T = unknown>(url: string, init?: RequestInit): Promise<T | null> {
   try {
     const res = await fetch(url, init);

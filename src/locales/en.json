@@ -895,5 +895,22 @@
   "180+ дней, от 10 МБ": "180+ days, 10 MB+",
   "tmp/dmp/old, кэш-папки, логи 30+ дней": "tmp/dmp/old, cache folders, logs 30+ days",
   "Системный мусор не найден — всё уже чисто": "No system junk found — everything is already clean",
-  "Все алгоритмы поиска выключены в опциях": "All detection algorithms are disabled in the options"
+  "Все алгоритмы поиска выключены в опциях": "All detection algorithms are disabled in the options",
+  "О программе": "About",
+  "Программа": "Program",
+  "Мониторинг дисков, очистка мусора, автоархивация и мгновенный поиск файлов.": "Disk monitoring, junk cleanup, auto-archiving and instant file search.",
+  "Автор": "Author",
+  "Лицензия": "License",
+  "Исходный код": "Source code",
+  "Обновления": "Updates",
+  "Проверка обновлений": "Update check",
+  "Сверить установленную версию с последним релизом на GitHub": "Compare the installed version with the latest GitHub release",
+  "Установлена последняя версия": "You are running the latest version",
+  "Доступна новая версия": "New version available",
+  "Открыть страницу релиза": "Open release page",
+  "Не удалось проверить обновления": "Could not check for updates",
+  "нет соединения": "no connection",
+  "Проверить обновления": "Check for updates",
+  "Если программа понравилась — поставьте звезду на GitHub, это помогает проекту.": "If you like the app, give it a star on GitHub — it helps the project.",
+  "Поставить звезду": "Give a star"
 }

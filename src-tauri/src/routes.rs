@@ -1681,6 +1681,33 @@ async fn api_pick_folder() -> Response {
     Json(json!({ "path": picked })).into_response()
 }
 
+/// Открыть внешнюю ссылку в браузере по умолчанию. Разрешены только адреса
+/// проекта на GitHub (кнопки «О программе»: репозиторий, релизы, звезда).
+async fn api_open_url(body: Option<Json<Value>>) -> Response {
+    let Json(body) = body.unwrap_or(Json(json!({})));
+    let url = body.get("url").and_then(|v| v.as_str()).unwrap_or_default().trim().to_string();
+    let allowed = url.starts_with("https://github.com/suzcuaru/DiskWarden") || url == "https://github.com/suzcuaru";
+    if !allowed {
+        return bad("Открывать разрешено только страницы проекта на GitHub");
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        // пустой заголовок окна после start — чтобы кавычки URL не съел parsing
+        if std::process::Command::new("cmd").args(["/C", "start", "", &url]).creation_flags(CREATE_NO_WINDOW).spawn().is_err() {
+            return bad("Не удалось открыть браузер");
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if std::process::Command::new("xdg-open").arg(&url).spawn().is_err() {
+            return bad("Не удалось открыть браузер");
+        }
+    }
+    Json(json!({ "ok": true })).into_response()
+}
+
 // ───────────────────────── /api/space — анализ пространства диска ─────────────────────────
 
 /// Кэш последних анализов по дискам (живёт до пересканирования или удаления файлов).
@@ -2156,6 +2183,7 @@ pub fn router(state: SharedState) -> Router {
         .route("/index/search", get(api_index_search))
         .route("/index/reveal", post(api_index_reveal))
         .route("/pick-folder", post(api_pick_folder))
+        .route("/open-url", post(api_open_url))
         .route("/space/scan", post(api_space_scan))
         .route("/space/list", get(api_space_list))
         .route("/space/delete", post(api_space_delete))
