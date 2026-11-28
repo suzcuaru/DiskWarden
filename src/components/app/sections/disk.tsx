@@ -15,7 +15,7 @@ import { Segmented } from "../custom-select";
 import { InfoHint } from "../custom-tooltip";
 import { DataTable, Th, EmptyState, ErrorState, HealthBadge, HeroTile, LoadingRows, Panel, ProgressBar, RingGaugeCenter, Spinner, StatTile, TemperatureBadge, TRIGGER_META, diskAlertLevel, alertOutline, tempLevelTone, lifeLevel, toneText, toneFill } from "../ui-kit";
 import { SpaceAnalyzerDialog } from "./space-analyzer";
-import { Area, AreaChart, CartesianGrid, Line, LineChart, ReferenceLine, ResponsiveContainer, Tooltip as RTooltip, XAxis, YAxis } from "recharts";
+import { Area, AreaChart, CartesianGrid, ComposedChart, Line, LineChart, ReferenceLine, ResponsiveContainer, Tooltip as RTooltip, XAxis, YAxis } from "recharts";
 import { TEMP_CRIT, TEMP_WARN } from "@/lib/levels";
 import type { ActivityPoint, CleanupRuleDTO, DiskDTO, DiskDetailsDTO, DriveLifeDTO, HistoryPoint, StateDTO } from "@/lib/types";
 
@@ -184,7 +184,7 @@ export function DiskSection({ state, diskId, onBack, onOpenCleanup, onCreateRule
             <div className="w-full shrink-0 space-y-1.5 lg:w-[23rem]" id="disk-tab-activity">
               <div className="flex items-center gap-1.5 text-xs font-semibold text-muted-foreground">
                 {t("Активность (сейчас)")}
-                <InfoHint id="hint-disk-activity" content={t("Скорость чтения и записи физического диска в реальном времени; обновление раз в {v1} сек.", { v1: state.settings.pollActivitySec || 10 })} />
+                <InfoHint id="hint-disk-activity" content={t("Скорость чтения и записи и нагрузка диска (% активного времени, как в диспетчере задач) в реальном времени; обновление раз в {v1} сек.", { v1: state.settings.pollActivitySec || 10 })} />
               </div>
               <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs">
                 <span className="inline-flex items-center gap-1.5 text-muted-foreground">
@@ -988,8 +988,9 @@ function ActivityChart({ points, height = 116 }: { points: ActivityPoint[]; heig
     <div className="w-full" data-testid="activity-chart" style={{ height }}>
       <ResponsiveContainer width="100%" height="100%" debounce={200}>
         {/* чтение — синее, запись — зелёная, с мягкой заливкой под линией;
-            пунктир — занятость диска в % (правая ось 0–100) */}
-        <LineChart data={data} margin={{ top: 6, right: 2, bottom: 0, left: 4 }}>
+            пунктир — нагрузка диска в % (правая ось 0–100).
+            именно ComposedChart: Area внутри LineChart recharts молча игнорирует */}
+        <ComposedChart data={data} margin={{ top: 6, right: 2, bottom: 0, left: 4 }}>
           <defs>
             <linearGradient id={`act-r-${gradId}`} x1="0" y1="0" x2="0" y2="1">
               <stop offset="0%" stopColor="var(--info)" stopOpacity={0.28} />
@@ -1036,7 +1037,7 @@ function ActivityChart({ points, height = 116 }: { points: ActivityPoint[]; heig
                   <div className="mt-1 text-muted-foreground">{t("чтение")}{" "}<span className="font-semibold text-foreground">{p.r.toFixed(2)} {t("МБ/с")}</span></div>
                   <div className="text-muted-foreground">{t("запись")}{" "}<span className="font-semibold text-foreground">{p.w.toFixed(2)} {t("МБ/с")}</span></div>
                   {p.u != null && (
-                    <div className="text-muted-foreground">{t("занято")}{" "}<span className="font-semibold text-foreground">{Math.round(p.u)}%</span></div>
+                    <div className="text-muted-foreground">{t("нагрузка")}{" "}<span className="font-semibold text-foreground">{Math.round(p.u)}%</span></div>
                   )}
                 </div>
               );
@@ -1046,7 +1047,7 @@ function ActivityChart({ points, height = 116 }: { points: ActivityPoint[]; heig
           <Area yAxisId="speed" type="monotone" dataKey="w" stroke="var(--success)" strokeWidth={1.8} fill={`url(#act-w-${gradId})`} dot={false} connectNulls animationDuration={450} animationEasing="ease-out" />
           <Area yAxisId="speed" type="monotone" dataKey="r" stroke="var(--info)" strokeWidth={1.8} fill={`url(#act-r-${gradId})`} dot={false} connectNulls animationDuration={450} animationEasing="ease-out" />
           <Line yAxisId="usage" type="monotone" dataKey="u" stroke="var(--muted-foreground)" strokeWidth={1.5} strokeDasharray="5 4" dot={false} connectNulls animationDuration={450} animationEasing="ease-out" />
-        </LineChart>
+        </ComposedChart>
       </ResponsiveContainer>
     </div>
   );

@@ -12,7 +12,8 @@ pub struct ActivityPoint {
     pub t: i64,
     pub r: f64, // байт/с — чтение
     pub w: f64, // байт/с — запись
-    /// занятость тома в процентах на момент сэмпла (линия «использование диска»)
+    /// нагрузка диска в процентах (% активного времени, как «Время активности»
+    /// в диспетчере задач) — насколько диск нагружен СЕЙЧАС, а не объём данных
     pub u: f64,
 }
 
@@ -22,6 +23,8 @@ static PREV: Mutex<Option<HashMap<i64, PrevSample>>> = Mutex::new(None); // кл
 struct PrevSample {
     read: u64,
     write: u64,
+    /// накопительный PercentIdleTime (100-нс единицы) — для расчёта активного времени
+    idle: u64,
     at: Instant,
 }
 
@@ -78,26 +81,30 @@ fn sample() {
         // integer, expected f64»), sample() молча выходил и буфер оставался пуст
         DiskReadBytesPersec: Option<u64>,
         DiskWriteBytesPersec: Option<u64>,
+        // накопительное время простоя диска в 100-нс единицах —
+        // нагрузка = 100% − Δпростой / Δвремя (как «Время активности» диспетчера задач)
+        PercentIdleTime: Option<u64>,
     }
 
     let Ok(com) = COMLibrary::new() else { return };
     let Ok(wmi) = WMIConnection::new(com) else { return };
 
     let perf: Vec<PerfDisk> = match wmi.raw_query(
-        "SELECT Name, DiskReadBytesPersec, DiskWriteBytesPersec FROM Win32_PerfRawData_PerfDisk_PhysicalDisk",
+        "SELECT Name, DiskReadBytesPersec, DiskWriteBytesPersec, PercentIdleTime FROM Win32_PerfRawData_PerfDisk_PhysicalDisk",
     ) {
         Ok(v) => v,
         Err(_) => return,
     };
 
     // индекс физического диска → накопительные счётчики (Name вида "0 C:")
-    let mut now_counters: HashMap<i64, (u64, u64)> = HashMap::new();
+    let mut now_counters: HashMap<i64, (u64, u64, u64)> = HashMap::new();
     for p in perf {
         let mut it = p.Name.splitn(2, ' ');
         let Ok(idx) = it.next().unwrap_or("").parse::<i64>() else { continue };
         let read = p.DiskReadBytesPersec.unwrap_or(0);
         let write = p.DiskWriteBytesPersec.unwrap_or(0);
-        now_counters.insert(idx, (read, write));
+        let idle = p.PercentIdleTime.unwrap_or(0);
+        now_counters.insert(idx, (read, write, idle));
     }
 
     // буква тома → индекс физического диска
@@ -108,22 +115,26 @@ fn sample() {
     let mut hist = HISTORY.lock().unwrap_or_else(|p| p.into_inner()).take().unwrap_or_default();
 
     for (letter, idx) in &letter_to_idx {
-        let Some((r_raw, w_raw)) = now_counters.get(idx) else { continue };
-        let (r_bps, w_bps) = match prev_map.get(idx) {
+        let Some((r_raw, w_raw, idle_raw)) = now_counters.get(idx) else { continue };
+        let (r_bps, w_bps, busy_pct) = match prev_map.get(idx) {
             Some(prev) => {
                 let dt = prev.at.elapsed().as_secs_f64().max(0.001);
-                (
+                let speed = (
                     r_raw.saturating_sub(prev.read) as f64 / dt,
                     w_raw.saturating_sub(prev.write) as f64 / dt,
-                )
+                );
+                // % активного времени: доля интервала, когда диск НЕ простаивал
+                let dt_100ns = dt * 10_000_000.0;
+                let idle_delta = idle_raw.saturating_sub(prev.idle) as f64;
+                let busy = if dt_100ns > 0.0 { 100.0 * (1.0 - idle_delta / dt_100ns) } else { 0.0 };
+                (speed.0, speed.1, busy.clamp(0.0, 100.0))
             }
-            None => (0.0, 0.0), // первый сэмпл — без скорости
+            None => (0.0, 0.0, 0.0), // первый сэмпл — без скорости и нагрузки
         };
-        prev_map.insert(*idx, PrevSample { read: *r_raw, write: *w_raw, at: Instant::now() });
+        prev_map.insert(*idx, PrevSample { read: *r_raw, write: *w_raw, idle: *idle_raw, at: Instant::now() });
 
         let pts = hist.entry(letter.clone()).or_default();
-        let usage = disk_usage(&format!("{letter}:\\"));
-        pts.push(ActivityPoint { t: now, r: r_bps, w: w_bps, u: usage });
+        pts.push(ActivityPoint { t: now, r: r_bps, w: w_bps, u: busy_pct });
         if pts.len() > POINTS_KEEP {
             pts.remove(0);
         }
@@ -131,26 +142,6 @@ fn sample() {
 
     *PREV.lock().unwrap_or_else(|p| p.into_inner()) = Some(prev_map);
     *HISTORY.lock().unwrap_or_else(|p| p.into_inner()) = Some(hist);
-}
-
-/// Занятость тома в процентах (для линии использования диска на графике активности).
-#[cfg(windows)]
-fn disk_usage(root: &str) -> f64 {
-    use windows::core::PCWSTR;
-    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-    let rootw: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
-    let mut total: u64 = 0;
-    let mut free: u64 = 0;
-    let ok = unsafe { GetDiskFreeSpaceExW(PCWSTR(rootw.as_ptr()), None, Some(&mut total), Some(&mut free)) };
-    if !ok.is_ok() || total == 0 {
-        return 0.0;
-    }
-    ((total - free) as f64 * 100.0 / total as f64).clamp(0.0, 100.0)
-}
-
-#[cfg(not(windows))]
-fn disk_usage(_root: &str) -> f64 {
-    0.0
 }
 
 #[cfg(not(windows))]

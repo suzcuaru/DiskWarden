@@ -916,5 +916,7 @@
   "Скачать и установить": "Download and install",
   "Скачиваем…": "Downloading…",
   "Обновление запущено": "Update started",
-  "Установщик закроет программу, установит новую версию и запустит её — это занимает пару минут": "The installer will close the app, install the new version and launch it — this takes a couple of minutes"
+  "Установщик закроет программу, установит новую версию и запустит её — это занимает пару минут": "The installer will close the app, install the new version and launch it — this takes a couple of minutes",
+  "нагрузка": "load",
+  "Скорость чтения и записи и нагрузка диска (% активного времени, как в диспетчере задач) в реальном времени; обновление раз в {v1} сек.": "Disk read/write speed and load (% active time, as in Task Manager) in real time; refresh every {v1} s."
 }
