@@ -3,7 +3,7 @@
 import { t, plural, numberLocale } from "@/lib/i18n";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Copy, HardDriveDownload, Network, Search, Sparkles, Trash2 } from "lucide-react";
+import { ChevronDown, Copy, HardDriveDownload, Network, Search, Sparkles, Trash2 } from "lucide-react";
 import { toast } from "@/hooks/use-toast";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -21,6 +21,32 @@ interface ScanResponse {
   durationMs: number;
   latencyMs: number;
   categories: JunkCategoryResult[];
+}
+
+interface JunkFileDTO {
+  p: string;
+  s: number;
+  m: number;
+}
+
+interface DiskJunkDTO {
+  diskId: string;
+  code: string;
+  target: string;
+  big: JunkFileDTO[];
+  bigBytes: number;
+  old: JunkFileDTO[];
+  oldBytes: number;
+  known: JunkFileDTO[];
+  knownBytes: number;
+}
+
+interface JunkScanResponse {
+  scope: "disks";
+  junk: DiskJunkDTO[];
+  categories: JunkCategoryResult[];
+  diskIds: string[];
+  durationMs: number;
 }
 
 interface DupScanResponse {
@@ -69,7 +95,13 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
   const [dupSearching, setDupSearching] = useState(false);
   const [phase, setPhase] = useState<Phase>("list");
   const [result, setResult] = useState<{ bytes: number; files: number; failed: number; target: number; cats: CleanupCatResult[] } | null>(null);
-  const [confirm, setConfirm] = useState<"junk" | "dup" | null>(null);
+  const [confirm, setConfirm] = useState<"junk" | "junk-del" | "dup" | null>(null);
+  // умный поиск мусора на дисках: три корзины на диск
+  const [junk, setJunk] = useState<DiskJunkDTO[] | null>(null);
+  const [netCats, setNetCats] = useState<JunkCategoryResult[]>([]);
+  const [bucketSel, setBucketSel] = useState<Set<string>>(new Set());
+  const [openBuckets, setOpenBuckets] = useState<Set<string>>(new Set());
+  const [deleting, setDeleting] = useState(false);
 
   // по умолчанию выбран только системный диск
   useEffect(() => {
@@ -85,6 +117,10 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
     setChecked({});
     setDup(null);
     setDupChecked({});
+    setJunk(null);
+    setNetCats([]);
+    setBucketSel(new Set());
+    setOpenBuckets(new Set());
     setPhase("list");
     setResult(null);
     setConfirm(null);
@@ -95,8 +131,8 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
     resetModal();
   };
 
-  /** Проверка выбранных дисков: мусор сразу, дубликаты — если включены. */
-  const proceed = useCallback(
+  /** Проверка выбранных дисков: умный поиск мусора на томах + дубликаты по желанию. */
+  const proceedDisks = useCallback(
     async (ids?: string[]) => {
       const target = ids && ids.length ? ids : disks;
       if (target.length === 0) return;
@@ -104,10 +140,10 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
       setScanning(true);
       if (withDup) setDupSearching(true);
       try {
-        const junkJob = fetchJson<ScanResponse>("/api/cleanup/scan", {
+        const junkJob = fetchJson<JunkScanResponse>("/api/cleanup/scan", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ diskIds: target }),
+          body: JSON.stringify({ diskIds: target, scope: "disks" }),
         });
         const dupJob = withDup
           ? fetchJson<DupScanResponse>("/api/duplicates/scan", {
@@ -117,9 +153,11 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
             })
           : Promise.resolve(null);
         const j = await junkJob;
-        if (j && j.categories) {
-          setScan(j);
-          setChecked(Object.fromEntries(j.categories.filter((c) => c.bytes > 0 && c.available).map((c) => [c.categoryId, true])));
+        if (j) {
+          setJunk(j.junk ?? []);
+          const net = j.categories ?? [];
+          setNetCats(net);
+          setChecked(Object.fromEntries(net.filter((c) => c.bytes > 0 && c.available).map((c) => [c.categoryId, true])));
         }
         const d = await dupJob;
         if (d && d.groups) {
@@ -140,6 +178,25 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
     [disks, withDup, dupMinMb],
   );
 
+  /** Системный мусор: отдельная проверка, диски не участвуют. */
+  const proceedSystem = useCallback(async () => {
+    resetModal();
+    setScanning(true);
+    try {
+      const j = await fetchJson<ScanResponse>("/api/cleanup/scan", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ scope: "system" }),
+      });
+      if (j && j.categories) {
+        setScan(j);
+        setChecked(Object.fromEntries(j.categories.filter((c) => c.bytes > 0 && c.available).map((c) => [c.categoryId, true])));
+      }
+    } finally {
+      setScanning(false);
+    }
+  }, []);
+
   const totalScannedBytes = scan?.categories.reduce((a, c) => a + (checked[c.categoryId] ? c.bytes : 0), 0) ?? 0;
   const maxBytes = Math.max(0, ...(scan?.categories.map((c) => c.bytes) ?? [0]));
 
@@ -157,6 +214,68 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
     }
     return { paths, bytes };
   }, [dup, dupChecked]);
+
+  /** Выбранные корзины мусора: пути по дискам и объём. */
+  const junkSelection = useMemo(() => {
+    const paths: string[] = [];
+    const byDisk = new Map<string, string[]>();
+    let count = 0;
+    let bytes = 0;
+    for (const j of junk ?? []) {
+      const buckets: [string, JunkFileDTO[]][] = [["big", j.big], ["old", j.old], ["known", j.known]];
+      const diskPaths: string[] = [];
+      for (const [bucket, files] of buckets) {
+        if (!bucketSel.has(`${j.diskId}:${bucket}`)) continue;
+        for (const f of files) {
+          paths.push(f.p);
+          diskPaths.push(f.p);
+          count += 1;
+          bytes += f.s;
+        }
+      }
+      if (diskPaths.length) byDisk.set(j.diskId, diskPaths);
+    }
+    return { paths, byDisk, count, bytes };
+  }, [junk, bucketSel]);
+
+  const netCatSel = useMemo(() => {
+    const on = netCats.filter((c) => checked[c.categoryId]);
+    return { ids: on.map((c) => c.categoryId), bytes: on.reduce((a, c) => a + c.bytes, 0) };
+  }, [netCats, checked]);
+
+  /** Удалить выбранный мусор с дисков: всегда в корзину — восстановимо. */
+  const deleteJunk = async () => {
+    setConfirm(null);
+    setDeleting(true);
+    try {
+      let deleted = 0;
+      let freed = 0;
+      for (const [diskId, paths] of junkSelection.byDisk) {
+        const res = await fetchJson<{ deleted?: number; freedBytes?: number }>("/api/space/delete", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ diskId, paths, mode: "recycle" }),
+        });
+        deleted += res?.deleted ?? 0;
+        freed += res?.freedBytes ?? 0;
+      }
+      if (netCatSel.ids.length) {
+        const netDiskIds = state.disks.filter((d) => d.kind === "network").map((d) => d.id);
+        const res = await fetchJson<{ freedBytes?: number; filesTotal?: number }>("/api/cleanup/run", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ diskIds: netDiskIds, categories: netCatSel.ids }),
+        });
+        deleted += res?.filesTotal ?? 0;
+        freed += res?.freedBytes ?? 0;
+      }
+      toast({ title: t("Удалено {v1} ({v2})", { v1: deleted.toLocaleString(numberLocale), v2: fmtBytes(freed) }), description: t("Файлы можно восстановить из корзины") });
+      resetModal();
+      await refresh();
+    } finally {
+      setDeleting(false);
+    }
+  };
 
   const runCleanup = async () => {
     const cats = Object.entries(checked).filter(([, v]) => v).map(([k]) => k);
@@ -218,8 +337,8 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
     if (scan) setScan(null);
   };
 
-  const modalOpen = scan !== null || scanning || dup !== null;
-  const busy = phase === "cleaning" || phase === "dupdeleting";
+  const modalOpen = scan !== null || junk !== null || scanning || dup !== null;
+  const busy = phase === "cleaning" || phase === "dupdeleting" || deleting;
   return (
     <div className="space-y-4" data-testid="section-cleanup">
       <PageHeader
@@ -227,16 +346,28 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
         title={t("Очистка")}
         description={t("Проверьте диски: программа найдёт мусор (корзина, временные файлы, кэши), а по желанию — и дубликаты. Перед удалением всегда показывается подтверждение.")}
         actions={
-          <Button
-            id="btn-junk-scan"
-            onClick={() => void proceed()}
-            disabled={scanning || disks.length === 0}
-            className="h-6 min-w-36 gap-1.5 px-2 text-[11px]"
-            title={t("Системный мусор общий для всего компьютера, а корзина включает все локальные диски — поэтому при выборе нескольких локальных дисков он считается один раз. Для сетевых ресурсов добавляются их временные папки и кэш превью.")}
-          >
-            {scanning ? <Spinner className="h-3 w-3" /> : <Search className="h-3 w-3" />}
-            {scanning ? t("Проверяем…") : t("Проверить выбранные")}
-          </Button>
+          <>
+            <Button
+              id="btn-junk-scan-system"
+              onClick={() => void proceedSystem()}
+              disabled={scanning}
+              className="h-6 gap-1.5 px-2 text-[11px]"
+              title={t("Системный мусор: временные файлы, кэши, старые загрузки и корзина — один на весь компьютер, диски не участвуют")}
+            >
+              {scanning ? <Spinner className="h-3 w-3" /> : <Sparkles className="h-3 w-3" />}
+              {t("Системный мусор")}
+            </Button>
+            <Button
+              id="btn-junk-scan"
+              onClick={() => void proceedDisks()}
+              disabled={scanning || disks.length === 0}
+              className="h-6 min-w-36 gap-1.5 px-2 text-[11px]"
+              title={t("Умный поиск мусора на выбранных дисках: крупные файлы, старые файлы и известный мусор. Игры, система и Program Files не трогаются. Дубликаты — отдельной опцией ниже.")}
+            >
+              {scanning ? <Spinner className="h-3 w-3" /> : <Search className="h-3 w-3" />}
+              {scanning ? t("Проверяем…") : t("Проверить диски")}
+            </Button>
+          </>
         }
       />
 
@@ -296,7 +427,7 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
                     onClick={(e) => {
                       e.stopPropagation();
                       changeDisks([d.id]);
-                      void proceed([d.id]);
+                      void proceedDisks([d.id]);
                     }}
                   >
                     <Search className="h-3.5 w-3.5" />
@@ -338,7 +469,40 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
             {disks.map((id) => state.disks.find((d) => d.id === id)?.code.toUpperCase()).filter(Boolean).join(", ")}
           </span>
         )}
-        footer={phase === "list" && (
+        footer={
+          phase === "list" && junk ? (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-muted/20 px-3 py-2.5" id="junk-disk-actions">
+              <div className="text-xs text-muted-foreground tabular-nums" data-testid="junk-selection">
+                {t("Выделено: {n} ({v})", { n: (junkSelection.count + netCatSel.ids.length).toLocaleString(numberLocale), v: fmtBytes(junkSelection.bytes + netCatSel.bytes) })}
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {dup && dupSelected.paths.length > 0 && (
+                  <Button
+                    id="btn-dup-delete-junk"
+                    variant="outline"
+                    size="sm"
+                    className="border-warning/40 text-warning hover:bg-warning/10"
+                    disabled={deleting}
+                    onClick={() => setConfirm("dup")}
+                  >
+                    <Copy className="h-4 w-4" />
+                    {t("Удалить дубликаты")}
+                  </Button>
+                )}
+                <Button
+                  id="btn-junk-delete"
+                  variant="outline"
+                  size="sm"
+                  className="border-warning/40 text-warning hover:bg-warning/10"
+                  disabled={deleting || (junkSelection.count === 0 && netCatSel.ids.length === 0)}
+                  onClick={() => setConfirm("junk-del")}
+                >
+                  <Trash2 className="h-4 w-4" />
+                  {t("Удалить в корзину")}
+                </Button>
+              </div>
+            </div>
+          ) : phase === "list" && scan ? (
           <div className="flex flex-wrap items-center justify-between gap-3 bg-muted/20 rounded-lg px-3 py-2.5 -mx-1" id="cleanup-actions">
             <div>
               <div className="text-[11px] uppercase tracking-wide text-muted-foreground">{t("Можно очистить")}</div>
@@ -366,7 +530,8 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
               )}
             </div>
           </div>
-        )}
+          )
+        : null}
       >
               {phase === "cleaning" || phase === "dupdeleting" ? (
                 <div className="flex flex-col items-center gap-3 py-6" data-testid="clean-progress">
@@ -445,6 +610,120 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
                           </div>
                         </label>
                       ))}
+                    </div>
+                  )}
+
+                  {/* умный мусор на выбранных дисках: корзины по томам */}
+                  {junk && (
+                    <div className="space-y-4" id="junk-disk-list" data-testid="junk-disk-list">
+                      {netCats.filter((c) => c.bytes > 0 || c.available).length > 0 && (
+                        <div className="space-y-1.5">
+                          <div className="px-1 text-xs font-semibold uppercase tracking-wide text-muted-foreground">{t("Сетевые ресурсы")}</div>
+                          {netCats.map((c) => (
+                            <label
+                              key={c.categoryId}
+                              id={`junk-row-${c.categoryId}`}
+                              className={cn(
+                                "flex cursor-pointer items-center gap-3 rounded-lg border border-border bg-card px-3 py-2 transition-colors hover:bg-accent/40",
+                                c.bytes === 0 && "opacity-60",
+                                checked[c.categoryId] && "border-success/40 bg-success/5",
+                              )}
+                            >
+                              <Checkbox
+                                id={`junk-check-${c.categoryId}`}
+                                checked={checked[c.categoryId] ?? false}
+                                onCheckedChange={(v) => setChecked((prev) => ({ ...prev, [c.categoryId]: v === true }))}
+                                disabled={c.bytes === 0}
+                              />
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-baseline justify-between gap-x-3">
+                                  <span className="truncate text-sm font-medium">{t(c.label)}</span>
+                                  <span className={cn("shrink-0 font-mono text-xs tabular-nums", c.bytes > 0 ? "font-semibold text-foreground" : "text-muted-foreground")}>{fmtBytes(c.bytes)}</span>
+                                </div>
+                                <div className="truncate font-mono text-[11px] text-muted-foreground/80">{c.path}</div>
+                              </div>
+                            </label>
+                          ))}
+                        </div>
+                      )}
+                      {junk.map((j) => {
+                        const buckets: { id: string; title: string; hint: string; files: JunkFileDTO[]; total: number }[] = [
+                          { id: "big", title: t("Крупные файлы"), hint: t("от 100 МБ — вне системных папок и игр"), files: j.big, total: j.bigBytes },
+                          { id: "old", title: t("Старые файлы"), hint: t("180+ дней без изменений, от 10 МБ"), files: j.old, total: j.oldBytes },
+                          { id: "known", title: t("Известный мусор"), hint: t("tmp/dmp/old, Thumbs.db, содержимое cache/tmp и логи 30+ дней"), files: j.known, total: j.knownBytes },
+                        ];
+                        const anyBucket = buckets.some((b) => b.files.length > 0);
+                        return (
+                          <div key={j.diskId} className="space-y-1.5">
+                            <div className="px-1 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                              {j.code.toUpperCase()} · {j.target}
+                            </div>
+                            {!anyBucket && (
+                              <div className="rounded-lg border border-dashed border-border px-3 py-3 text-xs text-muted-foreground">
+                                {t("Мусора на этом диске не найдено — большие файлы игр и системы не считаем мусором")}
+                              </div>
+                            )}
+                            {buckets.map((b) => {
+                              const bkey = `${j.diskId}:${b.id}`;
+                              const on = bucketSel.has(bkey);
+                              const open = openBuckets.has(bkey);
+                              if (b.files.length === 0) return null;
+                              return (
+                                <div key={bkey} id={`junk-bucket-${bkey}`} className={cn("rounded-lg border px-3 py-2 transition-colors", on ? "border-success/40 bg-success/5" : "border-border bg-card")}>
+                                  <div className="flex items-center gap-3">
+                                    <Checkbox
+                                      id={`junk-bucket-check-${bkey}`}
+                                      checked={on}
+                                      onCheckedChange={(v) =>
+                                        setBucketSel((prev) => {
+                                          const next = new Set(prev);
+                                          if (v === true) next.add(bkey);
+                                          else next.delete(bkey);
+                                          return next;
+                                        })
+                                      }
+                                    />
+                                    <button
+                                      type="button"
+                                      className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                                      onClick={() =>
+                                        setOpenBuckets((prev) => {
+                                          const next = new Set(prev);
+                                          if (next.has(bkey)) next.delete(bkey);
+                                          else next.add(bkey);
+                                          return next;
+                                        })
+                                      }
+                                    >
+                                      <ChevronDown className={cn("h-3.5 w-3.5 shrink-0 text-muted-foreground transition-transform", !open && "-rotate-90")} />
+                                      <span className="min-w-0">
+                                        <span className="block truncate text-sm font-medium">{b.title}</span>
+                                        <span className="block truncate text-[11px] text-muted-foreground">{b.hint}</span>
+                                      </span>
+                                    </button>
+                                    <span className="shrink-0 font-mono text-xs text-muted-foreground tabular-nums">
+                                      {b.files.length} {plural(b.files.length, "файл", "файла", "файлов")}
+                                    </span>
+                                    <span className="shrink-0 font-mono text-xs font-semibold tabular-nums">{fmtBytes(b.total)}</span>
+                                  </div>
+                                  {open && (
+                                    <div className="app-scroll mt-2 max-h-44 space-y-0.5 overflow-auto rounded-md bg-muted/30 p-2">
+                                      {b.files.map((f) => (
+                                        <div key={f.p} className="flex items-center justify-between gap-2 font-mono text-[11px]">
+                                          <span className="min-w-0 truncate text-foreground/70" title={f.p}>
+                                            {f.p}
+                                          </span>
+                                          <span className="shrink-0 text-muted-foreground tabular-nums">{fmtBytes(f.s)}</span>
+                                        </div>
+                                      ))}
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        );
+                      })}
                     </div>
                   )}
 

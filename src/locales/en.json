@@ -870,5 +870,19 @@
   "Свой язык — файл-словарь (например de.json) в папке locales у программы или в %ProgramData%\\DiskWarden\\locales и перезапуск.": "Custom language — put a dictionary file (e.g. de.json) into the locales folder next to the program or into %ProgramData%\\DiskWarden\\locales (shared by all users) and restart.",
   "Ресурс": "Life",
   "Работает": "Running",
-  "Актив.": "Active"
+  "Актив.": "Active",
+  "Старые загрузки (30+ дней)": "Old downloads (30+ days)",
+  "Отметьте, что удалять. Если ничего не отмечено — безопасный набор: временные файлы, кэши и старые загрузки, без корзины": "Pick what to delete. If nothing is selected — the safe set: temp files, caches and old downloads, no Recycle Bin",
+  "Крупные файлы": "Large files",
+  "Старые файлы": "Old files",
+  "Известный мусор": "Known junk",
+  "от 100 МБ — вне системных папок и игр": "100 MB or larger — outside system folders and games",
+  "180+ дней без изменений, от 10 МБ": "180+ days unchanged, 10 MB or larger",
+  "tmp/dmp/old, Thumbs.db, содержимое cache/tmp и логи 30+ дней": "tmp/dmp/old, Thumbs.db, cache/tmp folder contents and logs 30+ days",
+  "Мусора на этом диске не найдено — большие файлы игр и системы не считаем мусором": "No junk found on this disk — large game and system files are not considered junk",
+  "Удалить в корзину": "Move to Recycle Bin",
+  "Проверить диски": "Scan disks",
+  "Системный мусор: временные файлы, кэши, старые загрузки и корзина — один на весь компьютер, диски не участвуют": "System junk: temp files, caches, old downloads and the Recycle Bin — one for the whole computer, disks are not involved",
+  "Умный поиск мусора на выбранных дисках: крупные файлы, старые файлы и известный мусор. Игры, система и Program Files не трогаются. Дубликаты — отдельной опцией ниже.": "Smart junk scan on the selected disks: large files, old files and known junk. Games, system and Program Files are never touched. Duplicates are a separate option below.",
+  "Системный мусор": "System junk"
 }

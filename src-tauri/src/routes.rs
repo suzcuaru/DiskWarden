@@ -847,10 +847,52 @@ async fn api_junk_categories() -> Response {
 
 async fn api_cleanup_scan(State(st): State<SharedState>, body: Option<Json<Value>>) -> Response {
     let Json(body) = body.unwrap_or(Json(json!({})));
+    // scope «system» — только системные категории (том Windows/профиль, загрузки);
+    // scope «disks» — умный поиск мусора НА выбранных дисках (крупное/старое/известное)
+    let scope = body.get("scope").and_then(|v| v.as_str()).unwrap_or("system").to_string();
     let sel = match selected_disks(&body) {
         Ok(v) => v,
         Err(r) => return r,
     };
+
+    if scope == "disks" {
+        let t0 = std::time::Instant::now();
+        let mut junk: Vec<serde_json::Value> = Vec::new();
+        let mut net_results: Vec<JunkCategoryResult> = Vec::new();
+        for d in sel.iter().filter(|d| d.kind == "local") {
+            let d2 = d.clone();
+            if let Ok(j) = tokio::task::spawn_blocking(move || ops::scan_disk_junk(&d2)).await {
+                junk.push(serde_json::to_value(&j).unwrap_or(json!({})));
+            }
+        }
+        // сетевые диски: их категории мусора считаются как раньше
+        for c in ops::CATEGORIES.iter().filter(|c| c.network_only) {
+            let targets: Vec<RealDisk> = sel.iter().filter(|d| d.kind == "network").cloned().collect();
+            let scan = ops::scan_category(c.id, &targets);
+            net_results.push(JunkCategoryResult {
+                categoryId: c.id.to_string(),
+                label: c.label.to_string(),
+                path: junk_path_label(c.path_label, &scan.paths),
+                filesFound: scan.files_found,
+                bytes: scan.bytes,
+                samples: scan.samples.clone(),
+                available: scan.available,
+                note: if scan.available { Some("Сетевой ресурс: удаление выполняется по SMB/NFS".into()) } else { scan.note.clone() },
+            });
+        }
+        return Json(json!({
+            "scope": "disks",
+            "junk": junk,
+            "categories": net_results,
+            "diskIds": sel.iter().map(|d| d.id.clone()).collect::<Vec<_>>(),
+            "durationMs": t0.elapsed().as_millis() as i64,
+        }))
+        .into_response();
+    }
+
+    // системный мусор: все локальные тома (корзина собирается со всех, остальные
+    // категории сами фильтруются по букве тома в ops)
+    let sel = crate::disks::enumerate().into_iter().filter(|d| d.kind == "local").collect::<Vec<_>>();
     let _conn = st.db.0.lock().unwrap_or_else(|p| p.into_inner());
 
     let t0 = std::time::Instant::now();
@@ -881,6 +923,7 @@ async fn api_cleanup_scan(State(st): State<SharedState>, body: Option<Json<Value
     }
 
     Json(json!({
+        "scope": "system",
         "diskIds": sel.iter().map(|d| d.id.clone()).collect::<Vec<_>>(),
         "diskId": sel.first().map(|d| d.id.clone()),
         "diskKind": sel.first().map(|d| d.kind.clone()),

@@ -20,7 +20,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import type { CleanupRuleDTO, JunkCategoryDef, RuleKind, StateDTO, TriggerType } from "@/lib/types";
 
 const RULE_KINDS: { value: RuleKind; label: string; hint: string }[] = [
-  { value: "junk", label: "Очистка мусора", hint: "Корзина, временные файлы и кэши — выбранные категории" },
+  { value: "junk", label: "Системный мусор", hint: "Только системные категории: временные файлы, кэши, старые загрузки" },
   { value: "files", label: "Файлы в папке", hint: "Удаление по шаблону в указанной папке" },
   { value: "duplicates", label: "Поиск дубликатов", hint: "Отчёт об одинаковых файлах — ничего не удаляет" },
 ];
@@ -438,9 +438,9 @@ export function RulesSection({ state, refresh, createDiskId, onConsumedCreate }:
           )}
 
           {draft.kind === "junk" && (
-            <FormField id="rule-junk-cats" label={t("Категории мусора")} hint={t("Отметьте, что удалять. Если ничего не отмечено — только безопасные категории: временные файлы и кэши, без корзины")} hintId="rule-junk-cats-hint">
+            <FormField id="rule-junk-cats" label={t("Категории мусора")} hint={t("Отметьте, что удалять. Если ничего не отмечено — безопасный набор: временные файлы, кэши и старые загрузки, без корзины")} hintId="rule-junk-cats-hint">
               <div className="grid gap-1.5 sm:grid-cols-2" id="rule-junk-cats-list">
-                {junkDefs.map((c) => (
+                {junkDefs.filter((c) => !c.networkOnly && c.id !== "recycle-bin").map((c) => (
                   <label key={c.id} className="flex cursor-pointer items-start gap-2 rounded-md border border-border bg-muted/30 px-2 py-1.5 text-xs hover:bg-accent/40">
                     <Checkbox
                       id={`rule-junk-check-${c.id}`}

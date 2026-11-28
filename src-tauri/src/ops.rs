@@ -60,6 +60,7 @@ pub const CATEGORIES: &[CategoryDef] = &[
     CategoryDef { id: "updates", label: "Остатки обновлений Windows", network_only: false, path_label: r"SoftwareDistribution\Download · WinSxS\Temp" },
     CategoryDef { id: "store-cache", label: "Кэш Microsoft Store", network_only: false, path_label: r"%LOCALAPPDATA%\Packages\WinStore" },
     CategoryDef { id: "dump-logs", label: "Дампы памяти и отчёты", network_only: false, path_label: r"C:\Windows\Minidump · WER" },
+    CategoryDef { id: "downloads", label: "Старые загрузки (30+ дней)", network_only: false, path_label: "%USERPROFILE%\\Downloads (старше 30 дней)" },
     CategoryDef { id: "net-temp", label: "Временные папки ресурса", network_only: true, path_label: r"{target}\@tmp · {target}\.tmp" },
     CategoryDef { id: "net-cache", label: "Кэш превью NAS", network_only: true, path_label: r"{target}\@eaDir" },
 ];
@@ -184,6 +185,19 @@ fn category_roots(cat_id: &str, disk: &RealDisk) -> Vec<PathBuf> {
             }
             v
         }
+        "downloads" => {
+            // загрузки живут в профиле пользователя
+            if is_profile_volume {
+                let up = std::env::var("USERPROFILE").unwrap_or_default();
+                if up.is_empty() {
+                    vec![]
+                } else {
+                    vec![PathBuf::from(up).join("Downloads")]
+                }
+            } else {
+                vec![]
+            }
+        }
         "net-temp" => vec![
             PathBuf::from(&disk.target).join("@tmp"),
             PathBuf::from(&disk.target).join(".tmp"),
@@ -218,6 +232,9 @@ pub struct ScanResult {
 
 /// Скан категории по списку дисков: суммарный результат по всем выбранным томам.
 pub fn scan_category(cat_id: &str, disks: &[RealDisk]) -> ScanResult {
+    if cat_id == "downloads" {
+        return scan_downloads(disks);
+    }
     let mut r = ScanResult { files_found: 0, bytes: 0, samples: Vec::new(), available: false, paths: Vec::new(), note: None };
     let filter: fn(&Path) -> bool = if cat_id == "thumbnails" { thumb_files } else { all_files };
     let max_files = if cat_id == "thumbnails" { 100_000 } else { 500_000 };
@@ -393,6 +410,25 @@ pub fn clean_category(cat_id: &str, disks: &[RealDisk]) -> (i64, i64, i64) {
                     bytes += b;
                     failed += fl;
                 }
+                "downloads" => {
+                    // удаляем только файлы старше 30 дней — свежие загрузки не трогаем
+                    let cutoff = downloads_cutoff();
+                    for e in WalkDir::new(root).max_depth(6).into_iter().filter_map(|e| e.ok()) {
+                        if !e.file_type().is_file() {
+                            continue;
+                        }
+                        let Ok(md) = e.metadata() else { continue };
+                        if mtime_ms(&md) > cutoff {
+                            continue;
+                        }
+                        if remove_file_retry(e.path()).is_ok() {
+                            files += 1;
+                            bytes += md.len() as i64;
+                        } else {
+                            failed += 1;
+                        }
+                    }
+                }
                 _ => {
                     let (f, b, fl) = clean_root(root, all_files);
                     files += f;
@@ -456,7 +492,7 @@ fn match_ext(name: &str, patterns: &str) -> bool {
 
 /// Реальное выполнение правила: обход path, фильтр по типу/возрасту, удаление.
 /// Безопасный набор мусора для правил: без корзины (её очищают только явным выбором).
-pub const SAFE_JUNK: &[&str] = &["win-temp", "user-temp", "browser-cache", "thumbnails", "updates", "store-cache", "dump-logs"];
+pub const SAFE_JUNK: &[&str] = &["win-temp", "user-temp", "browser-cache", "thumbnails", "updates", "store-cache", "dump-logs", "downloads"];
 
 /// Диски правила из сохранённого JSON-списка ("*" или пусто — все локальные).
 pub fn rule_disks(disk_ids: &str) -> Vec<RealDisk> {
@@ -805,6 +841,45 @@ pub fn scan_space(disk: &RealDisk) -> SpaceScan {
     }
 }
 
+/// Старые загрузки: файлы в Downloads, к которым не обращались 30+ дней.
+fn downloads_cutoff() -> i64 {
+    now_ms() - 30 * 86_400_000
+}
+
+fn scan_downloads(disks: &[RealDisk]) -> ScanResult {
+    let mut r = ScanResult { files_found: 0, bytes: 0, samples: Vec::new(), available: false, paths: Vec::new(), note: None };
+    let cutoff = downloads_cutoff();
+    for d in disks {
+        let roots = category_roots("downloads", d);
+        for root in roots {
+            if fs::read_dir(&root).is_err() {
+                continue;
+            }
+            r.available = true;
+            r.paths.push(root.to_string_lossy().to_string());
+            for e in WalkDir::new(&root).max_depth(6).into_iter().filter_map(|e| e.ok()) {
+                if !e.file_type().is_file() {
+                    continue;
+                }
+                let Ok(md) = e.metadata() else { continue };
+                let mtime = mtime_ms(&md);
+                if mtime > cutoff {
+                    continue; // свежие загрузки не мусор
+                }
+                r.files_found += 1;
+                r.bytes += md.len() as i64;
+                if r.samples.len() < 3 {
+                    r.samples.push(e.path().to_string_lossy().to_string());
+                }
+            }
+        }
+    }
+    if !r.available {
+        r.note = Some("Папка загрузок находится на другом диске".into());
+    }
+    r
+}
+
 /// Непосредственные дети папки из кэша анализа (только папки; файлы отдаёт list).
 pub fn space_children(scan: &SpaceScan, path: &str) -> Vec<DirStat> {
     scan.dirs
@@ -882,6 +957,150 @@ pub fn delete_paths_permanent(paths: &[String]) -> (i64, i64, Vec<String>) {
         }
     }
     (ok, freed, errs)
+}
+
+// ───────────── Умный поиск мусора НА ДИСКАХ (крупное / старое / известное) ─────────────
+
+#[derive(Clone, serde::Serialize)]
+pub struct JunkFile {
+    pub p: String,
+    pub s: i64,
+    pub m: i64,
+}
+
+#[derive(Clone, serde::Serialize)]
+pub struct DiskJunk {
+    pub disk_id: String,
+    pub code: String,
+    pub target: String,
+    /// крупные файлы (>= 100 МБ)
+    pub big: Vec<JunkFile>,
+    pub big_bytes: i64,
+    /// старые файлы (180+ дней без изменений, >= 10 МБ)
+    pub old: Vec<JunkFile>,
+    pub old_bytes: i64,
+    /// известный мусор по шаблонам (tmp/temp/dmp/old, Thumbs.db, cache/tmp-папки и логи 30+ дней)
+    pub known: Vec<JunkFile>,
+    pub known_bytes: i64,
+    pub scanned_at: i64,
+    pub duration_ms: i64,
+}
+
+/// Папки, которые никогда не считаются мусорными: система и игры с зависимостями.
+/// Сравнение по имени сегмента пути, без учёта регистра.
+fn protected_segment(n: &str) -> bool {
+    matches!(
+        n,
+        "windows"
+            | "program files"
+            | "program files (x86)"
+            | "programdata"
+            | "games"
+            | "steam"
+            | "steamlibrary"
+            | "steamapps"
+            | "epic games"
+            | "gog games"
+            | "battle.net"
+            | "xboxgames"
+            | "riot games"
+            | "rockstar games"
+            | "appdata"
+            | "programmes"
+            | "$recycle.bin"
+            | "system volume information"
+    )
+}
+
+const OLD_FILE_AGE_DAYS: i64 = 180; // старые файлы: без изменений 180+ дней
+const OLD_FILE_MIN: i64 = 10 * MB; // и не меньше 10 МБ
+const BIG_FILE_MIN: i64 = 100 * MB; // крупные: от 100 МБ
+const KNOWN_AGE_DAYS: i64 = 30; // кэш-папки и логи: мусор после 30 дней
+const JUNK_BUCKET_CAP: usize = 400; // максимум записей в списке (сумма считается по всем)
+
+/// Проверить, лежит ли путь под защищённой папкой (система/игры — файлы не трогаем).
+fn in_protected(path: &str) -> bool {
+    path.split('\\').any(|seg| protected_segment(&seg.to_lowercase()))
+}
+
+/// Умный поиск мусора на томе: три корзины (крупное/старое/известное).
+/// Игры, система и Program Files исключаются целиком — большие файлы игр не мусор.
+pub fn scan_disk_junk(disk: &RealDisk) -> DiskJunk {
+    let t0 = std::time::Instant::now();
+    let root = PathBuf::from(&disk.target);
+    let now = now_ms();
+    let mut big: Vec<JunkFile> = Vec::new();
+    let mut old: Vec<JunkFile> = Vec::new();
+    let mut known: Vec<JunkFile> = Vec::new();
+    let (mut big_bytes, mut old_bytes, mut known_bytes) = (0i64, 0i64, 0i64);
+    let skip = |e: &walkdir::DirEntry| -> bool {
+        if e.file_type().is_dir() {
+            let n = e.file_name().to_string_lossy().to_lowercase();
+            protected_segment(&n)
+        } else {
+            false
+        }
+    };
+    for e in WalkDir::new(&root)
+        .into_iter()
+        .filter_entry(|e| !skip(e))
+        .filter_map(|e| e.ok())
+    {
+        if !e.file_type().is_file() {
+            continue;
+        }
+        let Ok(md) = e.metadata() else { continue };
+        let sz = md.len() as i64;
+        let mtime = md
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let path = e.path().to_string_lossy().to_string();
+        let name = e.file_name().to_string_lossy().to_lowercase();
+        let age_days = (now - mtime) / 86_400_000;
+        if sz >= BIG_FILE_MIN {
+            big_bytes += sz;
+            if big.len() < JUNK_BUCKET_CAP {
+                big.push(JunkFile { p: path.clone(), s: sz, m: mtime });
+            }
+        }
+        if sz >= OLD_FILE_MIN && age_days >= OLD_FILE_AGE_DAYS {
+            old_bytes += sz;
+            if old.len() < JUNK_BUCKET_CAP {
+                old.push(JunkFile { p: path.clone(), s: sz, m: mtime });
+            }
+        }
+        let junk_ext = name.ends_with(".tmp") || name.ends_with(".temp") || name.ends_with(".dmp") || name.ends_with(".old") || name == "thumbs.db";
+        let in_cache_dir = e.path().components().any(|c| {
+            let s = c.as_os_str().to_string_lossy().to_lowercase();
+            s == "cache" || s == "cache2" || s == "temp" || s == "tmp"
+        });
+        let aged = age_days >= KNOWN_AGE_DAYS;
+        if (junk_ext || (in_cache_dir && aged) || (name.ends_with(".log") && aged)) && !in_protected(&path) {
+            known_bytes += sz;
+            if known.len() < JUNK_BUCKET_CAP {
+                known.push(JunkFile { p: path.clone(), s: sz, m: mtime });
+            }
+        }
+    }
+    big.sort_by(|a, b| b.s.cmp(&a.s));
+    old.sort_by(|a, b| b.s.cmp(&a.s));
+    known.sort_by(|a, b| b.s.cmp(&a.s));
+    DiskJunk {
+        disk_id: disk.id.clone(),
+        code: disk.code.clone(),
+        target: disk.target.clone(),
+        big,
+        big_bytes,
+        old,
+        old_bytes,
+        known,
+        known_bytes,
+        scanned_at: now,
+        duration_ms: t0.elapsed().as_millis() as i64,
+    }
 }
 
 pub fn delete_files(paths: &[String]) -> i64 {
