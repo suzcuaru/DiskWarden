@@ -1,0 +1,6 @@
+* text=auto
+*.bat -text
+*.cmd -text
+*.png binary
+*.ico binary
+*.pfx binary

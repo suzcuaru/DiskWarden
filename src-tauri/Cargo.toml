@@ -1,0 +1,66 @@
+[package]
+name = "diskwarden"
+version = "2.6.0"
+description = "DiskWarden — менеджер дисков: реальные тома, SMART, очистка, индексация"
+authors = ["DiskWarden"]
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-autostart = "2"
+tauri-plugin-single-instance = "2"
+tauri-plugin-notification = "2"
+
+axum = "0.8"
+tokio = { version = "1", features = ["full"] }
+tower-http = { version = "0.6", features = ["fs"] }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+uuid = { version = "1", features = ["v4"] }
+chrono = "0.4"
+walkdir = "2"
+sha2 = "0.10"
+ed25519-dalek = "2"
+rand_core = { version = "0.6", features = ["getrandom"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Storage_FileSystem",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Foundation",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_NetworkManagement_WNet",
+    "Win32_System_Services",
+    "Win32_System_Pipes",
+    "Win32_System_Performance",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Registry",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+] }
+wmi = "0.17"
+
+# Без LTO: экономия ОЗУ при сборке (LTO в несколько раз увеличивает пик памяти линковщика)
+[profile.release]
+lto = false
+opt-level = "s"
+strip = true
+
+# Служба LocalSystem (SMART через пайп) и UI — два бинарника из одного крейта
+[[bin]]
+name = "diskwarden"
+path = "src/main.rs"
+
+[[bin]]
+name = "dw-service"
+path = "src/service_main.rs"

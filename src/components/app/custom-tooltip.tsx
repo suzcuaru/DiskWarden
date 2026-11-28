@@ -1,0 +1,425 @@
+"use client";
+import { t } from "@/lib/i18n";
+
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { Info, Plus, X } from "lucide-react";
+import { cn } from "@/lib/utils";
+
+// ─────────────── Кастомная подсказка (portal + clamp по вьюпорту) ───────────────
+
+interface CustomTooltipProps {
+  id?: string;
+  content: React.ReactNode;
+  children: React.ReactNode;
+  className?: string;
+  side?: "top" | "bottom" | "left" | "right";
+  /** align="end" — прижать подсказку к правому краю триггера (не вылезает за экран у правых элементов) */
+  align?: "center" | "end";
+}
+
+const TOOLTIP_W = 224; // w-56
+const MARGIN = 8; // отступ от краёв окна
+
+/**
+ * Подсказка рендерится в portal поверх всего и всегда в границах вьюпорта:
+ * позиция вычисляется по прямоугольнику триггера с clamp и переворотом стороны.
+ * Закрывается при уходе курсора, при клике (открытие панелей/модалок) и при Esc.
+ * Не открывается, пока на экране открыта модалка/оверлей ([data-overlay]).
+ */
+export function CustomTooltip({ id, content, children, className, side = "top", align = "center" }: CustomTooltipProps) {
+  const triggerRef = useRef<HTMLSpanElement>(null);
+  const openTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const closeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const suppressRef = useRef(false);
+  const [open, setOpen] = useState(false);
+  const [pos, setPos] = useState<{ left: number; top: number; side: "top" | "bottom" | "left" | "right" } | null>(null);
+
+  const clearTimers = () => {
+    if (openTimer.current) clearTimeout(openTimer.current);
+    if (closeTimer.current) clearTimeout(closeTimer.current);
+    openTimer.current = null;
+    closeTimer.current = null;
+  };
+
+  const computePos = (trig: HTMLElement, shownSide: "top" | "bottom" | "left" | "right") => {
+    const r = trig.getBoundingClientRect();
+    const vh = window.innerHeight;
+    const vw = window.innerWidth;
+    const hasTop = r.top - MARGIN >= TOOLTIP_W + 12;
+    const hasBottom = vh - r.bottom - MARGIN >= TOOLTIP_W + 12;
+    let s = shownSide;
+    if (s === "top" && !hasTop && hasBottom) s = "bottom";
+    if (s === "bottom" && !hasBottom && hasTop) s = "top";
+
+    let left: number;
+    if (s === "left") {
+      left = r.left - TOOLTIP_W - 8;
+    } else if (s === "right") {
+      left = r.right + 8;
+    } else if (align === "end") {
+      left = r.right - TOOLTIP_W;
+    } else {
+      left = r.left + r.width / 2 - TOOLTIP_W / 2;
+    }
+    // clamp по горизонтали
+    left = Math.max(MARGIN, Math.min(left, vw - TOOLTIP_W - MARGIN));
+
+    // высота контента неизвестна до вставки — оцениваем сверху/снизу и clamp по вертикали после рендера
+    let top: number;
+    if (s === "top") top = r.top - 8;
+    else if (s === "bottom") top = r.bottom + 8;
+    else top = r.top + r.height / 2;
+    return { left, top, side: s };
+  };
+
+  const show = () => {
+    const trig = triggerRef.current;
+    if (!trig) return;
+    // не открывать поверх открытых оверлеев/модалок
+    if (document.querySelector('[data-overlay="true"]')) return;
+    // не открывать, если триггер разворачивает открытую панель (aria-expanded)
+    const btn = trig.closest("button[aria-expanded]");
+    if (btn && btn.getAttribute("aria-expanded") === "true") return;
+    setPos(computePos(trig, side));
+    setOpen(true);
+  };
+
+  const openSoon = () => {
+    clearTimers();
+    if (suppressRef.current) return;
+    openTimer.current = setTimeout(show, 120);
+  };
+
+  const closeNow = () => {
+    clearTimers();
+    setOpen(false);
+  };
+
+  const closeSoon = () => {
+    clearTimers();
+    closeTimer.current = setTimeout(() => setOpen(false), 100);
+  };
+
+  // позиционирование и clamp по вертикали после вставки контента
+  useLayoutEffect(() => {
+    if (!open) return;
+    const trig = triggerRef.current;
+    const tipEl = document.getElementById(`tt-portal-${id ?? "x"}`);
+    if (!trig) return;
+    const r = trig.getBoundingClientRect();
+    const vh = window.innerHeight;
+    const vw = window.innerWidth;
+    const h = tipEl?.offsetHeight ?? 64;
+
+    setPos((p) => {
+      if (!p) return p;
+      let top = p.top;
+      if (p.side === "top") top = r.top - h - 8;
+      else if (p.side === "bottom") top = r.bottom + 8;
+      else top = r.top + r.height / 2 - h / 2;
+      top = Math.max(MARGIN, Math.min(top, vh - h - MARGIN));
+      const left = Math.max(MARGIN, Math.min(p.left, vw - TOOLTIP_W - MARGIN));
+      if (Math.abs(top - p.top) < 1 && Math.abs(left - p.left) < 1) return p;
+      return { ...p, top, left };
+    });
+  }, [open, id]);
+
+  // перерасчёт при скролле/ресайзе, пока открыта
+  useEffect(() => {
+    if (!open) return;
+    const reposition = () => {
+      const trig = triggerRef.current;
+      if (!trig) return;
+      setPos((p) => {
+        const next = computePos(trig, p?.side ?? side);
+        const tipEl = document.getElementById(`tt-portal-${id ?? "x"}`);
+        const h = tipEl?.offsetHeight ?? 64;
+        const r = trig.getBoundingClientRect();
+        let top = next.top;
+        if (next.side === "top") top = r.top - h - 8;
+        else if (next.side === "bottom") top = r.bottom + 8;
+        top = Math.max(MARGIN, Math.min(top, window.innerHeight - h - MARGIN));
+        return { ...next, top };
+      });
+    };
+    window.addEventListener("scroll", reposition, true);
+    window.addEventListener("resize", reposition);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("scroll", reposition, true);
+      window.removeEventListener("resize", reposition);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [open, side, id]);
+
+  // клик в любом месте закрывает подсказку (панели/кнопки открываются кликом)
+  useEffect(() => {
+    if (!open) return;
+    const onDocDown = (e: MouseEvent) => {
+      if (!triggerRef.current?.contains(e.target as Node)) {
+        suppressRef.current = true;
+        setOpen(false);
+      } else {
+        // клик по самому триггеру тоже закрывает
+        suppressRef.current = true;
+        setOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDocDown, true);
+    return () => document.removeEventListener("mousedown", onDocDown, true);
+  }, [open]);
+
+  useEffect(() => () => clearTimers(), []);
+
+  const style: React.CSSProperties | undefined = open && pos
+    ? {
+        position: "fixed",
+        left: pos.left,
+        top: pos.top,
+        width: TOOLTIP_W,
+        maxWidth: TOOLTIP_W,
+      }
+    : undefined;
+
+  return (
+    <span
+      id={id}
+      data-testid={id}
+      ref={triggerRef}
+      className={cn("group/tt relative inline-flex items-center outline-none", className)}
+      onMouseEnter={openSoon}
+      onMouseLeave={() => {
+        suppressRef.current = false;
+        closeSoon();
+      }}
+      onFocus={openSoon}
+      onBlur={closeNow}
+    >
+      {children}
+      {open && pos &&
+        createPortal(
+          <span
+            id={`tt-portal-${id ?? "x"}`}
+            role="tooltip"
+            style={style}
+            className="pointer-events-none z-[70] block rounded-lg border border-border bg-popover px-3 py-2 text-xs leading-relaxed text-popover-foreground shadow-xl animate-in fade-in duration-150"
+          >
+            {content}
+          </span>,
+          document.body
+        )}
+    </span>
+  );
+}
+
+export function InfoHint({ id, content, className }: { id?: string; content: React.ReactNode; className?: string }) {
+  return (
+    <CustomTooltip id={id} content={content} className={className}>
+      <Info className="h-3.5 w-3.5 cursor-help text-muted-foreground/60 transition-colors hover:text-muted-foreground" />
+    </CustomTooltip>
+  );
+}
+
+// ─────────────── Кастомный мультиселект (шаблоны файлов) ───────────────
+
+interface CustomMultiSelectProps {
+  id?: string;
+  value: string[];
+  onChange: (v: string[]) => void;
+  presets?: string[];
+  placeholder?: string;
+  ariaLabel?: string;
+}
+
+export function CustomMultiSelect({ id, value, onChange, presets = [], placeholder, ariaLabel }: CustomMultiSelectProps) {
+  const [draft, setDraft] = useState("");
+
+  const add = (v: string) => {
+    const t = v.trim();
+    if (!t) return;
+    const norm = t.startsWith("*.") || t === "*" ? t : `*${t.startsWith(".") ? "" : "."}${t}`;
+    if (!value.includes(norm)) onChange([...value, norm]);
+    setDraft("");
+  };
+
+  const remove = (v: string) => onChange(value.filter((x) => x !== v));
+  const unselectedPresets = presets.filter((p) => !value.includes(p));
+
+  return (
+    <div id={id} data-testid={id} className="space-y-2" aria-label={ariaLabel}>
+      <div className="flex min-h-[38px] flex-wrap items-center gap-1.5 rounded-md border border-input bg-card px-2 py-1.5">
+        {value.length === 0 && <span className="px-1 text-xs text-muted-foreground">{t("Все файлы (*)")}</span>}
+        {value.map((v) => (
+          <span key={v} className="inline-flex items-center gap-1 rounded-md bg-accent px-2 py-0.5 text-xs font-medium">
+            {v}
+            <button type="button" id={id ? `${id}-chip-remove-${v.replace(/[*.]/g, "-")}` : undefined} aria-label={t("Убрать {v1}", { v1: (v) })} onClick={() => remove(v)} className="text-muted-foreground transition-colors hover:text-destructive">
+              <X className="h-3 w-3" />
+            </button>
+          </span>
+        ))}
+        <input
+          id={id ? `${id}-input` : undefined}
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === ",") {
+              e.preventDefault();
+              add(draft);
+            } else if (e.key === "Backspace" && !draft && value.length > 0) {
+              remove(value[value.length - 1]);
+            }
+          }}
+          placeholder={placeholder ?? t("*.zip и Enter…")}
+          className="min-w-[7rem] flex-1 bg-transparent px-1 py-0.5 text-sm outline-none placeholder:text-muted-foreground/60"
+          aria-label={ariaLabel ?? t("Добавить шаблон")}
+        />
+      </div>
+      {unselectedPresets.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="text-[11px] text-muted-foreground">{t("Быстро:")}</span>
+          {unselectedPresets.map((p) => (
+            <button
+              key={p}
+              type="button"
+              id={id ? `${id}-preset-${p.replace(/[*.]/g, "-")}` : undefined}
+              onClick={() => add(p)}
+              className="inline-flex items-center gap-0.5 rounded-md border border-dashed border-border px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:border-primary/50 hover:text-foreground"
+            >
+              <Plus className="h-3 w-3" />
+              {p}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ─────────────── Подсказка для обрезанного текста (весь интерфейс) ───────────────
+
+const TT_MARGIN = 8;
+
+/**
+ * Единая подсказка для обрезанного текста: наведение на любой элемент с классом
+ * `truncate` (или `data-truncate`), который реально обрезан, показывает полный
+ * текст ОДНОЙ строкой. Ширина и положение ограничены окном, поэтому подсказка
+ * никогда не вылезает за его края. Родной `title` на время наведения снимается,
+ * чтобы не появлялись две подсказки сразу.
+ */
+export function TruncateTooltipProvider({ children }: { children?: React.ReactNode }) {
+  const [tip, setTip] = useState<{ text: string; rect: DOMRect } | null>(null);
+  const ref = useRef<HTMLSpanElement>(null);
+  const [pos, setPos] = useState<{ left: number; top: number; maxWidth: number; wrap: boolean } | null>(null);
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const restored = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    const hide = () => {
+      if (timer.current) clearTimeout(timer.current);
+      timer.current = null;
+      if (restored.current) {
+        if (restored.current.dataset.title) restored.current.setAttribute("title", restored.current.dataset.title);
+        delete restored.current.dataset.title;
+        restored.current = null;
+      }
+      setTip(null);
+    };
+
+    const onOver = (e: MouseEvent) => {
+      if (window.location.pathname.includes("tray.html")) return;
+      const el = (e.target as Element | null)?.closest?.(".truncate, [data-truncate]") as HTMLElement | null;
+      if (!el || el === restored.current) return;
+      // у элемента уже есть своя подсказка — не дублируем
+      if (el.closest(".group\/tt")) return;
+      const overflowX = el.scrollWidth > el.clientWidth + 1;
+      const overflowY = el.classList.contains("truncate") ? false : el.scrollHeight > el.clientHeight + 1;
+      if (!overflowX && !overflowY) return;
+      const text = (el.dataset.fullText || el.textContent || "").replace(/\s+/g, " ").trim();
+      if (!text) return;
+      hide();
+      if (timer.current) clearTimeout(timer.current);
+      const target = el;
+      timer.current = setTimeout(() => {
+        timer.current = null;
+        if (target.hasAttribute("title")) {
+          target.dataset.title = target.getAttribute("title") || "";
+          target.removeAttribute("title");
+          restored.current = target;
+        }
+        setTip({ text, rect: target.getBoundingClientRect() });
+      }, 200);
+    };
+
+    const onOut = (e: MouseEvent) => {
+      const el = (e.target as Element | null)?.closest?.(".truncate, [data-truncate]") as HTMLElement | null;
+      if (!el) return;
+      const to = e.relatedTarget as Node | null;
+      if (to && el.contains(to)) return;
+      hide();
+    };
+
+    document.addEventListener("mouseover", onOver, true);
+    document.addEventListener("mouseout", onOut, true);
+    window.addEventListener("scroll", hide, true);
+    window.addEventListener("resize", hide);
+    document.addEventListener("mousedown", hide, true);
+    return () => {
+      document.removeEventListener("mouseover", onOver, true);
+      document.removeEventListener("mouseout", onOut, true);
+      window.removeEventListener("scroll", hide, true);
+      window.removeEventListener("resize", hide);
+      document.removeEventListener("mousedown", hide, true);
+      hide();
+    };
+  }, []);
+
+  // одна строка, пока текст помещается в окно; иначе — перенос, но всё равно в границах
+  useLayoutEffect(() => {
+    if (!tip) return;
+    const node = ref.current;
+    if (!node) return;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const maxW = vw - TT_MARGIN * 2;
+    const r = tip.rect;
+    let left = Math.round(r.left + r.width / 2 - node.offsetWidth / 2);
+    let top: number;
+    if (r.top - node.offsetHeight - 6 >= TT_MARGIN) top = r.top - node.offsetHeight - 6;
+    else top = r.bottom + 6;
+    left = Math.max(TT_MARGIN, Math.min(left, vw - node.offsetWidth - TT_MARGIN));
+    top = Math.max(TT_MARGIN, Math.min(top, vh - node.offsetHeight - TT_MARGIN));
+    const next = { left, top, maxWidth: maxW, wrap: node.scrollWidth > maxW + 1 };
+    setPos((p) => (p && p.left === next.left && p.top === next.top && p.wrap === next.wrap ? p : next));
+  }, [tip]);
+
+  if (!tip) return <>{children}</>;
+
+  return (
+    <>
+      {children}
+      {createPortal(
+    <span
+      ref={ref}
+      role="tooltip"
+      data-truncate-tip="true"
+      className={cn("pointer-events-none z-[80] block rounded-lg border border-border bg-popover px-3 py-1.5 text-xs text-popover-foreground shadow-xl")}
+      style={{
+        position: "fixed",
+        left: pos?.left ?? Math.round(tip.rect.left + tip.rect.width / 2),
+        top: pos?.top ?? Math.round(tip.rect.top - 40),
+        maxWidth: pos?.maxWidth ?? `calc(100vw - ${TT_MARGIN * 2}px)`,
+        whiteSpace: pos?.wrap ? "normal" : "nowrap",
+        visibility: pos ? "visible" : "hidden",
+      }}
+    >
+      {tip.text}
+    </span>,
+    document.body
+      )}
+    </>
+  );
+}

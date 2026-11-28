@@ -1,0 +1,314 @@
+"use client";
+
+import { t, plural, lazy } from "@/lib/i18n";
+
+import { useCallback, useEffect, useState } from "react";
+import { AlertTriangle, Clock, HardDrive, LogOut, ScrollText, Settings, Sparkles } from "lucide-react";
+import { fmtBytes, fmtIn } from "@/lib/format";
+import { usageLevel, tempLevelTone, toneText, toneFill } from "@/lib/levels";
+import { Badge, ProgressBar, Spinner, TRIGGER_META } from "../app/ui-kit";
+import type { CleanupRuleDTO, DiskDTO, StateDTO } from "@/lib/types";
+
+async function post(path: string, body?: unknown) {
+  try {
+    await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
+  } catch {
+    /* окно могло уже закрыться */
+  }
+}
+
+function Logo() {
+  return (
+    <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-success/10">
+      <HardDrive className="h-4 w-4 text-success" />
+    </span>
+  );
+}
+
+/** Фон окна прозрачный — видна только карточка. */
+function useTransparentBody() {
+  useEffect(() => {
+    const html = document.documentElement;
+    const body = document.body;
+    const prevHtml = html.style.background;
+    const prevBody = body.style.background;
+    html.style.background = "transparent";
+    body.style.background = "transparent";
+    return () => {
+      html.style.background = prevHtml;
+      body.style.background = prevBody;
+    };
+  }, []);
+}
+
+const TRIGGER_LABEL: Record<string, string> = lazy({
+  schedule: (() => t("по расписанию")),
+  usage: (() => t("при заполнении")),
+  freespace: (() => t("при нехватке места")),
+  manual: (() => t("вручную")),
+});
+
+function DiskRow({ disk, onOpen }: { disk: DiskDTO; onOpen: () => void }) {
+  const life = disk.driveLife?.lifeLeftPercent ?? null;
+  const usageTone = usageLevel(disk.usagePercent);
+  const tempTone = disk.temperatureC !== null ? tempLevelTone(disk.temperatureC) : null;
+  const serial = disk.serialNumber?.trim() ?? "";
+  return (
+    <button type="button" id={`tray-disk-${disk.code}`} onClick={onOpen} className="w-full rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-accent/50">
+      {/* шапка строки: буква · имя · занято */}
+      <span className="flex w-full items-center gap-2 text-xs">
+        <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded bg-muted font-mono text-[10px] font-semibold text-muted-foreground">{disk.code.toUpperCase()}</span>
+        <span className="flex min-w-0 items-center gap-1.5">
+          <span className="truncate text-foreground">{disk.name}</span>
+          {disk.isSystem && <span className="shrink-0 rounded bg-muted px-1 py-px text-[10px] text-muted-foreground">{t("системный")}</span>}
+        </span>
+        <span className={"ml-auto shrink-0 " + toneText[usageTone] + " font-mono font-semibold tabular-nums"}>{Math.round(disk.usagePercent)} % </span>
+      </span>
+      {/* прогресс на всю ширину панели */}
+      <ProgressBar className="mt-1.5" size="h-1.5" value={disk.usagePercent} fillClassName={toneFill[usageTone]} ariaLabel={disk.name} />
+      {/* факты: свободно · температура · ресурс */}
+      <span className="mt-1 flex w-full items-center gap-2 text-[11px] text-muted-foreground">
+        <span className="truncate">
+          {t("свободно")}{" "}{" "}{fmtBytes(disk.freeBytes, 1)} {t("из")}{" "}{" "}{fmtBytes(disk.totalBytes, 0)}
+          {disk.temperatureC !== null && (
+            <>
+              {" · "}
+              <span className={tempTone === "danger" ? toneText.danger : tempTone === "warning" ? toneText.warning : ""}>{disk.temperatureC}  °C </span>
+            </>
+          )}
+          {life !== null && <> {t("· ресурс")}{" "}{" "}{life} % </>}
+        </span>
+      </span>
+      {/* модель и серийный номер */}
+      {(disk.model || serial) && (
+        <span className="mt-0.5 flex w-full items-center gap-1.5 font-mono text-[10px] text-muted-foreground/70">
+          <span className="truncate" title={disk.model ? `${disk.model}${serial ? ` · S/N ${serial}` : ""}` : serial ? `S/N ${serial}` : undefined}>
+            {disk.model}
+            {serial && <>  · S/N {serial}</>}
+          </span>
+        </span>
+      )}
+    </button>
+  );
+}
+
+function RuleRow({ rule }: { rule: CleanupRuleDTO }) {
+  const next = rule.nextRunAt && rule.nextRunAt > Date.now() ? rule.nextRunAt : null;
+  const icon = TRIGGER_META[rule.triggerType]?.icon ?? TRIGGER_META.manual.icon;
+  return (
+    <div className="grid grid-cols-[1.25rem_1fr_auto] items-center gap-2 rounded-lg px-2 py-1.5 text-xs hover:bg-accent/50">
+      <span className="text-muted-foreground">{icon}</span>
+      <span className="truncate text-foreground">{rule.name}</span>
+      <span className="text-[11px] text-muted-foreground">{next ? fmtIn(next - Date.now()) : (TRIGGER_LABEL[rule.triggerType] ?? "")}</span>
+    </div>
+  );
+}
+
+function IconBtn({ id, label, onClick, disabled, danger, children }: { id: string; label: string; onClick: () => void; disabled?: boolean; danger?: boolean; children: React.ReactNode }) {
+  return (
+    <button
+      type="button"
+      id={id}
+      aria-label={label}
+      onClick={onClick}
+      disabled={disabled}
+      className={
+        "flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-muted/50 text-muted-foreground transition-colors hover:bg-accent disabled:opacity-50 " +
+        (danger ? "border border-destructive/50 bg-destructive/20 text-destructive" : "")
+      }
+    >
+      {children}
+    </button>
+  );
+}
+
+function PanelView() {
+  const [state, setState] = useState<StateDTO | null>(null);
+  const [rules, setRules] = useState<CleanupRuleDTO[] | null>(null);
+  const [busy, setBusy] = useState<"clean" | "pause" | null>(null);
+  const [note, setNote] = useState<string | null>(null);
+  const [confirmExit, setConfirmExit] = useState(false);
+  useTransparentBody();
+
+  const load = useCallback(async () => {
+    try {
+      const [r1, r2] = await Promise.all([fetch("/api/state"), fetch("/api/rules")]);
+      if (r1.ok) setState(await r1.json());
+      if (r2.ok) {
+        const all: CleanupRuleDTO[] = await r2.json();
+        setRules(all.filter((r) => r.enabled));
+      }
+    } catch {
+      /* панель скрыта или сервер ещё не готов */
+    }
+  }, []);
+
+  useEffect(() => {
+    load();
+    const t = setInterval(load, 10000);
+    return () => clearInterval(t);
+  }, [load]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        if (confirmExit) setConfirmExit(false);
+        else post("/api/tray/hide");
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [confirmExit]);
+
+
+  const flash = useCallback((msg: string) => {
+    setNote(msg);
+    setTimeout(() => setNote(null), 4000);
+  }, []);
+
+  const quickClean = useCallback(async () => {
+    setBusy("clean");
+    try {
+      const r = await fetch("/api/cleanup/quick", { method: "POST" });
+      if (r.ok) {
+        const d = await r.json();
+        flash(t("Освобождено {v1}", { v1: (fmtBytes(d.freedBytes)) }));
+        await load();
+      }
+    } finally {
+      setBusy(null);
+    }
+  }, [flash, load]);
+
+  const togglePause = useCallback(async () => {
+    if (!state) return;
+    setBusy("pause");
+    try {
+      await fetch("/api/settings", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ rulesPaused: !state.settings.rulesPaused }) });
+      await load();
+    } finally {
+      setBusy(null);
+    }
+  }, [state, load]);
+
+  const disks = (state?.disks ?? []).slice().sort((a, b) => Number(b.isSystem) - Number(a.isSystem) || b.usagePercent - a.usagePercent);
+  const warnings = disks.filter((d) => d.health === "warning" || d.health === "critical");
+  const freeTotal = disks.reduce((a, d) => a + d.freeBytes, 0);
+  const paused = state?.settings.rulesPaused ?? false;
+
+  return (
+    // панель трея всегда тёмная: локальная область видимости .dark поверх системной темы
+    <div className="dark h-screen w-screen p-1" id="tray-panel" role="dialog" aria-label={t("Быстрая панель DiskWarden")}>
+      <div className="relative flex h-full flex-col overflow-hidden rounded-2xl border border-border bg-card text-foreground shadow-overlay">
+      {confirmExit && (
+        <div id="tray-exit-confirm" className="absolute inset-0 z-20 flex items-center justify-center rounded-xl bg-black/60 p-5 backdrop-blur-sm animate-in fade-in duration-150" role="alertdialog" aria-modal="true" aria-label={t("Выйти из DiskWarden?")} data-overlay="true">
+          <div className="w-full max-w-xs rounded-xl border border-border bg-card p-4 shadow-overlay animate-in zoom-in-95 duration-150">
+            <div className="flex items-start gap-3">
+              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-destructive/10">
+                <LogOut className="h-4 w-4 text-destructive" />
+              </div>
+              <div className="min-w-0">
+                <div className="text-sm font-semibold">{t("Выйти из DiskWarden?")}</div>
+                <div className="mt-0.5 text-[11px] leading-relaxed text-muted-foreground">{t("Правила очистки остановятся до следующего запуска программы.")}</div>
+              </div>
+            </div>
+            <div className="mt-3.5 flex justify-end gap-2">
+              <button type="button" id="tray-exit-cancel" className="rounded-md border border-border px-3 py-1.5 text-xs font-medium transition-colors hover:bg-accent" onClick={() => setConfirmExit(false)}>
+                {t("Отмена")}
+              </button>
+              <button type="button" id="tray-exit-yes" className="rounded-md bg-destructive px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-destructive/90" onClick={() => void post("/api/app/exit")}>
+                {t("Выйти")}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+        <div className="flex items-center gap-2.5 border-b border-border bg-muted/20 px-4 py-3">
+          <Logo />
+          <div className="min-w-0 flex-1">
+            <div className="text-sm font-semibold leading-tight"> DiskWarden </div>
+            <div className="text-[11px] text-muted-foreground">
+              {disks.length} {plural(disks.length, "диск", "диска", "дисков")} {t("· свободно")}{" "}{" "}{fmtBytes(freeTotal, 1)}
+            </div>
+          </div>
+          <Badge variant={paused || warnings.length ? "warning" : "success"}>
+            {paused ? t("правила на паузе") : warnings.length ? t("есть предупреждения") : t("всё в порядке")}
+          </Badge>
+        </div>
+
+        <div className="app-scroll flex-1 space-y-3 px-2 py-3">
+        <div>
+        <div className="px-2 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">{t("Диски")}</div>
+        <div className="mt-1 space-y-0.5">
+          {disks.length === 0 ? (
+            <div className="rounded-lg px-2 py-1.5 text-xs text-muted-foreground">{t("Загрузка…")}</div>
+          ) : (
+            disks.slice(0, 4).map((d) => <DiskRow key={d.id} disk={d} onOpen={() => post("/api/app/open", { section: "overview", diskCode: d.code })} />)
+          )}
+        </div>
+
+        </div>
+        <div>
+        <div className="px-2 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">{t("Правила")}</div>
+        <div className="mt-1 space-y-0.5">
+          {rules === null ? (
+            <div className="rounded-lg px-2 py-1.5 text-xs text-muted-foreground">{t("Загрузка…")}</div>
+          ) : rules.length === 0 ? (
+            <div className="rounded-lg px-2 py-1.5 text-xs text-muted-foreground">{t("Активных правил нет")}</div>
+          ) : (
+            rules.slice(0, 3).map((r) => <RuleRow key={r.id} rule={r} />)
+          )}
+          {rules !== null && rules.length > 3 && <div className="px-2 text-[11px] text-muted-foreground">{t("и ещё")}{" "}{" "}{rules.length - 3}</div>}
+        </div>
+        </div>
+        </div>
+
+        <div className="border-t border-border bg-muted/20 px-4 py-3">
+          {warnings.length > 0 && (
+            <button
+              type="button"
+              onClick={() => post("/api/app/open", { section: "overview", diskCode: warnings[0].code })}
+              className="mb-2 flex w-full items-center gap-2 rounded-lg bg-warning/10 px-2.5 py-1.5 text-left text-[11px] text-warning hover:bg-warning/15"
+            >
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+              <span className="truncate">{t("Требует внимания:")}{warnings.map((w) => w.name).join(", ")}</span>
+            </button>
+          )}
+          {note && <div className="mb-2 rounded-lg bg-success/10 px-2.5 py-1.5 text-center text-[11px] text-success">{note}</div>}
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              id="tray-panel-open"
+              onClick={() => post("/api/app/open", { section: "overview" })}
+              className="flex h-9 flex-1 items-center justify-center gap-2 whitespace-nowrap rounded-lg bg-info text-sm font-semibold text-info-foreground transition-colors hover:bg-info/90"
+            >
+              {t("Открыть DiskWarden")}</button>
+            <IconBtn id="tray-panel-pause" label={paused ? t("Возобновить правила") : t("Пауза правил")} onClick={togglePause} disabled={busy !== null}>
+              {busy === "pause" ? <Spinner className="h-4 w-4" /> : <Clock className="h-4 w-4" />}
+            </IconBtn>
+            <IconBtn id="tray-panel-clean" label={t("Быстрая очистка")} onClick={quickClean} disabled={busy !== null}>
+              {busy === "clean" ? <Spinner className="h-4 w-4" /> : <Sparkles className="h-4 w-4" />}
+            </IconBtn>
+            <IconBtn id="tray-panel-logs" label={t("Журнал событий")} onClick={() => post("/api/app/open", { section: "logs" })}>
+              <ScrollText className="h-4 w-4" />
+            </IconBtn>
+            <IconBtn id="tray-panel-settings" label={t("Настройки")} onClick={() => post("/api/app/open", { section: "settings" })}>
+              <Settings className="h-4 w-4" />
+            </IconBtn>
+            <IconBtn id="tray-panel-exit" label={t("Выход")} onClick={() => setConfirmExit(true)} danger>
+              <LogOut className="h-4 w-4" />
+            </IconBtn>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export function TrayView() {
+  const [ready, setReady] = useState(false);
+  useEffect(() => setReady(true), []);
+  // рендер только после монтирования: панель прозрачная и не должна мигать пустым фоном
+  if (!ready) return <div className="h-screen w-screen" />;
+  return <PanelView />;
+}

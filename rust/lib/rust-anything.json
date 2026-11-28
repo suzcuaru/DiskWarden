@@ -1,0 +1,235 @@
+{
+  "schema": "rust-anything/bridge@1",
+  "root": "C:\\Users\\Suzuc\\Downloads\\disk-manager (2)",
+  "unit": "src/lib/",
+  "language": "ts",
+  "kind": "napi",
+  "crate_name": "lib-rs",
+  "exports": [
+    {
+      "name": "fmtBytes",
+      "file": "src/lib/format.ts",
+      "line": 3,
+      "params": [
+        {
+          "name": "bytes",
+          "ts_type": "number",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "digits",
+          "ts_type": "number",
+          "optional": true,
+          "rest": false
+        }
+      ],
+      "returns": "string",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "fmtPercent",
+      "file": "src/lib/format.ts",
+      "line": 11,
+      "params": [
+        {
+          "name": "p",
+          "ts_type": "number",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "digits",
+          "ts_type": "number",
+          "optional": true,
+          "rest": false
+        }
+      ],
+      "returns": "string",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "fmtDurationSec",
+      "file": "src/lib/format.ts",
+      "line": 36,
+      "params": [
+        {
+          "name": "sec",
+          "ts_type": "number",
+          "optional": false,
+          "rest": false
+        }
+      ],
+      "returns": "string",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "fmtIn",
+      "file": "src/lib/format.ts",
+      "line": 53,
+      "params": [
+        {
+          "name": "ms",
+          "ts_type": "number | null",
+          "optional": false,
+          "rest": false
+        }
+      ],
+      "returns": "string",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "monthNameRu",
+      "file": "src/lib/format.ts",
+      "line": 68,
+      "params": [
+        {
+          "name": "m1",
+          "ts_type": "number",
+          "optional": false,
+          "rest": false
+        }
+      ],
+      "returns": "string",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "pluralRu",
+      "file": "src/lib/format.ts",
+      "line": 72,
+      "params": [
+        {
+          "name": "n",
+          "ts_type": "number",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "one",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "few",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "many",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false
+        }
+      ],
+      "returns": "string",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "categoriesForDisk",
+      "file": "src/lib/junk.ts",
+      "line": 78,
+      "params": [
+        {
+          "name": "kind",
+          "ts_type": "\"local\" | \"network\"",
+          "optional": false,
+          "rest": false
+        }
+      ],
+      "returns": "JunkCategory[]",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "categoryById",
+      "file": "src/lib/junk.ts",
+      "line": 82,
+      "params": [
+        {
+          "name": "id",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false
+        }
+      ],
+      "returns": "JunkCategory | undefined",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "hashStr",
+      "file": "src/lib/prng.ts",
+      "line": 3,
+      "params": [
+        {
+          "name": "s",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false
+        }
+      ],
+      "returns": "number",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    }
+  ],
+  "classes": [],
+  "js_only": [
+    {
+      "name": "fetchJson",
+      "file": "src/lib/client-api.ts",
+      "line": 4,
+      "reason": "generic over `T`: values of any shape, functions included"
+    },
+    {
+      "name": "fmtDateTime",
+      "file": "src/lib/format.ts",
+      "line": 15,
+      "reason": "локале-зависимая, остаётся на фронтенде"
+    },
+    {
+      "name": "fmtTime",
+      "file": "src/lib/format.ts",
+      "line": 26,
+      "reason": "локале-зависимая, остаётся на фронтенде"
+    },
+    {
+      "name": "fmtDate",
+      "file": "src/lib/format.ts",
+      "line": 31,
+      "reason": "локале-зависимая, остаётся на фронтенде"
+    },
+    {
+      "name": "fmtAgo",
+      "file": "src/lib/format.ts",
+      "line": 44,
+      "reason": "зависит от Date.now, остаётся на фронтенде"
+    }
+  ]
+}

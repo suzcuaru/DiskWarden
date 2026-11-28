@@ -1,0 +1,243 @@
+"use client";
+
+import { t, numberLocale , lazy } from "@/lib/i18n";
+
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { Braces, ChevronDown, FileDown, RefreshCw, ScrollText, Search, Trash2 } from "lucide-react";
+import { toast } from "@/hooks/use-toast";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { cn } from "@/lib/utils";
+import { fmtTime } from "@/lib/format";
+import { fetchJson } from "@/lib/client-api";
+import { CustomSelect, Segmented } from "../custom-select";
+import { CAT_META, CatBadge, ConfirmOverlay, EmptyState, PageHeader, Panel, SevBadge, Spinner } from "../ui-kit";
+import type { SelectOption } from "../custom-select";
+import type { LogDTO, StateDTO } from "@/lib/types";
+
+type LogRange = "today" | "week" | "month" | "all";
+
+interface LogsSectionProps {
+  state: StateDTO;
+  refresh: () => Promise<void>;
+}
+
+const CATEGORY_OPTIONS: SelectOption[] = lazy([
+  { value: "all", label: (() => t("Все категории")) },
+  ...Object.entries(CAT_META).map(([value, m]) => ({ value, label: m.label, icon: m.icon })),
+]);
+
+const SEVERITY_OPTIONS: SelectOption[] = lazy([
+  { value: "all", label: (() => t("Все уровни")) },
+  { value: "success", label: (() => t("Успех")) },
+  { value: "info", label: (() => t("Инфо")) },
+  { value: "warning", label: (() => t("Внимание")) },
+  { value: "error", label: (() => t("Ошибка")) },
+]);
+
+function rangeParams(range: LogRange): { from?: string; to?: string } {
+  const now = Date.now();
+  if (range === "today") {
+    const d = new Date();
+    d.setHours(0, 0, 0, 0);
+    return { from: String(d.getTime()), to: String(now) };
+  }
+  if (range === "week") return { from: String(now - 7 * 86_400_000), to: String(now) };
+  if (range === "month") return { from: String(now - 30 * 86_400_000), to: String(now) };
+  return {};
+}
+
+export function LogsSection({ state, refresh }: LogsSectionProps) {
+  const [logs, setLogs] = useState<LogDTO[] | null>(null);
+  const [range, setRange] = useState<LogRange>("today");
+  const [category, setCategory] = useState("all");
+  const [severity, setSeverity] = useState("all");
+  const [q, setQ] = useState("");
+  const [qDebounced, setQDebounced] = useState("");
+  const [expanded, setExpanded] = useState<string | null>(null);
+  const [clearOpen, setClearOpen] = useState(false);
+  const [clearing, setClearing] = useState(false);
+  const [updatedAt, setUpdatedAt] = useState<number>(Date.now());
+  const [exporting, setExporting] = useState<string | null>(null);
+
+  useEffect(() => {
+    const t = setTimeout(() => setQDebounced(q), 350);
+    return () => clearTimeout(t);
+  }, [q]);
+
+  const query = useMemo(() => {
+    const p = new URLSearchParams();
+    const rp = rangeParams(range);
+    if (rp.from) p.set("from", rp.from);
+    if (rp.to) p.set("to", rp.to);
+    if (category !== "all") p.set("category", category);
+    if (severity !== "all") p.set("severity", severity);
+    if (qDebounced) p.set("q", qDebounced);
+    p.set("limit", "300");
+    return p.toString();
+  }, [range, category, severity, qDebounced]);
+
+  const load = useCallback(async () => {
+    const data = await fetchJson<{ logs: LogDTO[] }>(`/api/logs?${query}`);
+    if (data) {
+      setLogs(data.logs);
+      setUpdatedAt(Date.now());
+    }
+  }, [query]);
+
+  useEffect(() => {
+    load();
+    const t = setInterval(load, 15000);
+    return () => clearInterval(t);
+  }, [load]);
+
+  const clearLogs = async () => {
+    setClearing(true);
+    setClearOpen(false);
+    try {
+      const ok = await fetchJson("/api/logs", { method: "DELETE" });
+      if (ok) {
+        toast({ title: t("Журнал очищен"), description: t("Все записи удалены (кроме отметки об очистке)") });
+        await load();
+        await refresh();
+      }
+    } finally {
+      setClearing(false);
+    }
+  };
+
+  const exportLogs = async (format: "md" | "json") => {
+    setExporting(format);
+    try {
+      const params = new URLSearchParams();
+      const rp = rangeParams(range);
+      if (rp.from) params.set("from", rp.from);
+      if (rp.to) params.set("to", rp.to);
+      params.set("format", format);
+      window.open(`/api/logs/export?${params.toString()}`, "_blank");
+      toast({ title: t("Экспорт {v1} готов", { v1: (format.toUpperCase()) }), description: t("Файл журнала открывается в новой вкладке") });
+    } finally {
+      setTimeout(() => setExporting(null), 800);
+    }
+  };
+
+  return (
+    // журнал растягивается на всю вкладку: фильтры сверху, список прокручивается внутри карточки
+    <div className="flex h-full min-h-0 flex-col gap-4" data-testid="section-logs">
+      <PageHeader
+        id="logs-header"
+        title={t("Журнал событий")}
+        description={t("Что делал движок: очистки, архивация, индексация и ошибки. Записи хранятся ограниченный срок и выгружаются в файл.")}
+        hint={t("Записи хранятся {v1} дн (настраивается в «Настройках»). Экспорт доступен в Markdown и JSON.", { v1: (state.settings.logRetentionDays) })}
+        hintId="hint-logs-retention"
+        actions={
+          <>
+            <Button id="btn-logs-export-md" variant="outline" size="sm" onClick={() => exportLogs("md")} className="gap-1.5">
+              {exporting === "md" ? <Spinner className="h-3.5 w-3.5" /> : <FileDown className="h-3.5 w-3.5" />}
+               MD </Button>
+            <Button id="btn-logs-export-json" variant="outline" size="sm" onClick={() => exportLogs("json")} className="gap-1.5">
+              {exporting === "json" ? <Spinner className="h-3.5 w-3.5" /> : <Braces className="h-3.5 w-3.5" />}
+               JSON </Button>
+            <Button id="btn-logs-clear" variant="outline" size="sm" className="gap-1.5 border-destructive/40 text-destructive hover:bg-destructive/10" onClick={() => setClearOpen(true)}>
+              <Trash2 className="h-3.5 w-3.5" />
+              {t("Очистить")}</Button>
+          </>
+        }
+      />
+
+      {/* панель фильтров */}
+      <div className="flex flex-wrap items-center gap-2" id="logs-filters">
+        <Segmented<LogRange>
+          id="logs-range"
+          ariaLabel={t("Период журнала")}
+          value={range}
+          onChange={setRange}
+          options={[
+            { value: "today", label: t("Сегодня") },
+            { value: "week", label: t("7 дней") },
+            { value: "month", label: t("30 дней") },
+            { value: "all", label: t("Всё") },
+          ]}
+        />
+        <CustomSelect id="logs-category" value={category} onChange={setCategory} options={CATEGORY_OPTIONS} ariaLabel={t("Категория")} className="w-44" compact />
+        <CustomSelect id="logs-severity" value={severity} onChange={setSeverity} options={SEVERITY_OPTIONS} ariaLabel={t("Уровень")} className="w-36" compact />
+        <div className="relative min-w-44 flex-1 sm:max-w-xs">
+          <Search className="absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+          <Input id="logs-search" value={q} onChange={(e) => setQ(e.target.value)} placeholder={t("Поиск по тексту…")} className="h-8 pl-8 text-xs" aria-label={t("Поиск в журнале")} />
+        </div>
+        <Button id="btn-logs-refresh" variant="ghost" size="sm" onClick={load} aria-label={t("Обновить журнал")}>
+          <RefreshCw className="h-3.5 w-3.5" />
+        </Button>
+        <span
+          className="ml-auto shrink-0 tabular-nums text-[11px] text-muted-foreground"
+          title={t("автообновление 15 с · ретенция {n} дн", { n: state.settings.logRetentionDays })}
+        >
+          {t("Показано")}{" "}{logs?.length ?? 0} {t("записей")}
+        </span>
+      </div>
+
+      {/* список — занимает всё пространство до нижнего статус-бара */}
+      <Panel id="logs-list" testId="logs-list" className="flex min-h-0 flex-1 flex-col" bodyClassName="flex min-h-0 flex-1 flex-col p-0">
+        {logs === null ? (
+          <div className="flex items-center justify-center py-16">
+            <Spinner className="h-5 w-5 text-muted-foreground" />
+          </div>
+        ) : logs.length === 0 ? (
+          <EmptyState
+            id="logs-empty"
+            icon={<ScrollText className="h-5 w-5" />}
+            title={t("Записей за выбранный период нет")}
+            description={t("Попробуйте расширить период (кнопка «Всё») или снять фильтры категории и уровня.")}
+            className="m-4 border-none py-8"
+          />
+        ) : (
+          <div className="app-scroll min-h-0 flex-1 overflow-y-auto">
+            {logs.map((log) => (
+              <div key={log.id} id={`log-row-${log.id}`} data-testid="log-row" className="border-b border-border last:border-b-0">
+                <button
+                  type="button"
+                  className="flex w-full items-center gap-2 px-3 py-2 text-left transition-colors hover:bg-accent/40"
+                  onClick={() => setExpanded(expanded === log.id ? null : log.id)}
+                  aria-expanded={expanded === log.id}
+                >
+                  <span className="w-14 shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums">{fmtTime(log.createdAt)}</span>
+                  <span className="hidden shrink-0 sm:block">
+                    <CatBadge category={log.category} />
+                  </span>
+                  <SevBadge severity={log.severity} />
+                  <span className="min-w-0 flex-1 truncate text-xs">{log.message}</span>
+                  {log.details && <ChevronDown className={cn("h-3.5 w-3.5 shrink-0 text-muted-foreground transition-transform", expanded === log.id && "rotate-180")} />}
+                </button>
+                {expanded === log.id && (
+                  <div className="border-t border-border bg-muted/20 px-4 py-3" id={`log-details-${log.id}`}>
+                    {log.details ? (
+                      <pre className="app-scroll max-h-52 overflow-auto whitespace-pre-wrap break-all rounded-lg bg-muted/50 p-3 font-mono text-[11px] leading-relaxed text-foreground/80">
+                        {JSON.stringify(JSON.parse(log.details), null, 2)}
+                      </pre>
+                    ) : (
+                      <div className="text-xs text-muted-foreground">{t("Дополнительных данных нет")}</div>
+                    )}
+                    <div className="mt-2 font-mono text-[10px] text-muted-foreground/60">
+                      {new Date(log.createdAt).toLocaleString(numberLocale)}  · {log.category}  · {log.severity}
+                    </div>
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </Panel>
+
+      {clearOpen && (
+        <ConfirmOverlay
+          id="confirm-logs-clear"
+          title={t("Очистить журнал?")}
+          body={t("Будут удалены все записи, включая историю за прошлые дни. Действие необратимо — перед очисткой при необходимости сделайте экспорт MD/JSON.")}
+          confirmLabel={t("Очистить")}
+          onCancel={() => setClearOpen(false)}
+          onConfirm={clearLogs}
+        />
+      )}
+    </div>
+  );
+}

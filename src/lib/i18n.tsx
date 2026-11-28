@@ -1,0 +1,171 @@
+"use client";
+
+// Локализация интерфейса. Источник строк — русский: ключом словаря служит сам
+// русский текст, поэтому непереведённая строка всегда остаётся читаемой.
+// Встроенные языки: ru (сами строки) и en (src/locales/en.json). Пользовательские —
+// JSON-файлы в папке locales (ядро отдаёт их через /api/locales).
+import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
+import { setFormatLang } from "@/lib/format";
+import en from "@/locales/en.json";
+
+export type LocaleInfo = { code: string; name: string; builtIn: boolean };
+type Dict = Record<string, string>;
+type Vars = Record<string, string | number>;
+
+export interface I18nState {
+  /** фактический язык интерфейса ("ru", "en" или код пользовательского) */
+  lang: string;
+  /** язык из настроек: "system" или код */
+  setting: string;
+  locales: LocaleInfo[];
+  loading: boolean;
+  setLanguage: (code: string) => Promise<void>;
+}
+
+const SYSTEM = "system";
+const BUILTIN: LocaleInfo[] = [
+  { code: "ru", name: "Русский", builtIn: true },
+  { code: "en", name: "English", builtIn: true },
+];
+const BUILTIN_DICTS: Record<string, Dict> = { en: en as Dict };
+const FALLBACK = "ru";
+
+// текущий словарь и локаль — модульные, чтобы t() работала вне React и без хука
+let dict: Dict = {};
+let currentLang = "ru";
+
+/** Какой язык соответствует системной локали: "ru-RU" → "ru", если такой есть. */
+export function resolveSystemLocale(list: LocaleInfo[], system: string): string {
+  const tag = system.toLowerCase().replace("_", "-");
+  const base = tag.split("-")[0];
+  if (list.some((l) => l.code.toLowerCase() === base)) return base;
+  const regional = list.find((l) => l.code.toLowerCase() === tag);
+  if (regional) return regional.code;
+  return FALLBACK;
+}
+
+function interpolate(text: string, vars?: Vars): string {
+  if (!vars) return text;
+  return text.replace(/\{(\w+)\}/g, (m, k: string) => (k in vars ? String(vars[k]) : m));
+}
+
+/** Перевести строку; {имя} подставляется из vars. */
+export function t(text: string, vars?: Vars): string {
+  return interpolate(dict[text] ?? text, vars);
+}
+
+const REACT_KEYS = new Set(["icon", "children", "render", "type", "element"]);
+
+/**
+ * «Ленивый» объект: строки уровня модуля, зависящие от языка, хранятся функциями
+ * (() => t("…")) и вычисляются при чтении — уже после загрузки словаря.
+ */
+// тип значения объявляется как обычно: внутри — функции, снаружи — готовые строки
+export function lazy<T>(value: unknown): T {
+  const resolve = (v: unknown): unknown => {
+    if (v && typeof v === "object" && !Array.isArray(v)) {
+      const o = v as Record<string, unknown>;
+      if (Object.keys(o).some((k) => typeof o[k] === "function" && !REACT_KEYS.has(k))) {
+        const out: Record<string, unknown> = {};
+        for (const k of Object.keys(o)) out[k] = typeof o[k] === "function" && !REACT_KEYS.has(k) ? (o[k] as () => unknown)() : o[k];
+        return out;
+      }
+    }
+    return v;
+  };
+  return new Proxy(value as object, {
+    get(target, prop, receiver) {
+      return resolve(Reflect.get(target, prop, receiver));
+    },
+  }) as unknown as T;
+}
+
+/** Форма слова по числу: plural(n, "файл", "файла", "файлов"). */
+export function plural(n: number, one: string, few: string, many: string): string {
+  // без словаря (русский — исходный язык) нужны ВСЕ ТРИ формы: «2 файла», а не «2 файлов»
+  const forms = (dict[`${one}|${few}|${many}`] ?? `${one}|${few}|${many}`).split("|");
+  const abs = Math.abs(Math.trunc(n)) % 100;
+  const last = abs % 10;
+  const idx = currentLang.startsWith("ru") ? (abs > 10 && abs < 20 ? 2 : last === 1 ? 0 : last >= 2 && last <= 4 ? 1 : 2) : n === 1 ? 0 : 1;
+  return forms[Math.min(idx, forms.length - 1)] ?? many;
+}
+
+/** Тег локали для toLocaleString под текущий язык. */
+export let numberLocale = "ru-RU";
+
+const I18nContext = createContext<I18nState | null>(null);
+
+export function I18nProvider({ children }: { children: React.ReactNode }) {
+  const [setting, setSetting] = useState(SYSTEM);
+  const [system, setSystem] = useState("ru");
+  const [locales, setLocales] = useState<LocaleInfo[]>(BUILTIN);
+  const [loading, setLoading] = useState(true);
+
+  const lang = setting === SYSTEM ? resolveSystemLocale(locales, system) : setting;
+
+  // начальная загрузка: настройка языка и список языков
+  useEffect(() => {
+    let alive = true;
+    (async () => {
+      try {
+        const r = await fetch("/api/locales");
+        if (r.ok) {
+          const d = await r.json();
+          if (!alive) return;
+          setLocales(d.locales ?? BUILTIN);
+          setSetting(d.language ?? SYSTEM);
+          setSystem(navigator.language || "ru");
+        }
+      } catch {
+        /* без ядра — русский */
+      } finally {
+        if (alive) setLoading(false);
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  // смена языка → новый словарь
+  useEffect(() => {
+    let alive = true;
+    (async () => {
+      let next: Dict = {};
+      if (lang !== "ru") {
+        next = BUILTIN_DICTS[lang] ?? {};
+        if (!BUILTIN_DICTS[lang]) {
+          try {
+            const r = await fetch(`/api/locales/${encodeURIComponent(lang)}`);
+            if (r.ok) next = await r.json();
+          } catch {
+            /* файл недоступен — остаётся исходный текст */
+          }
+        }
+      }
+      if (!alive) return;
+      dict = next;
+      currentLang = lang;
+      numberLocale = lang === "ru" ? "ru-RU" : lang === "en" ? "en-US" : lang;
+      setFormatLang(lang, dict);
+      document.documentElement.lang = lang;
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [lang]);
+
+  const setLanguage = useCallback(async (code: string) => {
+    await fetch("/api/settings", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ language: code }) });
+    setSetting(code);
+  }, []);
+
+  const value = useMemo<I18nState>(() => ({ lang, setting, locales, loading, setLanguage }), [lang, setting, locales, loading, setLanguage]);
+  return <I18nContext.Provider value={value}>{children}</I18nContext.Provider>;
+}
+
+export function useI18n(): I18nState {
+  const ctx = useContext(I18nContext);
+  if (!ctx) throw new Error("useI18n вне I18nProvider");
+  return ctx;
+}

@@ -1,0 +1,373 @@
+// Реальные диски системы: логические тома через Win32 API, метаданные носителя
+// (модель, тип SSD/HDD/NVMe) через WMI, температура — см. smart.rs.
+use crate::dto::RealDisk;
+use crate::smart;
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::Instant;
+
+#[cfg(windows)]
+use windows::Win32::Foundation::{ERROR_MORE_DATA, NO_ERROR};
+#[cfg(windows)]
+use windows::Win32::NetworkManagement::WNet::WNetGetConnectionW;
+#[cfg(windows)]
+use windows::core::PWSTR;
+#[cfg(windows)]
+use windows::Win32::Storage::FileSystem::{
+    GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
+};
+#[cfg(windows)]
+use windows::core::PCWSTR;
+
+// DRIVE_* из winbase.h: 2 = съёмный носитель, 3 = фиксированный диск, 4 = сетевой
+#[cfg(windows)]
+const DRIVE_REMOVABLE: u32 = 2;
+#[cfg(windows)]
+const DRIVE_FIXED: u32 = 3;
+#[cfg(windows)]
+const DRIVE_REMOTE: u32 = 4;
+
+#[cfg(windows)]
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(windows)]
+fn from_wide(buf: &[u16]) -> String {
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..end])
+}
+
+// ── WMI-кэш: метаданные носителей (обновляется раз в 30 с) ──
+
+#[derive(Clone, Default)]
+pub struct VolumeMeta {
+    pub model: String,
+    pub serial: String,
+    pub media_type: String, // SSD | HDD | SCM | ""
+    pub bus_type: Option<u16>, // шина из MSFT_PhysicalDisk (17 = NVMe)
+}
+
+static WMI_CACHE: Mutex<Option<(Instant, HashMap<String, VolumeMeta>)>> = Mutex::new(None);
+
+fn wmi_volume_meta() -> HashMap<String, VolumeMeta> {
+    if let Some((t, m)) = &*WMI_CACHE.lock().unwrap() {
+        if t.elapsed().as_secs() < 30 {
+            return m.clone();
+        }
+    }
+    let map = query_wmi_meta().unwrap_or_default();
+    // пустой результат (WMI ещё не готов сразу после запуска) не кэшируем
+    if !map.is_empty() {
+        *WMI_CACHE.lock().unwrap_or_else(|p| p.into_inner()) = Some((Instant::now(), map.clone()));
+    }
+    map
+}
+
+#[cfg(windows)]
+fn query_wmi_meta() -> Option<HashMap<String, VolumeMeta>> {
+    use serde::Deserialize;
+    use wmi::{COMLibrary, WMIConnection};
+
+    #[derive(Deserialize)]
+    #[allow(non_snake_case)]
+    struct Assoc {
+        Antecedent: String, // Win32_DiskPartition
+        Dependent: String,  // Win32_LogicalDisk
+    }
+    #[derive(Deserialize)]
+    #[allow(non_snake_case)]
+    struct PartToDrive {
+        Antecedent: String, // Win32_DiskDrive
+        Dependent: String,  // Win32_DiskPartition
+    }
+    #[derive(Deserialize)]
+    #[allow(non_snake_case)]
+    struct DiskDrive {
+        Index: Option<i64>,
+        Model: Option<String>,
+        SerialNumber: Option<String>,
+    }
+    #[derive(Deserialize)]
+    #[allow(non_snake_case)]
+    struct MsftDrive {
+        DeviceId: String,
+        // MediaType/BusType у MSFT_PhysicalDisk — uint16 (3 = HDD, 4 = SSD, 17 = NVMe)
+        MediaType: Option<u16>,
+        BusType: Option<u16>,
+        Model: Option<String>,
+    }
+
+    let com = COMLibrary::new().ok()?;
+    let wmi = WMIConnection::new(com).ok()?;
+    let storage = WMIConnection::with_namespace_path(
+        r"\\.\root\Microsoft\Windows\Storage",
+        COMLibrary::new().ok()?,
+    )
+    .ok()?;
+
+    let drives: Vec<DiskDrive> = wmi
+        .raw_query("SELECT Index, Model, SerialNumber FROM Win32_DiskDrive")
+        .ok()?;
+    let msft: Vec<MsftDrive> = storage
+        .raw_query("SELECT DeviceId, MediaType, BusType, Model FROM MSFT_PhysicalDisk")
+        .unwrap_or_default();
+    let msft_by_index: HashMap<i64, MsftDrive> = msft
+        .into_iter()
+        .filter_map(|d| {
+            let n: i64 = d.DeviceId.trim().parse().ok()?;
+            Some((n, d))
+        })
+        .collect();
+
+    // диск → модель/тип носителя
+    let mut drive_meta: HashMap<i64, VolumeMeta> = HashMap::new();
+    for d in &drives {
+        let idx = d.Index.unwrap_or(-1);
+        let model = d.Model.clone().unwrap_or_default();
+        let m = msft_by_index.get(&idx);
+        let media = match m.and_then(|x| x.MediaType) {
+            Some(3) => "HDD".to_string(),
+            Some(4) => "SSD".to_string(),
+            _ => String::new(),
+        };
+        let serial = d.SerialNumber.clone().unwrap_or_default();
+        let bus_type = m.and_then(|x| x.BusType);
+        drive_meta.insert(idx, VolumeMeta { model, serial: serial.trim().to_string(), media_type: media, bus_type });
+    }
+
+    // том → раздел → физический диск
+    let ld2part: Vec<Assoc> = wmi
+        .raw_query("SELECT Antecedent, Dependent FROM Win32_LogicalDiskToPartition")
+        .ok()?;
+    let part2drive: Vec<PartToDrive> = wmi
+        .raw_query("SELECT Antecedent, Dependent FROM Win32_DiskDriveToDiskPartition")
+        .ok()?;
+
+    // DeviceID раздела → индекс физического диска
+    let mut part_to_idx: HashMap<String, i64> = HashMap::new();
+    for p in &part2drive {
+        // Antecedent вида "\\SUZUC\root\cimv2:Win32_DiskDrive.DeviceID="\\\\.\\PHYSICALDRIVE0""
+        let ant = &p.Antecedent;
+        let idx = if let Some(pos) = ant.find("PHYSICALDRIVE") {
+            ant[pos + 13..]
+                .trim_end_matches('"')
+                .parse::<i64>()
+                .unwrap_or(-1)
+        } else {
+            -1
+        };
+        if let Some(eq) = p.Dependent.find("DeviceID=") {
+            part_to_idx.insert(p.Dependent[eq + 9..].trim_matches('"').to_string(), idx);
+        }
+    }
+
+    let mut out: HashMap<String, VolumeMeta> = HashMap::new();
+    for a in &ld2part {
+        if let Some(eq) = a.Dependent.find("DeviceID=") {
+            let letter = a.Dependent[eq + 9..].trim_matches('"').to_string();
+            if let Some(eq2) = a.Antecedent.find("DeviceID=") {
+                let part = a.Antecedent[eq2 + 9..].trim_matches('"').to_string();
+                if let Some(&idx) = part_to_idx.get(&part) {
+                    if let Some(m) = drive_meta.get(&idx) {
+                        out.insert(letter.to_uppercase(), m.clone());
+                    }
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+#[cfg(not(windows))]
+fn query_wmi_meta() -> Option<HashMap<String, VolumeMeta>> {
+    None
+}
+
+// ── перечисление томов ──
+
+/// Определять съёмные носители (флешки, внешние USB) — настройка detectRemovable,
+/// по умолчанию включена; задаётся на старте и при изменении в настройках.
+static DETECT_REMOVABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn set_detect_removable(on: bool) {
+    DETECT_REMOVABLE.store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(windows)]
+pub fn enumerate() -> Vec<RealDisk> {
+    let mut out = Vec::new();
+    let meta = wmi_volume_meta();
+    let sys_drive = std::env::var("SYSTEMDRIVE").unwrap_or_else(|_| "C:".into());
+    let sys_letter = sys_drive.chars().next().unwrap_or('C');
+
+    let bits = unsafe { GetLogicalDrives() };
+    if bits == 0 {
+        return out;
+    }
+
+    for i in 0..26u32 {
+        if bits & (1 << i) == 0 {
+            continue;
+        }
+        let letter = char::from(b'A' + i as u8);
+        let root = format!("{letter}:\\");
+        let rootw = wide(&root);
+
+        let dtype = unsafe { GetDriveTypeW(PCWSTR(rootw.as_ptr())) };
+        let is_net = dtype == DRIVE_REMOTE;
+        let is_fixed = dtype == DRIVE_FIXED;
+        let is_removable = dtype == DRIVE_REMOVABLE;
+        // CD-ROM и приводы не обслуживаем; съёмные носители — только при включённом
+        // определении (настройка detectRemovable, по умолчанию включено)
+        if !is_net && !is_fixed && !(is_removable && DETECT_REMOVABLE.load(std::sync::atomic::Ordering::SeqCst)) {
+            continue;
+        }
+
+        // файловая система + метка тома
+        let mut label_buf = [0u16; 64];
+        let mut fs_buf = [0u16; 64];
+        let _ = unsafe {
+            GetVolumeInformationW(
+                PCWSTR(rootw.as_ptr()),
+                Some(&mut label_buf),
+                None,
+                None,
+                None,
+                Some(&mut fs_buf),
+            )
+        };
+        let label = from_wide(&label_buf);
+        let fs = from_wide(&fs_buf);
+
+        // занятое место
+        let mut total: u64 = 0;
+        let mut free: u64 = 0;
+        let t0 = Instant::now();
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                PCWSTR(rootw.as_ptr()),
+                None,
+                Some(&mut total),
+                Some(&mut free),
+            )
+        };
+        let latency = t0.elapsed().as_secs_f64() * 1000.0;
+        if !ok.is_ok() || total == 0 {
+            continue;
+        }
+        let total = total as i64;
+        let free = free as i64;
+        let used = (total - free).max(0);
+
+        let letter_upper = format!("{letter}:");
+        let vm = meta.get(&letter_upper);
+        let smart = crate::smart::smart_for(&letter_upper);
+
+        let (target, protocol, code) = if is_net {
+            // UNC сетевого диска
+            let mut buf = [0u16; 512];
+            let mut len = buf.len() as u32;
+            let rc = unsafe { WNetGetConnectionW(PCWSTR(rootw.as_ptr()), PWSTR(buf.as_mut_ptr()), &mut len) };
+            let unc = if rc == NO_ERROR || rc == ERROR_MORE_DATA {
+                from_wide(&buf)
+            } else {
+                root.clone()
+            };
+            let code = format!("net-{:08x}", simple_hash(&unc));
+            (unc, Some("SMB".into()), code)
+        } else {
+            (root.clone(), None, letter.to_lowercase().to_string())
+        };
+
+        let model = vm.map(|m| m.model.clone()).unwrap_or_default();
+        // настоящий серийник из NVMe Identify точнее формы WMI (у NVMe-дисков WMI
+        // возвращает кривую «0000_0000_..._0222.»); хвостовые точки/пробелы срезаем
+        let mut serial = if !smart.serial.is_empty() { smart.serial.clone() } else { vm.map(|m| m.serial.clone()).unwrap_or_default() };
+        serial = serial.trim().trim_end_matches('.').trim().to_string();
+        let media = vm.map(|m| m.media_type.clone()).unwrap_or_default();
+        // тип шины из MSFT_PhysicalDisk: 17 = NVMe (точнее эвристики по имени модели)
+        let bus = vm.and_then(|m| m.bus_type);
+        let drive_type = if is_net {
+            "share".to_string()
+        } else if is_removable {
+            // флешки и внешние USB: отдельный тип, SMART у них обычно нет
+            "removable".to_string()
+        } else if bus == Some(17) || model.to_uppercase().contains("NVME") {
+            "nvme".to_string()
+        } else if media.eq_ignore_ascii_case("HDD") {
+            "hdd".to_string()
+        } else {
+            "ssd".to_string()
+        };
+
+        let temperature = if is_net { None } else { smart.temperature_c };
+        let smart_supported = !is_net && smart.smart_supported;
+
+        let usage_pct = used as f64 * 100.0 / total as f64;
+        let health = if is_net {
+            "unknown".to_string()
+        } else if temperature.unwrap_or(0) >= 75 || usage_pct >= 98.0 {
+            "critical".to_string()
+        } else if temperature.unwrap_or(0) >= 65 || usage_pct >= 93.0 {
+            "warning".to_string()
+        } else if smart.healthy == Some(false) {
+            "warning".to_string()
+        } else {
+            "healthy".to_string()
+        };
+
+        let name = if is_net {
+            let short = target
+                .trim_start_matches('\\')
+                .split('\\')
+                .last()
+                .unwrap_or("Сетевой ресурс")
+                .to_string();
+            format!("Сеть: {short} ({letter}:)")
+        } else if label.is_empty() {
+            if is_removable {
+                format!("Съёмный диск ({letter}:)")
+            } else {
+                format!("Локальный диск ({letter}:)")
+            }
+        } else {
+            format!("{label} ({letter}:)")
+        };
+
+        out.push(RealDisk {
+            id: code.clone(),
+            code,
+            name,
+            target,
+            kind: if is_net { "network".into() } else { "local".into() },
+            protocol,
+            drive_type,
+            model,
+            serial,
+            file_system: if fs.is_empty() { "NTFS".into() } else { fs },
+            total_bytes: total,
+            free_bytes: free,
+            is_system: letter.eq_ignore_ascii_case(&sys_letter),
+            temperature_c: temperature,
+            smart_supported,
+            health,
+            latency_ms: (latency * 10.0).round() / 10.0,
+            drive_life: if is_net { None } else { smart.drive_life },
+        });
+    }
+    out
+}
+
+#[cfg(not(windows))]
+pub fn enumerate() -> Vec<RealDisk> {
+    Vec::new()
+}
+
+fn simple_hash(s: &str) -> u32 {
+    let mut h: u32 = 2166136261;
+    for b in s.encode_utf16() {
+        h = h.wrapping_mul(16777619) ^ b as u32;
+    }
+    h
+}

@@ -1,0 +1,486 @@
+"use client";
+
+import { useAccess, useReadOnly } from "@/components/app/access";
+import { t, numberLocale , lazy } from "@/lib/i18n";
+
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Activity, Archive, Brush, Database, DatabaseZap, HardDrive, LayoutDashboard, MonitorSmartphone, ScrollText, Settings, Minus, Square, X, Lock } from "lucide-react";
+import { toast } from "@/hooks/use-toast";
+import { cn } from "@/lib/utils";
+import { fmtBytes } from "@/lib/format";
+import { fetchJson } from "@/lib/client-api";
+import { TrayMenu } from "./tray-menu";
+import { CustomTooltip } from "./custom-tooltip";
+import { BarSep, EngineDot, ErrorState, Spinner } from "./ui-kit";
+import { type SectionId, OverviewSection, DiskSection, CleanupSection, RulesSection, ArchiveSection, IndexSection, LogsSection, SettingsSection } from "./sections";
+import type { StateDTO } from "@/lib/types";
+
+const NAV: { id: SectionId; label: string; desc: string; icon: React.ReactNode }[] = lazy([
+  { id: "overview", label: (() => t("Обзор")), desc: (() => t("Состояние всех дисков")), icon: <LayoutDashboard className="h-4 w-4" /> },
+  { id: "cleanup", label: (() => t("Очистка")), desc: (() => t("Мусор и дубликаты")), icon: <Brush className="h-4 w-4" /> },
+  { id: "rules", label: (() => t("Правила")), desc: (() => t("Автоочистка по условию")), icon: <Activity className="h-4 w-4" /> },
+  { id: "archive", label: (() => t("Архив")), desc: (() => t("Раскладка файлов по датам")), icon: <Archive className="h-4 w-4" /> },
+  { id: "index", label: (() => t("Индекс")), desc: (() => t("Мгновенный поиск файлов")), icon: <Database className="h-4 w-4" /> },
+  { id: "logs", label: (() => t("Журнал")), desc: (() => t("Что происходило")), icon: <ScrollText className="h-4 w-4" /> },
+  { id: "settings", label: (() => t("Настройки")), desc: (() => t("Поведение и оформление")), icon: <Settings className="h-4 w-4" /> },
+]);
+
+/** Управление окном через ядро: рамки у окна нет, шапка — его строка заголовка. */
+function postWindow(action: "minimize" | "maximize" | "close" | "drag") {
+  fetch("/api/app/window", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action }) }).catch(() => {});
+}
+
+// вкладки нижней группы боковой панели
+const NAV_BOTTOM_IDS = new Set<string>(["logs", "settings"]);
+
+interface QuickCleanResult {
+  freedBytes: number;
+  tasks: { label: string; bytes: number }[];
+}
+
+// монитор DWM считается «онлайн», если его последний подписанный запрос был недавно
+const DWM_ONLINE_MS = 5 * 60 * 1000;
+type DwmMonitor = { id: string; name: string; lastSeenAt: number | null };
+
+/**
+ * Каркас приложения: фиксированная высота окна.
+ * Шапка (логотип-меню + хлебные крошки) → сайдбар + контент → статус-бар внизу.
+ * Статус-бар всегда прижат к низу окна, скролл только у main (никаких двойных прокруток).
+ */
+export function AppShell() {
+  // портал заголовка вкладки живёт в шапке, но React-события из портала не доходят
+  // до обработчиков шапки — связываем их через события окна
+  useEffect(() => {
+    const drag = () => postWindow("drag");
+    const dbl = () => postWindow("maximize");
+    window.addEventListener("dw-drag", drag);
+    window.addEventListener("dw-dbl", dbl);
+    return () => {
+      window.removeEventListener("dw-drag", drag);
+      window.removeEventListener("dw-dbl", dbl);
+    };
+  }, []);
+  const [state, setState] = useState<StateDTO | null>(null);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [section, setSection] = useState<SectionId>("overview");
+  const [selectedDiskId, setSelectedDiskId] = useState<string | null>(null);
+  const [cleaning, setCleaning] = useState(false);
+  const mainRef = useRef<HTMLElement>(null);
+  // боковая панель: развёрнутая/свёрнутая (запоминается; на узких окнах всегда иконки)
+  const [navWide, setNavWide] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("dw-nav-wide") !== "0";
+    } catch {
+      return true;
+    }
+  });
+  const toggleNav = () => {
+    setNavWide((v) => {
+      try {
+        localStorage.setItem("dw-nav-wide", v ? "0" : "1");
+      } catch {
+        /* приватный режим */
+      }
+      return !v;
+    });
+  };
+  // свёрнутый вид панели: выключатель пользователя ИЛИ узкое окно (< lg)
+  const [isLg, setIsLg] = useState(true);
+  useEffect(() => {
+    const mq = window.matchMedia("(min-width: 1024px)");
+    const upd = () => setIsLg(mq.matches);
+    upd();
+    mq.addEventListener("change", upd);
+    return () => mq.removeEventListener("change", upd);
+  }, []);
+  const rail = !navWide || !isLg;
+
+  // журнал и настройки живут в нижней группе панели
+  const navButton = (item: (typeof NAV)[number]) => {
+    const active = section === item.id;
+    const btn = (
+      <button
+        type="button"
+        id={`nav-${item.id}`}
+        onClick={() => navigate(item.id)}
+        aria-current={active ? "page" : undefined}
+        className={cn(
+          "group relative flex items-center rounded-lg text-sm font-medium transition-colors",
+          // свёрнуто — квадрат 40×40 (размер иконки приложения); развёрнуто — строка с подписью
+          rail ? "h-10 w-10 justify-center" : "w-full gap-2.5 px-2.5 py-2",
+          // по просьбе пользователя: без фона и обводки — виден только текст,
+          // активный пункт отличается цветом (зелёная иконка и подпись)
+          active ? "text-success" : "text-muted-foreground hover:text-foreground",
+        )}
+      >
+        {item.icon}
+        {!rail && (
+          // без items-start: span-ы растягиваются на ширину колонки, и truncate
+          // обрезает описание ровно по границе кнопки; text-left — явное выравнивание
+          // подписей влево (наверху по цепочке наследуется center, из-за него текст стоял по центру)
+          <span className="flex min-w-0 flex-1 flex-col text-left">
+            <span className="truncate leading-tight">{item.label}</span>
+            <span className={cn("truncate text-[10px] font-normal leading-tight", active ? "text-success/70" : "text-muted-foreground/60")}>{item.desc}</span>
+          </span>
+        )}
+      </button>
+    );
+    if (!rail) return btn;
+    return (
+      <CustomTooltip key={item.id} id={`nav-tt-${item.id}`} side="right" content={<span><b className="font-semibold">{item.label}</b> — {item.desc}</span>}>
+        {btn}
+      </CustomTooltip>
+    );
+  };
+
+  const refresh = useCallback(async () => {
+    const data = await fetchJson<StateDTO>("/api/state");
+    if (data && data.disks) {
+      setState(data);
+      setLoadFailed(false);
+    } else {
+      setLoadFailed(true);
+    }
+  }, []);
+
+  // период опроса — из настроек (pollStateSec): занятость/место обновляются с выбранной частотой
+  const pollStateMs = (state?.settings?.pollStateSec ?? 15) * 1000;
+  useEffect(() => {
+    refresh();
+    const t = setInterval(refresh, pollStateMs);
+    return () => clearInterval(t);
+  }, [refresh, pollStateMs]);
+
+  // сопряжённые мониторы DWM: их lastSeenAt обновляется при каждом подписанном запросе
+  const [monitors, setMonitors] = useState<DwmMonitor[] | null>(null);
+  useEffect(() => {
+    let alive = true;
+    const load = async () => {
+      const data = await fetchJson<{ monitors: DwmMonitor[] }>("/api/monitors");
+      if (alive) setMonitors(data?.monitors ?? []);
+    };
+    load();
+    const t = setInterval(load, 30000);
+    return () => {
+      alive = false;
+      clearInterval(t);
+    };
+  }, []);
+
+  // масштаб текста: 16 ± 5 px, шаг 1 px (настройка «Размер текста»)
+  useEffect(() => {
+    const delta = state?.settings.textSizeDelta ?? 0;
+    document.documentElement.style.fontSize = `${16 + delta}px`;
+    return () => {
+      document.documentElement.style.fontSize = "";
+    };
+  }, [state?.settings.textSizeDelta]);
+
+
+  const quickClean = useCallback(async () => {
+    setCleaning(true);
+    try {
+      const data = await fetchJson<QuickCleanResult>("/api/cleanup/quick", { method: "POST" });
+      if (data) {
+        toast({ title: t("Быстрая очистка выполнена"), description: data.tasks.map((t) => `${t.label}: ${fmtBytes(t.bytes)}`).join(" · ") });
+        await refresh();
+      }
+    } finally {
+      setCleaning(false);
+    }
+  }, [toast, refresh]);
+
+  const togglePause = useCallback(async () => {
+    if (!state) return;
+    await fetchJson("/api/settings", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ rulesPaused: !state.settings.rulesPaused }),
+    });
+    toast({ title: state.settings.rulesPaused ? t("Правила возобновлены") : t("Правила на паузе"), description: state.settings.rulesPaused ? t("Планировщик снова выполняет правила") : t("Запуск правил приостановлен") });
+    await refresh();
+  }, [state, refresh, toast]);
+
+  const navigate = useCallback((s: SectionId) => {
+    setSection(s);
+    mainRef.current?.scrollTo({ top: 0, behavior: "instant" as ScrollBehavior });
+  }, []);
+
+  // клик по карточке диска в обзоре → вкладка диска
+  const openDisk = useCallback((diskId: string) => {
+    setSelectedDiskId(diskId);
+    setSection("disk");
+    mainRef.current?.scrollTo({ top: 0, behavior: "instant" as ScrollBehavior });
+  }, []);
+
+  // вкладка диска → очистка с предвыбранным диском
+  const openCleanupFor = useCallback((diskId: string) => {
+    setSelectedDiskId(diskId);
+    setSection("cleanup");
+    mainRef.current?.scrollTo({ top: 0, behavior: "instant" as ScrollBehavior });
+  }, []);
+
+  const selectedDisk = state?.disks.find((d) => d.id === selectedDiskId) ?? null;
+  const dwmOnline = (monitors ?? []).filter((m) => m.lastSeenAt != null && Date.now() - m.lastSeenAt < DWM_ONLINE_MS).length;
+
+  // мост для ядра (панель трея → окно): открыть вкладку/карточку диска независимо
+  // от того, что сейчас отрисовано. Раньше show_window_for кликал DOM-элементы
+  // (nav-*, disk-card-*), и клик терялся, если вкладка ещё не отрисована или была
+  // открыта вкладка другого диска — карточки в DOM просто не было.
+  useEffect(() => {
+    const w = window as unknown as { __dwOpen?: (section: string, diskCode?: string) => void };
+    w.__dwOpen = (section, diskCode) => {
+      if (diskCode) {
+        const d = state?.disks.find((x) => x.code === diskCode);
+        if (d) {
+          setSelectedDiskId(d.id);
+          setSection("disk");
+          mainRef.current?.scrollTo({ top: 0, behavior: "instant" as ScrollBehavior });
+          return;
+        }
+      }
+      setSection((section as SectionId) || "overview");
+      mainRef.current?.scrollTo({ top: 0, behavior: "instant" as ScrollBehavior });
+    };
+    return () => {
+      delete w.__dwOpen;
+    };
+  }, [state]);
+
+  // режим просмотра (сеть без пароля)
+  const { login } = useAccess();
+  const readonly = useReadOnly();
+  const [pw, setPw] = useState("");
+  const [loginErr, setLoginErr] = useState(false);
+  const doLogin = async () => {
+    const ok = await login(pw);
+    setLoginErr(!ok);
+    if (ok) setPw("");
+  };
+
+  return (
+    <div className="flex h-screen flex-col overflow-hidden bg-background" id="app-root">
+      {readonly && (
+        <div id="readonly-banner" className="flex flex-wrap items-center gap-2 border-b border-warning/30 bg-warning/10 px-4 py-2 text-xs text-warning">
+          <Lock className="h-3.5 w-3.5" />
+          <span>{t("Только просмотр — введите пароль для полного доступа")}</span>
+          <input
+            type="password"
+            value={pw}
+            onChange={(e) => {
+              setPw(e.target.value);
+              setLoginErr(false);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") void doLogin();
+            }}
+            placeholder={t("Пароль")}
+            aria-label={t("Пароль")}
+            className="h-7 w-40 rounded-md border border-input bg-background px-2 text-xs text-foreground outline-none"
+          />
+          <button type="button" onClick={() => void doLogin()} className="rounded-md bg-primary px-2.5 py-1 text-xs font-medium text-primary-foreground">
+            {t("Войти")}
+          </button>
+          {loginErr && <span className="text-red-600 dark:text-red-400">{t("Неверный пароль")}</span>}
+        </div>
+      )}
+      {/* шапка = строка заголовка окна: рамки у окна нет, здесь перетаскивание,
+          логотип-меню, хлебные крошки, статус движка и кнопки окна */}
+      <header className="z-40 shrink-0 border-b border-border bg-background/85 backdrop-blur supports-[backdrop-filter]:bg-background/70" id="app-header">
+        <div
+          className="flex h-14 w-full select-none items-center gap-2 pl-2 pr-3 sm:gap-3 sm:pr-4"
+          onMouseDown={(e) => {
+            // тянем из любого свободного места шапки, кроме кнопок/полей/подсказок
+            const el = e.target as HTMLElement;
+            if (e.button === 0 && !el.closest("button, a, input, select, textarea, [role='switch'], [data-no-drag]")) postWindow("drag");
+          }}
+          onDoubleClick={(e) => {
+            const el = e.target as HTMLElement;
+            if (!el.closest("button, a, input, select, textarea, [role='switch'], [data-no-drag]")) postWindow("maximize");
+          }}
+        >
+          {state && (
+            <TrayMenu
+              settings={state.settings}
+              disks={state.disks}
+              version={state.version}
+              onNavigate={navigate}
+              onQuickClean={quickClean}
+              onTogglePause={togglePause}
+              cleaning={cleaning}
+              navWide={navWide}
+              onToggleNav={toggleNav}
+              asLogo
+            />
+          )}
+
+          {/* навигация из трея/ядра идёт через window.__dwOpen (см. эффект выше) */}
+
+          {/* свободное поле шапки — за него тянется окно */}
+          <div
+            id="bar-title"
+            className="flex h-14 min-w-0 flex-1 items-center gap-3 px-2"
+            onMouseDown={(e) => {
+              if (e.button === 0) postWindow("drag");
+            }}
+            onDoubleClick={() => postWindow("maximize")}
+          />
+          <div className="flex shrink-0 items-center gap-2">
+            {/* пилюлю статуса движка в шапке убрали по просьбе пользователя — статус виден в статус-баре */}
+            <div className="ml-1 flex items-center border-l border-border pl-2" id="window-controls">
+              <button type="button" id="btn-win-min" aria-label={t("Свернуть окно")} className="flex h-8 w-10 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground" onClick={() => postWindow("minimize")}>
+                <Minus className="h-4 w-4" />
+              </button>
+              <button type="button" id="btn-win-max" aria-label={t("Развернуть или восстановить окно")} className="flex h-8 w-10 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground" onClick={() => postWindow("maximize")}>
+                <Square className="h-3.5 w-3.5" />
+              </button>
+              <button type="button" id="btn-win-close" aria-label={t("Закрыть окно — программа останется в трее")} className="flex h-8 w-10 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-red-500 hover:text-white" onClick={() => postWindow("close")}>
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          </div>
+        </div>
+      </header>
+
+      {/* рабочая область: сайдбар (всегда слева) + содержимое */}
+      <div className="flex min-h-0 w-full flex-1">
+        {/* боковая навигация. Свёрнутая: ряд кнопок 40×40 (как иконка приложения),
+            отцентрованных по одной с ней вертикали; окантовки справа нет — вкладки
+            не отделяются от панели. Подсказки — только в свёрнутом виде, кастомные. */}
+        <aside
+          className={cn(
+            "app-scroll flex shrink-0 flex-col overflow-y-auto overflow-x-hidden bg-sidebar/40 py-3 transition-[width] duration-200",
+            rail ? "w-16" : "w-44",
+          )}
+          id="app-sidebar"
+          aria-label={t("Основная навигация")}
+          data-collapsed={rail}
+        >
+          <nav className={cn("flex flex-col gap-1 px-2", rail && "items-center")}>
+            {NAV.filter((i) => !NAV_BOTTOM_IDS.has(i.id) && !(readonly && i.id === "settings")).map(navButton)}
+          </nav>
+          {/* журнал и настройки — прижаты к низу панели */}
+          <nav className={cn("mt-auto flex flex-col gap-1 px-2 pt-3", rail && "items-center")}>
+            {NAV.filter((i) => NAV_BOTTOM_IDS.has(i.id) && !(readonly && i.id === "settings")).map(navButton)}
+          </nav>
+        </aside>
+
+        {/* контент — единственная прокручиваемая область */}
+        <main
+          ref={mainRef}
+          className="app-scroll min-h-0 min-w-0 flex-1 overflow-y-auto px-4 py-5 sm:px-6"
+          id="app-main"
+        >
+          {state === null ? (
+            loadFailed ? (
+              <div className="mx-auto max-w-xl pt-10" id="app-load-error">
+                <ErrorState
+                  id="app-load-error-state"
+                  title={t("Не удалось подключиться к движку DiskWarden")}
+                  description={t("Данные приходят от локальной службы. Убедитесь, что движок запущен, и повторите попытку.")}
+                  onRetry={() => {
+                    setLoadFailed(false);
+                    refresh();
+                  }}
+                  retryId="btn-app-retry"
+                />
+              </div>
+            ) : (
+              <div className="flex h-64 flex-col items-center justify-center gap-3" id="app-loading">
+                <Spinner className="h-6 w-6 text-success" />
+                <div className="text-sm text-muted-foreground">{t("Запуск движка DiskWarden…")}</div>
+              </div>
+            )
+          ) : (
+            <div key={section} className={cn("mx-auto max-w-[110rem] animate-in fade-in slide-in-from-bottom-2 duration-200", section === "logs" && "flex h-full flex-col")}>
+              {section === "overview" && <OverviewSection state={state} onOpenDisk={openDisk} />}
+              {section === "disk" && selectedDiskId && (
+                <DiskSection
+                  key={selectedDiskId}
+                  state={state}
+                  diskId={selectedDiskId}
+                  onBack={() => navigate("overview")}
+                  onOpenCleanup={openCleanupFor}
+                  refresh={refresh}
+                />
+              )}
+              {section === "cleanup" && <CleanupSection state={state} refresh={refresh} selectedDiskId={selectedDiskId} />}
+              {section === "rules" && <RulesSection state={state} refresh={refresh} />}
+              {section === "archive" && <ArchiveSection state={state} refresh={refresh} />}
+              {section === "index" && <IndexSection refresh={refresh} />}
+              {section === "logs" && <LogsSection state={state} refresh={refresh} />}
+              {/* в режиме просмотра настройки недоступны вовсе */}
+              {section === "settings" && (readonly ? <OverviewSection state={state} onOpenDisk={openDisk} /> : <SettingsSection state={state} refresh={refresh} />)}
+            </div>
+          )}
+        </main>
+      </div>
+
+      {/* статус-бар: всегда прижат к низу окна, не является частью вкладок */}
+      <footer className="z-30 shrink-0 select-none border-t border-border bg-background/85 backdrop-blur" id="app-footer">
+        <div className="flex w-full items-center gap-1 px-3 py-1.5 text-[11px] text-muted-foreground">
+          {/* слева — только версия; вся информация прижата вправо */}
+          <span className="flex items-center rounded border border-border bg-muted px-1 py-px font-mono text-[10px] font-normal text-muted-foreground">{state?.version ?? ""}</span>
+          <div className="ml-auto flex items-center gap-1">
+            {/* сюда вкладки порталы своих действий (например, «Проверить выбранные» очистки) */}
+            <div id="statusbar-actions" className="mr-1 flex items-center" />
+            {state && (
+              <>
+                <span className="flex items-center gap-1.5" id="footer-engine" data-paused={state.settings.rulesPaused}>
+                  <EngineDot paused={state.settings.rulesPaused} />
+                  {state.settings.rulesPaused ? t("пауза правил") : t("работает")}
+                </span>
+                <BarSep />
+                <span className="flex items-center gap-1" id="footer-disks">
+                  <HardDrive className="h-3 w-3" />
+                  {t("{n} дисков", { n: state.stats.disks })}
+                  {state.stats.networkDisks > 0 && <span className="text-muted-foreground/70">({state.stats.networkDisks} {t("сет.")})</span>}
+                </span>
+                {/* сопряжённые мониторы DWM: точка — есть хотя бы один на связи */}
+                {monitors && monitors.length > 0 && (
+                  <>
+                    <BarSep />
+                    <span
+                      className="flex items-center gap-1.5"
+                      id="footer-dwm"
+                      title={t("Подключение к DiskWardenMonitor: {list}", { list: monitors.map((m) => `${m.name} — ${m.lastSeenAt != null && Date.now() - m.lastSeenAt < DWM_ONLINE_MS ? t("онлайн") : t("нет связи")}`).join(", ") })}
+                    >
+                      <MonitorSmartphone className="h-3 w-3" />
+                      <span aria-hidden="true" className={cn("h-1.5 w-1.5 shrink-0 rounded-full", dwmOnline > 0 ? "bg-success" : "bg-muted-foreground/40")} />
+                      DWM {dwmOnline}/{monitors.length}
+                    </span>
+                  </>
+                )}
+                {/* правила и индекс показываем только когда они есть — меньше шума */}
+                {state.stats.activeRules > 0 && (
+                  <>
+                    <BarSep />
+                    <span className="flex items-center gap-1" id="footer-rules">
+                      <Activity className="h-3 w-3" />
+                      {state.stats.activeRules} {t("актив.")}
+                    </span>
+                  </>
+                )}
+                {state.stats.indexedFiles > 0 && (
+                  <>
+                    <BarSep />
+                    <span className="flex items-center gap-1" id="footer-index">
+                      <Database className="h-3 w-3" />
+                      {state.stats.indexedFiles.toLocaleString(numberLocale)} {t("в индексе")}
+                    </span>
+                  </>
+                )}
+                <BarSep />
+                <span className="hidden items-center gap-1 lg:flex" id="footer-db" title={t("Размер базы данных DiskWarden (диски, правила, журнал, индекс)")}>
+                  <DatabaseZap className="h-3 w-3" />
+                  {fmtBytes(state.stats.dbSizeBytes, 1)}
+                </span>
+              </>
+            )}
+          </div>
+        </div>
+      </footer>
+
+    </div>
+  );
+}

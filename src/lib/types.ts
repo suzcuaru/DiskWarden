@@ -1,0 +1,306 @@
+// ─────────────────────────── DTO-типы API ───────────────────────────
+
+export type DiskKind = "local" | "network";
+export type Health = "healthy" | "warning" | "critical" | "unknown";
+
+export interface HistoryPoint {
+  t: number; // timestamp ms
+  used: number; // bytes
+  tempC?: number | null; // температура на момент замера (если SMART её отдал)
+  lifeP?: number | null; // остаток ресурса носителя, % (копится с этой версии)
+  powerOnH?: number | null; // 09: наработка, часы (копится с 2.6.0)
+  realloc?: number | null; // 05: переназначенные секторы
+  pending?: number | null; // C5: нестабильные секторы
+  uncorrect?: number | null; // C6: неисправимые секторы
+  tbw?: number | null; // байт записано всего (241/F1 и аналоги)
+}
+
+export interface ActivityPoint {
+  t: number;
+  r: number; // байт/с чтение
+  w: number; // байт/с запись
+}
+
+export interface DiskDTO {
+  id: string;
+  code: string;
+  name: string;
+  target: string;
+  kind: DiskKind;
+  protocol: string | null;
+  driveType: string;
+  model: string;
+  serialNumber?: string | null;
+  fileSystem: string;
+  totalBytes: number;
+  usedBytes: number;
+  freeBytes: number;
+  usagePercent: number;
+  smartSupported: boolean;
+  health: Health;
+  isSystem: boolean;
+  temperatureC: number | null; // °C, null если недоступна (сетевые тома)
+  latencyMs: number;
+  scanSlow: boolean;
+  sparkline: HistoryPoint[];
+  /** ресурс носителя: SSD/HDD — данные, сеть — null */
+  driveLife: DriveLifeDTO | null;
+}
+
+export interface SmartDTO {
+  attrId: number;
+  name: string;
+  value: number;
+  worst: number;
+  threshold: number;
+  raw: string;
+  status: "ok" | "caution" | "critical";
+}
+
+/** Ресурс носителя (полные стандартные SMART-показатели). null — недоступно (сеть/нет данных). */
+export interface DriveLifeDTO {
+  /** резервная ёмкость, % (SMART 170 / NVMe C0) */
+  sparePercent: number | null;
+  /** использованный ресурс износа, % (wear leveling) */
+  wearPercent: number | null;
+  /** остаток жизни, % (SMART 231 SSD Life Left) */
+  lifeLeftPercent: number | null;
+  /** всего записано, байт (TBW) */
+  tbwBytes: number | null;
+  /** паспортный ресурс записи, байт */
+  ratedTbwBytes: number | null;
+  /** наработка, часов (SMART 9) */
+  powerOnHours: number | null;
+  /** циклы включения (SMART 12) */
+  powerCycles: number | null;
+  /** аварийные отключения (SMART 174) */
+  unsafeShutdowns: number | null;
+}
+
+export interface DiskDetailsDTO extends DiskDTO {
+  smart: SmartDTO[];
+  history: HistoryPoint[];
+}
+
+export interface SettingsDTO {
+  autostart: boolean;
+  startMinimized: boolean;
+  confirmCleanup: boolean;
+  rulesPaused: boolean;
+  logRetentionDays: number;
+  historyIntervalMin: number;
+  /** период сэмплирования скорости дисков, с */
+  pollActivitySec: number;
+  /** период обновления SMART/температуры, с */
+  pollTempSec: number;
+  /** период опроса /api/state (занятость, место), с */
+  pollStateSec: number;
+  /** определять съёмные носители (флешки, внешние USB) */
+  detectRemovable: boolean;
+  watchNetworkChanges: boolean;
+  notifyProblems: boolean;
+  notifyFreeSpace: boolean;
+  theme: "dark" | "light" | "system";
+  /** масштаб текста интерфейса, px от базовых 16: от -5 до +5 */
+  textSizeDelta: number;
+  /** состав кнопок в трей-меню */
+  trayItemOpen: boolean;
+  trayItemQuick: boolean;
+  trayItemPause: boolean;
+  trayItemLogs: boolean;
+  trayItemSettings: boolean;
+  trayItemExit: boolean;
+  /** что показывать при наведении на значок трея */
+  trayHoverInfo: "status" | "disks" | "none";
+  /** "system" или код языка (ru, en, код пользовательского словаря) */
+  language: string;
+  /** интерфейс доступен из локальной сети */
+  lanAccess: boolean;
+  webPort: number;
+  /** фактический порт (другой, если настроенный занят) */
+  webPortActual: number;
+  webPasswordSet: boolean;
+  lanUrls: string[];
+  apiEnabled: boolean;
+  /** пустой, если нет полного доступа */
+  apiKey: string;
+}
+
+export interface EngineStats {
+  disks: number;
+  localDisks: number;
+  networkDisks: number;
+  totalBytes: number;
+  freeBytes: number;
+  activeRules: number;
+  logsToday: number;
+  engineStartedAt: number;
+  nextRunAt: number | null;
+  indexedFiles: number;
+  /** data.db + wal + shm */
+  dbSizeBytes: number;
+}
+
+export interface StateDTO {
+  version: string;
+  disks: DiskDTO[];
+  settings: SettingsDTO;
+  stats: EngineStats;
+}
+
+export type TriggerType = "schedule" | "usage" | "freespace" | "manual";
+
+export interface CleanupRuleDTO {
+  id: string;
+  name: string;
+  diskId: string | null;
+  diskName: string | null;
+  diskKind: DiskKind | null;
+  path: string;
+  fileTypes: string;
+  olderThanDays: number | null;
+  triggerType: TriggerType;
+  intervalHours: number | null;
+  usagePercent: number | null;
+  freeSpaceMb: number | null;
+  includeSubfolders: boolean;
+  deleteEmptyFolders: boolean;
+  enabled: boolean;
+  lastRunAt: number | null;
+  lastRunResult: string | null;
+  nextRunAt: number | null;
+  /** files — файлы в папке; junk — системный мусор; duplicates — отчёт о дубликатах */
+  kind: RuleKind;
+  /** ["*"] — все локальные диски */
+  diskIds: string[];
+  junkCategories: string[];
+  /** дни недели 0=Пн..6=Вс (пусто — каждый день) */
+  scheduleDays: number[];
+  /** «ЧЧ:ММ» — раз в день в это время; null — интервальный режим */
+  scheduleTime: string | null;
+}
+
+export type RuleKind = "files" | "junk" | "duplicates";
+
+export interface JunkCategoryDef {
+  id: string;
+  label: string;
+  networkOnly: boolean;
+  path: string;
+}
+
+export interface ArchiveRuleDTO {
+  id: string;
+  name: string;
+  sourcePath: string;
+  targetPath: string;
+  fileTypes: string;
+  dateSource: "created" | "moved";
+  intervalHours: number;
+  enabled: boolean;
+  lastRunAt: number | null;
+  lastRunResult: string | null;
+}
+
+export interface JunkItem {
+  path: string;
+  size: number;
+}
+
+export interface JunkCategoryResult {
+  categoryId: string;
+  label: string;
+  path: string;
+  filesFound: number;
+  bytes: number;
+  samples: string[];
+  available: boolean;
+  note?: string;
+}
+
+export interface DuplicateFile {
+  path: string;
+  size: number;
+  modifiedAt: number;
+}
+
+export interface DuplicateGroup {
+  id: string;
+  hash: string;
+  fileName: string;
+  files: DuplicateFile[];
+  wastedBytes: number;
+}
+
+export interface IndexDTO {
+  diskId: string;
+  diskName: string;
+  diskTarget: string;
+  diskKind: DiskKind;
+  enabled: boolean;
+  watchChanges: boolean;
+  filesCount: number;
+  totalBytes: number;
+  dbSizeMb: number;
+  lastScanAt: number | null;
+  scanDurationSec: number;
+  status: string;
+}
+
+export interface LogDTO {
+  id: string;
+  category: string;
+  severity: "info" | "success" | "warning" | "error";
+  message: string;
+  details: string | null;
+  createdAt: number;
+}
+
+export interface ArchivePreviewDTO {
+  ruleName: string;
+  globalIndex: string;
+  yearIndex: string;
+  monthIndex: string;
+  dayIndex: string;
+  year: number;
+  month: string;
+  day: number;
+  files: ArchiveMovedFile[];
+}
+
+export interface ArchiveMovedFile {
+  name: string;
+  size: number;
+  fromPath: string;
+  toPath: string;
+  date: string;
+}
+
+export interface ArchiveRunResultDTO {
+  movedCount: number;
+  movedBytes: number;
+  durationMs: number;
+  files: ArchiveMovedFile[];
+  indexesCreated: string[];
+}
+
+// ───────────── Поиск файлов по индексу ─────────────
+
+export interface IndexedFileDTO {
+  id: string;
+  diskId: string;
+  diskName: string;
+  diskCode: string;
+  name: string;
+  path: string;
+  ext: string;
+  sizeBytes: number;
+  modifiedAt: number;
+}
+
+export interface IndexSearchDTO {
+  query: string;
+  total: number;
+  truncated: boolean;
+  results: IndexedFileDTO[];
+}

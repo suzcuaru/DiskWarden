@@ -1,0 +1,220 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+
+@custom-variant dark (&:is(.dark *));
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --font-sans: var(--font-geist-sans);
+  --font-mono: var(--font-geist-mono);
+  /* семантика статусов: см. docs/DESIGN.md §3 (успех/внимание/инфо) */
+  --color-success: var(--success);
+  --color-success-foreground: var(--success-foreground);
+  --color-warning: var(--warning);
+  --color-warning-foreground: var(--warning-foreground);
+  --color-info: var(--info);
+  --color-info-foreground: var(--info-foreground);
+  /* elevation: shadow-card / shadow-overlay */
+  --shadow-card: var(--dw-shadow-card);
+  --shadow-overlay: var(--dw-shadow-overlay);
+  --color-sidebar-ring: var(--sidebar-ring);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar: var(--sidebar);
+  --color-chart-5: var(--chart-5);
+  --color-chart-4: var(--chart-4);
+  --color-chart-3: var(--chart-3);
+  --color-chart-2: var(--chart-2);
+  --color-chart-1: var(--chart-1);
+  --color-ring: var(--ring);
+  --color-input: var(--input);
+  --color-border: var(--border);
+  --color-destructive: var(--destructive);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-accent: var(--accent);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-muted: var(--muted);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-secondary: var(--secondary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-primary: var(--primary);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-popover: var(--popover);
+  --color-card-foreground: var(--card-foreground);
+  --color-card: var(--card);
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+}
+
+/*
+  Дизайн-система DiskWarden — карта: docs/DESIGN.md.
+  Спокойная тема в духе Argus Monitor:
+  тёмная — графит с едва заметным холодным подтоном, карточки чуть светлее фона;
+  светлая — мягкий off-white без резкого чистого белого по краям.
+  Акцент — изумрудный (emerald). Статусы: success (= акцент), warning, danger (= destructive), info.
+*/
+:root {
+  --radius: 0.75rem;
+  --background: oklch(0.972 0.003 160);
+  --foreground: oklch(0.2 0.01 170);
+  --card: oklch(0.995 0.002 160);
+  --card-foreground: oklch(0.2 0.01 170);
+  --popover: oklch(0.995 0.002 160);
+  --popover-foreground: oklch(0.2 0.01 170);
+  --primary: oklch(0.596 0.145 163.2);
+  --primary-foreground: oklch(0.985 0 0);
+  --secondary: oklch(0.955 0.004 160);
+  --secondary-foreground: oklch(0.25 0.01 170);
+  --muted: oklch(0.955 0.004 160);
+  --muted-foreground: oklch(0.51 0.012 170);
+  --accent: oklch(0.945 0.006 160);
+  --accent-foreground: oklch(0.25 0.01 170);
+  --destructive: oklch(0.577 0.245 27.325);
+  --success: oklch(0.596 0.145 163.2);
+  --success-foreground: oklch(0.985 0 0);
+  --warning: oklch(0.68 0.155 55);
+  --warning-foreground: oklch(0.985 0 0);
+  --info: oklch(0.588 0.118 231);
+  --info-foreground: oklch(0.985 0 0);
+  --dw-shadow-card: 0 1px 2px 0 oklch(0 0 0 / 0.06);
+  --dw-shadow-overlay: 0 16px 44px 0 oklch(0 0 0 / 0.18);
+  --border: oklch(0.9 0.005 160);
+  --input: oklch(0.885 0.006 160);
+  --ring: oklch(0.596 0.145 163.2);
+  --chart-1: oklch(0.596 0.145 163.2);
+  --chart-2: oklch(0.6 0.118 184.704);
+  --chart-3: oklch(0.398 0.07 227.392);
+  --chart-4: oklch(0.828 0.189 84.429);
+  --chart-5: oklch(0.769 0.188 70.08);
+  --sidebar: oklch(0.96 0.004 160);
+  --sidebar-foreground: oklch(0.2 0.01 170);
+  --sidebar-primary: oklch(0.596 0.145 163.2);
+  --sidebar-primary-foreground: oklch(0.985 0 0);
+  --sidebar-accent: oklch(0.93 0.008 160);
+  --sidebar-accent-foreground: oklch(0.25 0.01 170);
+  --sidebar-border: oklch(0.9 0.005 160);
+  --sidebar-ring: oklch(0.596 0.145 163.2);
+}
+
+.dark {
+  --background: oklch(0.172 0.005 250);
+  --foreground: oklch(0.93 0.004 250);
+  --card: oklch(0.212 0.006 250);
+  --card-foreground: oklch(0.93 0.004 250);
+  --popover: oklch(0.228 0.006 250);
+  --popover-foreground: oklch(0.93 0.004 250);
+  --primary: oklch(0.696 0.17 162.48);
+  --primary-foreground: oklch(0.985 0 0);
+  --secondary: oklch(0.27 0.006 250);
+  --secondary-foreground: oklch(0.93 0.004 250);
+  --muted: oklch(0.262 0.006 250);
+  --muted-foreground: oklch(0.7 0.006 250);
+  --accent: oklch(0.282 0.008 250);
+  --accent-foreground: oklch(0.95 0.004 250);
+  --destructive: oklch(0.704 0.191 22.216);
+  --success: oklch(0.696 0.17 162.48);
+  --success-foreground: oklch(0.985 0 0);
+  --warning: oklch(0.8 0.16 85);
+  --warning-foreground: oklch(0.26 0.05 70);
+  --info: oklch(0.789 0.122 231);
+  --info-foreground: oklch(0.21 0.05 235);
+  --dw-shadow-card: 0 1px 2px 0 oklch(0 0 0 / 0.35);
+  --dw-shadow-overlay: 0 16px 44px 0 oklch(0 0 0 / 0.5);
+  --border: oklch(1 0 0 / 8.5%);
+  --input: oklch(1 0 0 / 12%);
+  --ring: oklch(0.696 0.17 162.48);
+  --chart-1: oklch(0.696 0.17 162.48);
+  --chart-2: oklch(0.6 0.118 184.704);
+  --chart-3: oklch(0.769 0.188 70.08);
+  --chart-4: oklch(0.627 0.265 303.9);
+  --chart-5: oklch(0.645 0.246 16.439);
+  --sidebar: oklch(0.19 0.006 250);
+  --sidebar-foreground: oklch(0.93 0.004 250);
+  --sidebar-primary: oklch(0.696 0.17 162.48);
+  --sidebar-primary-foreground: oklch(0.985 0 0);
+  --sidebar-accent: oklch(0.27 0.008 250);
+  --sidebar-accent-foreground: oklch(0.95 0.004 250);
+  --sidebar-border: oklch(1 0 0 / 8.5%);
+  --sidebar-ring: oklch(0.696 0.17 162.48);
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+  html,
+  body {
+    /* интерфейс приложения: ничего не вылезает за границы окна по горизонтали */
+    overflow-x: clip;
+    /* окно приложения не скроллится само — скролл только у main */
+    height: 100%;
+  }
+  body {
+    @apply bg-background text-foreground;
+    overflow: hidden;
+  }
+  /* текст в интерфейсе не выделяется мышью — это приложение, а не документ;
+     ввод и подсказку по обрезанному тексту не трогаем */
+  body,
+  button,
+  label,
+  span,
+  td,
+  th,
+  p,
+  h1,
+  h2,
+  h3 {
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  input,
+  textarea,
+  [contenteditable="true"] {
+    user-select: text;
+    -webkit-user-select: text;
+  }
+}
+
+
+/* ── тонкий скроллбар ── */
+.app-scroll {
+  overflow-y: auto;
+  scrollbar-width: thin;
+  /* полоса прозрачна, пока на область не навели курсор; появляется только когда содержимое не помещается */
+  scrollbar-color: transparent transparent;
+}
+.app-scroll:hover {
+  scrollbar-color: oklch(0.556 0 0 / 0.4) transparent;
+}
+.app-scroll::-webkit-scrollbar-thumb {
+  background: transparent;
+}
+.app-scroll:hover::-webkit-scrollbar-thumb {
+  background: oklch(0.556 0 0 / 0.4);
+}
+.app-scroll::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+.app-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+.app-scroll::-webkit-scrollbar-thumb {
+  border-radius: 8px;
+}
+.app-scroll::-webkit-scrollbar-thumb:hover {
+  background: oklch(0.556 0 0 / 0.55);
+}
+
+/* ── крупные числа (карточки дисков, стат-плитки): ровные цифры без «прыжков» ── */
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}

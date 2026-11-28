@@ -1,0 +1,41 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "DiskWarden",
+  "version": "2.6.0",
+  "identifier": "app.diskwarden.desktop",
+  "build": {
+    "frontendDist": "../out"
+  },
+  "app": {
+    "windows": [],
+    "security": {
+      "csp": null
+    },
+    "trayIcon": null
+  },
+  "bundle": {
+    "active": true,
+    "targets": [
+      "nsis"
+    ],
+    "icon": [
+      "icons/icon.ico"
+    ],
+    "resources": {
+      "../out/": "ui/"
+    },
+    "windows": {
+      "webviewInstallMode": {
+        "type": "embedBootstrapper"
+      },
+      "nsis": {
+        "installMode": "perMachine",
+        "installerIcon": "icons/icon.ico"
+      }
+    },
+    "publisher": "SuzucaRU",
+    "copyright": "© 2026 SuzucaRU",
+    "longDescription": "DiskWarden — менеджер дисков: реальные тома, SMART, очистка, индексация",
+    "shortDescription": "DiskWarden — менеджер дисков"
+  }
+}
