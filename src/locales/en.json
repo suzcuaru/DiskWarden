@@ -829,5 +829,14 @@
   "Часы": "Hours",
   "Минуты": "Minutes",
   "Выбрать папку": "Pick a folder",
-  "Выбрать папку в проводнике": "Pick a folder in Explorer"
+  "Выбрать папку в проводнике": "Pick a folder in Explorer",
+  "Раздел настроек": "Settings section",
+  "Разделы переключаются сверху, изменения сохраняются сразу.": "Switch between sections above — changes are saved instantly.",
+  "Сеть и доступ": "Network & access",
+  "Мониторинг": "Monitoring",
+  "Данные": "Data",
+  "Хранилище": "Storage",
+  "Сброс данных": "Data reset",
+  "Поведение": "Behavior",
+  "Уведомления": "Notifications"
 }

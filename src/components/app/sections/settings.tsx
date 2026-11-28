@@ -1,18 +1,16 @@
 "use client";
 
-import { useI18n } from "@/lib/i18n";
-import { t } from "@/lib/i18n";
+import { useI18n, t } from "@/lib/i18n";
 
-import { useEffect, useState } from "react";
-import { Database, Gauge, HardDrive, Minus, Monitor, Palette, Plus, Power, ScrollText, Type, Wrench, Languages, Globe, Plug } from "lucide-react";
+import { useEffect, useState, type ReactNode } from "react";
+import { Minus, Monitor, Plus, Type, Wrench } from "lucide-react";
 import { useTheme } from "next-themes";
 import { toast } from "@/hooks/use-toast";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { cn } from "@/lib/utils";
-import { CustomSelect } from "../custom-select";
+import { CustomSelect, Segmented } from "../custom-select";
 import { PageHeader, Panel, SettingSwitch, Spinner } from "../ui-kit";
 import { InfoHint } from "../custom-tooltip";
 import { fetchJson } from "@/lib/client-api";
@@ -24,11 +22,28 @@ interface SettingsSectionProps {
   refresh: () => Promise<void>;
 }
 
+/** Подразделы настроек: переключатель в шапке вкладки. */
+type SettingsView = "general" | "network" | "monitoring" | "data";
+
+/**
+ * Лёгкая группа настроек: заголовок-ярлык и строки без панели-картона.
+ * Панели оставлены только там, где списки/боксы действительно помогают восприятию.
+ */
+function Section({ id, title, children }: { id: string; title: string; children: ReactNode }) {
+  return (
+    <section className="space-y-3" id={id}>
+      <h2 className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">{title}</h2>
+      <div className="space-y-3.5">{children}</div>
+    </section>
+  );
+}
+
 export function SettingsSection({ state, refresh }: SettingsSectionProps) {
   const [local, setLocal] = useState<SettingsDTO>(state.settings);
   const [savingKey, setSavingKey] = useState<string | null>(null);
   const [resetOpen, setResetOpen] = useState(false);
   const [resetting, setResetting] = useState(false);
+  const [view, setView] = useState<SettingsView>("general");
   const { setTheme } = useTheme();
 
   const patch = async (key: string, value: Record<string, unknown>) => {
@@ -105,162 +120,62 @@ export function SettingsSection({ state, refresh }: SettingsSectionProps) {
       <PageHeader
         id="settings-header"
         title={t("Настройки")}
-        description={t("Поведение программы, оформление, системный трей, журнал и хранилище. Изменения сохраняются сразу.")}
+        description={t("Разделы переключаются сверху, изменения сохраняются сразу.")}
+        actions={
+          <Segmented<SettingsView>
+            id="settings-viewmode"
+            ariaLabel={t("Раздел настроек")}
+            value={view}
+            onChange={setView}
+            options={[
+              { value: "general", label: t("Общие") },
+              { value: "network", label: t("Сеть и доступ") },
+              { value: "monitoring", label: t("Мониторинг") },
+              { value: "data", label: t("Данные") },
+            ]}
+          />
+        }
       />
 
-      {/* единый вид: фиксированная высота строк, доп. информация скроллится внутри панели —
-          размер ячейки не меняется при появлении предупреждений/адресов/списков */}
-      <div className="grid grid-cols-1 gap-4 lg:auto-rows-[22rem] lg:grid-cols-2" id="settings-grid">
-        {/* Язык */}
-        <Panel id="settings-language" className="flex min-h-0 flex-col overflow-hidden" bodyClassName="min-h-0 flex-1 space-y-3.5 overflow-y-auto app-scroll" icon={<Languages className="h-4 w-4 text-info" />} title={t("Язык")}>
-          <div className="space-y-2">
-            <CustomSelect
-              id="setting-language"
-              ariaLabel={t("Язык интерфейса")}
-              value={i18n.setting}
-              onChange={(v) => void i18n.setLanguage(v)}
-              options={[
-                { value: "system", label: t("Как в системе") },
-                ...i18n.locales.map((l) => ({ value: l.code, label: l.name })),
-              ]}
+      {/* ── Общие: поведение, уведомления, оформление, язык ── */}
+      {view === "general" && (
+        <div className="max-w-2xl space-y-8" id="settings-tab-general">
+          <Section id="settings-general-behavior" title={t("Поведение")}>
+            <SettingSwitch
+              id="setting-autostart"
+              label={t("Запускать при входе в Windows")}
+              hint={t("Задача планировщика срабатывает при входе любого пользователя — программа стартует в его сессии с наивысшими правами")}
+              checked={s.autostart}
+              busy={savingKey === "autostart"}
+              onChange={(v) => patch("autostart", { autostart: v })}
             />
-            <p className="text-[11px] leading-relaxed text-muted-foreground">
-              {t("Свой язык — файл-словарь (например de.json) в папке locales у программы или в %APPDATA%\\DiskWarden\\locales и перезапуск.")}
-            </p>
-          </div>
-        </Panel>
-
-        {/* Веб-доступ из локальной сети */}
-        <Panel id="settings-web" className="flex min-h-0 flex-col overflow-hidden" bodyClassName="min-h-0 flex-1 space-y-3.5 overflow-y-auto app-scroll" icon={<Globe className="h-4 w-4 text-teal-500" />} title={t("Веб-доступ")}>
-          <SettingSwitch
-            id="setting-lan-access"
-            label={t("Доступ из локальной сети")}
-            hint={t("Открытие интерфейса в браузере на телефоне или другом компьютере")}
-            checked={s.lanAccess}
-            busy={savingKey === "lanAccess"}
-            onChange={(v) => patch("lanAccess", { lanAccess: v })}
-          />
-          <div className="space-y-1.5">
-            <label htmlFor="setting-web-port" className="text-xs font-medium">{t("Порт")}</label>
-            <Input
-              id="setting-web-port"
-              type="number"
-              min={1024}
-              max={65535}
-              value={portDraft}
-              onChange={(e) => setPortDraft(e.target.value)}
-              onBlur={() => void savePort()}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") void savePort();
-              }}
-              className="h-9 w-32"
+            <SettingSwitch
+              id="setting-minimized"
+              label={t("Стартовать свёрнутым в трей")}
+              hint={t("Окно панели не открывается автоматически")}
+              checked={s.startMinimized}
+              busy={savingKey === "startMinimized"}
+              onChange={(v) => patch("startMinimized", { startMinimized: v })}
             />
-            {s.webPortActual > 0 && s.webPortActual !== s.webPort && (
-              <p className="text-[11px] text-warning">{t("Сейчас программа работает на порту {port} — заданный порт занят или применится после перезапуска.", { port: s.webPortActual })}</p>
-            )}
-          </div>
-          {s.lanUrls.length > 0 && (
-            <div className="space-y-1.5">
-              <div className="text-xs font-medium">{t("Адреса для браузера")}</div>
-              {s.lanUrls.map((u) => (
-                <div key={u} className="flex items-center gap-2">
-                  <code className="min-w-0 flex-1 truncate rounded-md border border-border bg-muted/50 px-2 py-1 font-mono text-[11px]">{u}</code>
-                  <Button id={`btn-copy-url-${u.slice(-4)}`} size="sm" variant="outline" className="h-7 px-2 text-[11px]" onClick={() => copyText(u)}>
-                    {t("Копировать")}
-                  </Button>
-                </div>
-              ))}
-            </div>
-          )}
-          <div className="space-y-1.5 border-t border-border pt-3">
-            <label htmlFor="setting-web-password" className="text-xs font-medium">{t("Пароль полного доступа")}</label>
-            <p className="text-[11px] leading-relaxed text-muted-foreground">
-              {s.webPasswordSet ? t("Пароль задан — без него из сети только просмотр.") : t("Без пароля из сети — только просмотр.")}
-            </p>
-            <div className="flex flex-wrap items-center gap-2">
-              <Input id="setting-web-password" type="password" autoComplete="new-password" value={pw} onChange={(e) => setPw(e.target.value)} placeholder={t("Новый пароль")} className="h-9 w-44" />
-              <Button id="btn-set-password" size="sm" disabled={pw.length < 4} onClick={() => void savePassword(pw)}>
-                {t("Сохранить")}
-              </Button>
-              {s.webPasswordSet && (
-                <Button id="btn-clear-password" size="sm" variant="outline" onClick={() => void savePassword("")}>
-                  {t("Убрать пароль")}
-                </Button>
-              )}
-            </div>
-          </div>
-        </Panel>
+            <SettingSwitch
+              id="setting-confirm"
+              label={t("Подтверждать очистку")}
+              hint={t("Показывать диалог подтверждения перед удалением")}
+              checked={s.confirmCleanup}
+              busy={savingKey === "confirmCleanup"}
+              onChange={(v) => patch("confirmCleanup", { confirmCleanup: v })}
+            />
+            <SettingSwitch
+              id="setting-pause"
+              label={t("Пауза всех правил")}
+              hint={t("Движок не выполняет правила до снятия паузы (как «Пауза правил» в трее)")}
+              checked={s.rulesPaused}
+              busy={savingKey === "rulesPaused"}
+              onChange={(v) => patch("rulesPaused", { rulesPaused: v })}
+            />
+          </Section>
 
-        {/* API для внешних программ */}
-        <Panel id="settings-api" className="flex min-h-0 flex-col overflow-hidden" bodyClassName="min-h-0 flex-1 space-y-3.5 overflow-y-auto app-scroll" icon={<Plug className="h-4 w-4 text-violet-500" />} title={t("API")}>
-          <SettingSwitch
-            id="setting-api-enabled"
-            label={t("Включить API")}
-            hint={t("Чтение дисков, SMART и журнала по ключу; мониторы (DWM) могут управлять очисткой")}
-            checked={s.apiEnabled}
-            busy={savingKey === "apiEnabled"}
-            onChange={(v) => patch("apiEnabled", { apiEnabled: v })}
-          />
-          {s.apiEnabled && s.apiKey && (
-            <div className="space-y-1.5">
-              <div className="text-xs font-medium">{t("Ключ API")}</div>
-              <div className="flex flex-wrap items-center gap-2">
-                <code data-testid="api-key" className="min-w-0 flex-1 truncate rounded-md border border-border bg-muted/50 px-2 py-1 font-mono text-[11px]">
-                  {showKey ? s.apiKey : "•".repeat(24)}
-                </code>
-                <Button id="btn-api-key-show" size="sm" variant="outline" className="h-7 px-2 text-[11px]" onClick={() => setShowKey((v) => !v)}>
-                  {showKey ? t("Скрыть") : t("Показать")}
-                </Button>
-                <Button id="btn-api-key-copy" size="sm" variant="outline" className="h-7 px-2 text-[11px]" onClick={() => copyText(s.apiKey)}>
-                  {t("Копировать")}
-                </Button>
-                <Button id="btn-api-key-new" size="sm" variant="outline" className="h-7 px-2 text-[11px]" onClick={() => void regenKey()}>
-                  {t("Создать заново")}
-                </Button>
-              </div>
-              <p className="text-[11px] leading-relaxed text-muted-foreground">{t("Описание методов — в файле docs/API.md в папке программы.")}</p>
-            </div>
-          )}
-        </Panel>
-
-        {/* Мониторы (DWM) */}
-        <MonitorsPanel />
-
-        {/* Общие */}
-        <Panel id="settings-behavior" className="flex min-h-0 flex-col overflow-hidden" bodyClassName="min-h-0 flex-1 space-y-3.5 overflow-y-auto app-scroll" icon={<Power className="h-4 w-4 text-success" />} title={t("Общие")}>
-          <SettingSwitch
-            id="setting-autostart"
-            label={t("Запускать при входе в Windows")}
-            hint={t("Задача планировщика срабатывает при входе любого пользователя — программа стартует в его сессии с наивысшими правами")}
-            checked={s.autostart}
-            busy={savingKey === "autostart"}
-            onChange={(v) => patch("autostart", { autostart: v })}
-          />
-          <SettingSwitch
-            id="setting-minimized"
-            label={t("Стартовать свёрнутым в трей")}
-            hint={t("Окно панели не открывается автоматически")}
-            checked={s.startMinimized}
-            busy={savingKey === "startMinimized"}
-            onChange={(v) => patch("startMinimized", { startMinimized: v })}
-          />
-          <SettingSwitch
-            id="setting-confirm"
-            label={t("Подтверждать очистку")}
-            hint={t("Показывать диалог подтверждения перед удалением")}
-            checked={s.confirmCleanup}
-            busy={savingKey === "confirmCleanup"}
-            onChange={(v) => patch("confirmCleanup", { confirmCleanup: v })}
-          />
-          <SettingSwitch
-            id="setting-pause"
-            label={t("Пауза всех правил")}
-            hint={t("Движок не выполняет правила до снятия паузы (как «Пауза правил» в трее)")}
-            checked={s.rulesPaused}
-            busy={savingKey === "rulesPaused"}
-            onChange={(v) => patch("rulesPaused", { rulesPaused: v })}
-          />
-          <div className="border-t border-border pt-3">
+          <Section id="settings-general-notify" title={t("Уведомления")}>
             <SettingSwitch
               id="setting-notify-problems"
               label={t("Уведомления: проблемы дисков")}
@@ -269,231 +184,355 @@ export function SettingsSection({ state, refresh }: SettingsSectionProps) {
               busy={savingKey === "notifyProblems"}
               onChange={(v) => patch("notifyProblems", { notifyProblems: v })}
             />
-            <div className="mt-3">
-              <SettingSwitch
-                id="setting-notify-free"
-                label={t("Уведомления: мало места")}
-                hint={t("Windows-уведомление, когда диск занят на 90 % и больше (с S/N диска)")}
-                checked={s.notifyFreeSpace}
-                busy={savingKey === "notifyFreeSpace"}
-                onChange={(v) => patch("notifyFreeSpace", { notifyFreeSpace: v })}
-              />
-            </div>
-          </div>
-        </Panel>
-
-        {/* Оформление */}
-        <Panel id="settings-theme" className="flex min-h-0 flex-col overflow-hidden" bodyClassName="min-h-0 flex-1 space-y-3.5 overflow-y-auto app-scroll" icon={<Palette className="h-4 w-4 text-violet-500" />} title={t("Оформление")}>
-          <div className="flex items-center justify-between gap-3">
-            <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
-              <Monitor className="h-3.5 w-3.5" />
-              {t("Тема интерфейса")}</div>
-            <CustomSelect
-              id="setting-theme"
-              compact
-              className="w-40"
-              ariaLabel={t("Тема интерфейса")}
-              value={s.theme}
-              onChange={(v) => patch("theme", { theme: v as SettingsDTO["theme"] })}
-              options={[
-                { value: "dark", label: t("Тёмная") },
-                { value: "light", label: t("Светлая") },
-                { value: "system", label: t("Как в системе") },
-              ]}
+            <SettingSwitch
+              id="setting-notify-free"
+              label={t("Уведомления: мало места")}
+              hint={t("Windows-уведомление, когда диск занят на 90 % и больше (с S/N диска)")}
+              checked={s.notifyFreeSpace}
+              busy={savingKey === "notifyFreeSpace"}
+              onChange={(v) => patch("notifyFreeSpace", { notifyFreeSpace: v })}
             />
-          </div>
-          <div className="flex items-center justify-between gap-3">
-            <div className="min-w-0">
-              <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
-                <Type className="h-3.5 w-3.5" />
-                {t("Размер текста")}{" "}{" "}<InfoHint id="hint-setting-textsize" content={t("Масштаб всего интерфейса: от −5 до +5 пикселей от базовых 16. Шаг — 1 пиксель. Применяется сразу ко всем вкладкам.")} />
-              </div>
-              <div className="mt-0.5 text-[11px] leading-snug text-muted-foreground/70">{t("Базовые 16 px · текущие")}{" "}{" "}{16 + s.textSizeDelta}  px </div>
-            </div>
-            <div className="flex shrink-0 items-center gap-2">
-              {savingKey === "textSizeDelta" && <Spinner className="h-3 w-3" />}
-              <Button
-                id="btn-textsize-minus"
-                variant="outline"
-                size="icon"
-                className="h-8 w-8"
-                aria-label={t("Уменьшить текст на 1 пиксель")}
-                disabled={s.textSizeDelta <= -5 || savingKey === "textSizeDelta"}
-                onClick={() => patch("textSizeDelta", { textSizeDelta: Math.max(-5, s.textSizeDelta - 1) })}
-              >
-                <Minus className="h-3.5 w-3.5" />
-              </Button>
-              <span className="w-12 text-center font-mono text-sm font-semibold tabular-nums" id="textsize-value" data-testid="textsize-value">
-                {s.textSizeDelta > 0 ? `+${s.textSizeDelta}` : s.textSizeDelta}
-              </span>
-              <Button
-                id="btn-textsize-plus"
-                variant="outline"
-                size="icon"
-                className="h-8 w-8"
-                aria-label={t("Увеличить текст на 1 пиксель")}
-                disabled={s.textSizeDelta >= 5 || savingKey === "textSizeDelta"}
-                onClick={() => patch("textSizeDelta", { textSizeDelta: Math.min(5, s.textSizeDelta + 1) })}
-              >
-                <Plus className="h-3.5 w-3.5" />
-              </Button>
-            </div>
-          </div>
-          <div className="rounded-lg border border-dashed border-border px-3 py-2 text-sm" id="textsize-preview">
-            {t("Пример текста интерфейса — Пример текста интерфейса")}</div>
-        </Panel>
+          </Section>
 
-        {/* Журнал и данные */}
-        <Panel id="settings-logs" className="flex min-h-0 flex-col overflow-hidden" bodyClassName="min-h-0 flex-1 space-y-3.5 overflow-y-auto app-scroll" icon={<ScrollText className="h-4 w-4 text-warning" />} title={t("Журнал и история")}>
-          <div className="flex items-center justify-between gap-3">
-            <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
-              {t("Хранить журнал, дней")}{" "}{" "}<InfoHint id="hint-setting-retention" content={t("Старше указанного срока записи удаляются автоматически раз в 10 минут.")} />
-            </div>
-            <div className="flex items-center gap-2">
-              {savingKey === "logRetentionDays" && <Spinner className="h-3 w-3" />}
-              <Input
-                id="setting-retention-input"
-                type="number"
-                min={1}
-                max={365}
-                value={s.logRetentionDays}
-                onChange={(e) => setLocal({ ...s, logRetentionDays: Number(e.target.value) })}
-                onBlur={() => patch("logRetentionDays", { logRetentionDays: s.logRetentionDays })}
-                className="h-8 w-20 text-xs"
-                aria-label={t("Дней хранения журнала")}
-              />
-            </div>
-          </div>
-          <div className="flex items-center justify-between gap-3">
-            <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
-              {t("Шаг записи истории занятости")}{" "}{" "}<InfoHint id="hint-setting-history" content={t("Как часто движок записывает точку истории диска (влияет на детальность графика).")} />
-            </div>
-            <div className="flex items-center gap-2">
-              {savingKey === "historyIntervalMin" && <Spinner className="h-3 w-3" />}
+          <Section id="settings-general-theme" title={t("Оформление")}>
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                <Monitor className="h-3.5 w-3.5" />
+                {t("Тема интерфейса")}</div>
               <CustomSelect
-                id="setting-history-interval"
+                id="setting-theme"
                 compact
-                className="w-32"
-                ariaLabel={t("Интервал записи истории")}
-                value={String(s.historyIntervalMin)}
-                onChange={(v) => patch("historyIntervalMin", { historyIntervalMin: Number(v) })}
+                className="w-40"
+                ariaLabel={t("Тема интерфейса")}
+                value={s.theme}
+                onChange={(v) => patch("theme", { theme: v as SettingsDTO["theme"] })}
                 options={[
-                  { value: "2", label: t("2 минуты"), hint: t("максимум деталей") },
-                  { value: "5", label: t("5 минут"), hint: t("рекомендуется") },
-                  { value: "15", label: t("15 минут") },
-                  { value: "30", label: t("30 минут") },
-                  { value: "60", label: t("1 час"), hint: t("минимум данных") },
+                  { value: "dark", label: t("Тёмная") },
+                  { value: "light", label: t("Светлая") },
+                  { value: "system", label: t("Как в системе") },
                 ]}
               />
             </div>
-          </div>
-        </Panel>
+            <div className="flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                  <Type className="h-3.5 w-3.5" />
+                  {t("Размер текста")}{" "}{" "}<InfoHint id="hint-setting-textsize" content={t("Масштаб всего интерфейса: от −5 до +5 пикселей от базовых 16. Шаг — 1 пиксель. Применяется сразу ко всем вкладкам.")} />
+                </div>
+                <div className="mt-0.5 text-[11px] leading-snug text-muted-foreground/70">{t("Базовые 16 px · текущие")}{" "}{" "}{16 + s.textSizeDelta}  px </div>
+              </div>
+              <div className="flex shrink-0 items-center gap-2">
+                {savingKey === "textSizeDelta" && <Spinner className="h-3 w-3" />}
+                <Button
+                  id="btn-textsize-minus"
+                  variant="outline"
+                  size="icon"
+                  className="h-8 w-8"
+                  aria-label={t("Уменьшить текст на 1 пиксель")}
+                  disabled={s.textSizeDelta <= -5 || savingKey === "textSizeDelta"}
+                  onClick={() => patch("textSizeDelta", { textSizeDelta: Math.max(-5, s.textSizeDelta - 1) })}
+                >
+                  <Minus className="h-3.5 w-3.5" />
+                </Button>
+                <span className="w-12 text-center font-mono text-sm font-semibold tabular-nums" id="textsize-value" data-testid="textsize-value">
+                  {s.textSizeDelta > 0 ? `+${s.textSizeDelta}` : s.textSizeDelta}
+                </span>
+                <Button
+                  id="btn-textsize-plus"
+                  variant="outline"
+                  size="icon"
+                  className="h-8 w-8"
+                  aria-label={t("Увеличить текст на 1 пиксель")}
+                  disabled={s.textSizeDelta >= 5 || savingKey === "textSizeDelta"}
+                  onClick={() => patch("textSizeDelta", { textSizeDelta: Math.min(5, s.textSizeDelta + 1) })}
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                </Button>
+              </div>
+            </div>
+            <div className="rounded-lg border border-dashed border-border px-3 py-2 text-sm" id="textsize-preview">
+              {t("Пример текста интерфейса — Пример текста интерфейса")}</div>
+          </Section>
 
-        {/* Частота проверки метрик */}
-        <Panel id="settings-poll" className="flex min-h-0 flex-col overflow-hidden" bodyClassName="min-h-0 flex-1 space-y-3.5 overflow-y-auto app-scroll" icon={<Gauge className="h-4 w-4 text-info" />} title={t("Частота проверки")}>
-          <div className="flex items-center justify-between gap-3">
-            <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
-              {t("Активность дисков")}{" "}{" "}<InfoHint id="hint-setting-poll-activity" content={t("Как часто измеряется скорость чтения и записи. Чаще — живее график, но выше нагрузка от WMI.")} />
-            </div>
-            <div className="flex items-center gap-2">
-              {savingKey === "pollActivitySec" && <Spinner className="h-3 w-3" />}
-              <Input
-                id="setting-poll-activity"
-                type="number"
-                min={5}
-                max={120}
-                value={s.pollActivitySec}
-                onChange={(e) => setLocal({ ...s, pollActivitySec: Number(e.target.value) })}
-                onBlur={() => patch("pollActivitySec", { pollActivitySec: s.pollActivitySec })}
-                className="h-8 w-20 text-xs"
-                aria-label={t("Период проверки активности, секунд")}
+          <Section id="settings-general-language" title={t("Язык")}>
+            <div className="space-y-2">
+              <CustomSelect
+                id="setting-language"
+                ariaLabel={t("Язык интерфейса")}
+                value={i18n.setting}
+                onChange={(v) => void i18n.setLanguage(v)}
+                options={[
+                  { value: "system", label: t("Как в системе") },
+                  ...i18n.locales.map((l) => ({ value: l.code, label: l.name })),
+                ]}
               />
-              <span className="w-8 text-[11px] text-muted-foreground">{t("сек")}</span>
+              <p className="text-[11px] leading-relaxed text-muted-foreground">
+                {t("Свой язык — файл-словарь (например de.json) в папке locales у программы или в %APPDATA%\\DiskWarden\\locales и перезапуск.")}
+              </p>
             </div>
-          </div>
-          <div className="flex items-center justify-between gap-3">
-            <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
-              {t("Температура и SMART")}{" "}{" "}<InfoHint id="hint-setting-poll-temp" content={t("Как часто опрашиваются датчики температуры и SMART. Чаще — свежее данные, но датчики нагружаются.")} />
-            </div>
-            <div className="flex items-center gap-2">
-              {savingKey === "pollTempSec" && <Spinner className="h-3 w-3" />}
-              <Input
-                id="setting-poll-temp"
-                type="number"
-                min={5}
-                max={600}
-                value={s.pollTempSec}
-                onChange={(e) => setLocal({ ...s, pollTempSec: Number(e.target.value) })}
-                onBlur={() => patch("pollTempSec", { pollTempSec: s.pollTempSec })}
-                className="h-8 w-20 text-xs"
-                aria-label={t("Период проверки температуры, секунд")}
-              />
-              <span className="w-8 text-[11px] text-muted-foreground">{t("сек")}</span>
-            </div>
-          </div>
-          <div className="flex items-center justify-between gap-3">
-            <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
-              {t("Заполненность дисков")}{" "}{" "}<InfoHint id="hint-setting-poll-state" content={t("Как часто обновляются занятость, свободное место и весь интерфейс.")} />
-            </div>
-            <div className="flex items-center gap-2">
-              {savingKey === "pollStateSec" && <Spinner className="h-3 w-3" />}
-              <Input
-                id="setting-poll-state"
-                type="number"
-                min={5}
-                max={120}
-                value={s.pollStateSec}
-                onChange={(e) => setLocal({ ...s, pollStateSec: Number(e.target.value) })}
-                onBlur={() => patch("pollStateSec", { pollStateSec: s.pollStateSec })}
-                className="h-8 w-20 text-xs"
-                aria-label={t("Период проверки места, секунд")}
-              />
-              <span className="w-8 text-[11px] text-muted-foreground">{t("сек")}</span>
-            </div>
-          </div>
-        </Panel>
-
-        {/* Сеть и съёмные носители */}
-        <Panel id="settings-network" className="flex min-h-0 flex-col overflow-hidden" bodyClassName="min-h-0 flex-1 space-y-3.5 overflow-y-auto app-scroll" icon={<HardDrive className="h-4 w-4 text-teal-500" />} title={t("Сетевые и съёмные диски")}>
-          <SettingSwitch
-            id="setting-watch-network"
-            label={t("Слежение за изменениями по умолчанию")}
-            hint={t("Включать слежение для новых сетевых томов (по SMB — с задержкой)")}
-            checked={s.watchNetworkChanges}
-            busy={savingKey === "watchNetworkChanges"}
-            onChange={(v) => patch("watchNetworkChanges", { watchNetworkChanges: v })}
-          />
-          <SettingSwitch
-            id="setting-detect-removable"
-            label={t("Определять съёмные носители")}
-            hint={t("Флешки и внешние USB-диски появляются во всех вкладках вместе с постоянными — подключённый носитель виден через несколько секунд. По умолчанию включено.")}
-            checked={s.detectRemovable}
-            busy={savingKey === "detectRemovable"}
-            onChange={(v) => patch("detectRemovable", { detectRemovable: v })}
-          />
-          <div className="rounded-lg border border-teal-500/30 bg-teal-500/5 px-3 py-2 text-[11px] leading-relaxed text-teal-700 dark:text-teal-400" id="settings-network-note">
-            {t("Поддерживаются SMB, NFS v3/v4 и WebDAV. UNC-пути \\server\\share работают в правилах.")}</div>
-        </Panel>
-      </div>
-
-      {/* Хранилище + опасная зона — на всю ширину, та же фиксированная высота */}
-      <Panel id="settings-storage" className="flex min-h-0 flex-col overflow-hidden lg:h-[22rem]" bodyClassName="min-h-0 flex-1 space-y-3.5 overflow-y-auto app-scroll" icon={<Database className="h-4 w-4 text-success" />} title={t("Хранилище и конфигурация")}>
-        <PathChip id="setting-config-path" label={t("Конфигурация")} value="%APPDATA%\DiskWarden\data.db (таблица AppSetting)" />
-        <PathChip id="setting-db-path" label={t("База данных")} value="%APPDATA%\DiskWarden\data.db" />
-        <PathChip id="setting-index-path" label={t("Поисковый индекс")} value="%APPDATA%\DiskWarden\data.db (таблица IndexedFile)" />
-        {/* опасное действие — визуально отделено */}
-        <div className="mt-2 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2.5" id="settings-danger-zone">
-          <div className="min-w-0">
-            <div className="flex items-center gap-1.5 text-xs font-medium text-destructive">
-              {t("Опасная зона")}{" "}{" "}<InfoHint id="hint-setting-reset" content={t("Очищает историю, правила, индекс и журнал. Диски определяются заново с системы.")} />
-            </div>
-            <div className="mt-0.5 text-[11px] text-muted-foreground">{t("Сброс удалит историю, правила, индекс и журнал — данные будут сгенерированы заново")}</div>
-          </div>
-          <Button id="btn-settings-reset" variant="outline" size="sm" onClick={() => setResetOpen(true)} disabled={resetting} className="border-destructive/40 text-destructive hover:bg-destructive/10 hover:text-destructive">
-            {resetting ? <Spinner className="h-3.5 w-3.5" /> : <Wrench className="h-3.5 w-3.5" />}
-            {t("Сбросить данные")}</Button>
+          </Section>
         </div>
-      </Panel>
+      )}
+
+      {/* ── Сеть и доступ: веб-доступ, API, диски ── */}
+      {view === "network" && (
+        <div className="max-w-2xl space-y-8" id="settings-tab-network">
+          <Section id="settings-network-web" title={t("Веб-доступ")}>
+            <SettingSwitch
+              id="setting-lan-access"
+              label={t("Доступ из локальной сети")}
+              hint={t("Открытие интерфейса в браузере на телефоне или другом компьютере")}
+              checked={s.lanAccess}
+              busy={savingKey === "lanAccess"}
+              onChange={(v) => patch("lanAccess", { lanAccess: v })}
+            />
+            <div className="space-y-1.5">
+              <label htmlFor="setting-web-port" className="text-xs font-medium">{t("Порт")}</label>
+              <Input
+                id="setting-web-port"
+                type="number"
+                min={1024}
+                max={65535}
+                value={portDraft}
+                onChange={(e) => setPortDraft(e.target.value)}
+                onBlur={() => void savePort()}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") void savePort();
+                }}
+                className="h-9 w-32"
+              />
+              {s.webPortActual > 0 && s.webPortActual !== s.webPort && (
+                <p className="text-[11px] text-warning">{t("Сейчас программа работает на порту {port} — заданный порт занят или применится после перезапуска.", { port: s.webPortActual })}</p>
+              )}
+            </div>
+            {s.lanUrls.length > 0 && (
+              <div className="space-y-1.5">
+                <div className="text-xs font-medium">{t("Адреса для браузера")}</div>
+                {s.lanUrls.map((u) => (
+                  <div key={u} className="flex items-center gap-2">
+                    <code className="min-w-0 flex-1 truncate rounded-md border border-border bg-muted/50 px-2 py-1 font-mono text-[11px]">{u}</code>
+                    <Button id={`btn-copy-url-${u.slice(-4)}`} size="sm" variant="outline" className="h-7 px-2 text-[11px]" onClick={() => copyText(u)}>
+                      {t("Копировать")}
+                    </Button>
+                  </div>
+                ))}
+              </div>
+            )}
+            <div className="space-y-1.5 pt-1">
+              <label htmlFor="setting-web-password" className="text-xs font-medium">{t("Пароль полного доступа")}</label>
+              <p className="text-[11px] leading-relaxed text-muted-foreground">
+                {s.webPasswordSet ? t("Пароль задан — без него из сети только просмотр.") : t("Без пароля из сети — только просмотр.")}
+              </p>
+              <div className="flex flex-wrap items-center gap-2">
+                <Input id="setting-web-password" type="password" autoComplete="new-password" value={pw} onChange={(e) => setPw(e.target.value)} placeholder={t("Новый пароль")} className="h-9 w-44" />
+                <Button id="btn-set-password" size="sm" disabled={pw.length < 4} onClick={() => void savePassword(pw)}>
+                  {t("Сохранить")}
+                </Button>
+                {s.webPasswordSet && (
+                  <Button id="btn-clear-password" size="sm" variant="outline" onClick={() => void savePassword("")}>
+                    {t("Убрать пароль")}
+                  </Button>
+                )}
+              </div>
+            </div>
+          </Section>
+
+          <Section id="settings-network-api" title={t("API")}>
+            <SettingSwitch
+              id="setting-api-enabled"
+              label={t("Включить API")}
+              hint={t("Чтение дисков, SMART и журнала по ключу; мониторы (DWM) могут управлять очисткой")}
+              checked={s.apiEnabled}
+              busy={savingKey === "apiEnabled"}
+              onChange={(v) => patch("apiEnabled", { apiEnabled: v })}
+            />
+            {s.apiEnabled && s.apiKey && (
+              <div className="space-y-1.5">
+                <div className="text-xs font-medium">{t("Ключ API")}</div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <code data-testid="api-key" className="min-w-0 flex-1 truncate rounded-md border border-border bg-muted/50 px-2 py-1 font-mono text-[11px]">
+                    {showKey ? s.apiKey : "•".repeat(24)}
+                  </code>
+                  <Button id="btn-api-key-show" size="sm" variant="outline" className="h-7 px-2 text-[11px]" onClick={() => setShowKey((v) => !v)}>
+                    {showKey ? t("Скрыть") : t("Показать")}
+                  </Button>
+                  <Button id="btn-api-key-copy" size="sm" variant="outline" className="h-7 px-2 text-[11px]" onClick={() => copyText(s.apiKey)}>
+                    {t("Копировать")}
+                  </Button>
+                  <Button id="btn-api-key-new" size="sm" variant="outline" className="h-7 px-2 text-[11px]" onClick={() => void regenKey()}>
+                    {t("Создать заново")}
+                  </Button>
+                </div>
+                <p className="text-[11px] leading-relaxed text-muted-foreground">{t("Описание методов — в файле docs/API.md в папке программы.")}</p>
+              </div>
+            )}
+          </Section>
+
+          <Section id="settings-network-disks" title={t("Сетевые и съёмные диски")}>
+            <SettingSwitch
+              id="setting-watch-network"
+              label={t("Слежение за изменениями по умолчанию")}
+              hint={t("Включать слежение для новых сетевых томов (по SMB — с задержкой)")}
+              checked={s.watchNetworkChanges}
+              busy={savingKey === "watchNetworkChanges"}
+              onChange={(v) => patch("watchNetworkChanges", { watchNetworkChanges: v })}
+            />
+            <SettingSwitch
+              id="setting-detect-removable"
+              label={t("Определять съёмные носители")}
+              hint={t("Флешки и внешние USB-диски появляются во всех вкладках вместе с постоянными — подключённый носитель виден через несколько секунд. По умолчанию включено.")}
+              checked={s.detectRemovable}
+              busy={savingKey === "detectRemovable"}
+              onChange={(v) => patch("detectRemovable", { detectRemovable: v })}
+            />
+            <div className="rounded-lg border border-teal-500/30 bg-teal-500/5 px-3 py-2 text-[11px] leading-relaxed text-teal-700 dark:text-teal-400" id="settings-network-note">
+              {t("Поддерживаются SMB, NFS v3/v4 и WebDAV. UNC-пути \\server\\share работают в правилах.")}</div>
+          </Section>
+        </div>
+      )}
+
+      {/* ── Мониторинг: частота проверки, мониторы DWM ── */}
+      {view === "monitoring" && (
+        <div className="max-w-2xl space-y-8" id="settings-tab-monitoring">
+          <Section id="settings-monitoring-poll" title={t("Частота проверки")}>
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                {t("Активность дисков")}{" "}{" "}<InfoHint id="hint-setting-poll-activity" content={t("Как часто измеряется скорость чтения и записи. Чаще — живее график, но выше нагрузка от WMI.")} />
+              </div>
+              <div className="flex items-center gap-2">
+                {savingKey === "pollActivitySec" && <Spinner className="h-3 w-3" />}
+                <Input
+                  id="setting-poll-activity"
+                  type="number"
+                  min={5}
+                  max={120}
+                  value={s.pollActivitySec}
+                  onChange={(e) => setLocal({ ...s, pollActivitySec: Number(e.target.value) })}
+                  onBlur={() => patch("pollActivitySec", { pollActivitySec: s.pollActivitySec })}
+                  className="h-8 w-20 text-xs"
+                  aria-label={t("Период проверки активности, секунд")}
+                />
+                <span className="w-8 text-[11px] text-muted-foreground">{t("сек")}</span>
+              </div>
+            </div>
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                {t("Температура и SMART")}{" "}{" "}<InfoHint id="hint-setting-poll-temp" content={t("Как часто опрашиваются датчики температуры и SMART. Чаще — свежее данные, но датчики нагружаются.")} />
+              </div>
+              <div className="flex items-center gap-2">
+                {savingKey === "pollTempSec" && <Spinner className="h-3 w-3" />}
+                <Input
+                  id="setting-poll-temp"
+                  type="number"
+                  min={5}
+                  max={600}
+                  value={s.pollTempSec}
+                  onChange={(e) => setLocal({ ...s, pollTempSec: Number(e.target.value) })}
+                  onBlur={() => patch("pollTempSec", { pollTempSec: s.pollTempSec })}
+                  className="h-8 w-20 text-xs"
+                  aria-label={t("Период проверки температуры, секунд")}
+                />
+                <span className="w-8 text-[11px] text-muted-foreground">{t("сек")}</span>
+              </div>
+            </div>
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                {t("Заполненность дисков")}{" "}{" "}<InfoHint id="hint-setting-poll-state" content={t("Как часто обновляются занятость, свободное место и весь интерфейс.")} />
+              </div>
+              <div className="flex items-center gap-2">
+                {savingKey === "pollStateSec" && <Spinner className="h-3 w-3" />}
+                <Input
+                  id="setting-poll-state"
+                  type="number"
+                  min={5}
+                  max={120}
+                  value={s.pollStateSec}
+                  onChange={(e) => setLocal({ ...s, pollStateSec: Number(e.target.value) })}
+                  onBlur={() => patch("pollStateSec", { pollStateSec: s.pollStateSec })}
+                  className="h-8 w-20 text-xs"
+                  aria-label={t("Период проверки места, секунд")}
+                />
+                <span className="w-8 text-[11px] text-muted-foreground">{t("сек")}</span>
+              </div>
+            </div>
+          </Section>
+
+          <Section id="settings-monitoring-monitors" title={t("Мониторы")}>
+            <MonitorsPanel />
+          </Section>
+        </div>
+      )}
+
+      {/* ── Данные: журнал и история, хранилище, опасная зона ── */}
+      {view === "data" && (
+        <div className="max-w-2xl space-y-8" id="settings-tab-data">
+          <Section id="settings-data-logs" title={t("Журнал и история")}>
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                {t("Хранить журнал, дней")}{" "}{" "}<InfoHint id="hint-setting-retention" content={t("Старше указанного срока записи удаляются автоматически раз в 10 минут.")} />
+              </div>
+              <div className="flex items-center gap-2">
+                {savingKey === "logRetentionDays" && <Spinner className="h-3 w-3" />}
+                <Input
+                  id="setting-retention-input"
+                  type="number"
+                  min={1}
+                  max={365}
+                  value={s.logRetentionDays}
+                  onChange={(e) => setLocal({ ...s, logRetentionDays: Number(e.target.value) })}
+                  onBlur={() => patch("logRetentionDays", { logRetentionDays: s.logRetentionDays })}
+                  className="h-8 w-20 text-xs"
+                  aria-label={t("Дней хранения журнала")}
+                />
+              </div>
+            </div>
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                {t("Шаг записи истории занятости")}{" "}{" "}<InfoHint id="hint-setting-history" content={t("Как часто движок записывает точку истории диска (влияет на детальность графика).")} />
+              </div>
+              <div className="flex items-center gap-2">
+                {savingKey === "historyIntervalMin" && <Spinner className="h-3 w-3" />}
+                <CustomSelect
+                  id="setting-history-interval"
+                  compact
+                  className="w-32"
+                  ariaLabel={t("Интервал записи истории")}
+                  value={String(s.historyIntervalMin)}
+                  onChange={(v) => patch("historyIntervalMin", { historyIntervalMin: Number(v) })}
+                  options={[
+                    { value: "2", label: t("2 минуты"), hint: t("максимум деталей") },
+                    { value: "5", label: t("5 минут"), hint: t("рекомендуется") },
+                    { value: "15", label: t("15 минут") },
+                    { value: "30", label: t("30 минут") },
+                    { value: "60", label: t("1 час"), hint: t("минимум данных") },
+                  ]}
+                />
+              </div>
+            </div>
+          </Section>
+
+          <Section id="settings-data-storage" title={t("Хранилище")}>
+            <PathChip id="setting-config-path" label={t("Конфигурация")} value="%APPDATA%\DiskWarden\data.db (таблица AppSetting)" />
+            <PathChip id="setting-db-path" label={t("База данных")} value="%APPDATA%\DiskWarden\data.db" />
+            <PathChip id="setting-index-path" label={t("Поисковый индекс")} value="%APPDATA%\DiskWarden\data.db (таблица IndexedFile)" />
+          </Section>
+
+          {/* опасное действие — визуально отделено боксом */}
+          <Section id="settings-data-danger" title={t("Опасная зона")}>
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2.5" id="settings-danger-zone">
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5 text-xs font-medium text-destructive">
+                  {t("Сброс данных")}{" "}{" "}<InfoHint id="hint-setting-reset" content={t("Очищает историю, правила, индекс и журнал. Диски определяются заново с системы.")} />
+                </div>
+                <div className="mt-0.5 text-[11px] text-muted-foreground">{t("Сброс удалит историю, правила, индекс и журнал — данные будут сгенерированы заново")}</div>
+              </div>
+              <Button id="btn-settings-reset" variant="outline" size="sm" onClick={() => setResetOpen(true)} disabled={resetting} className="border-destructive/40 text-destructive hover:bg-destructive/10 hover:text-destructive">
+                {resetting ? <Spinner className="h-3.5 w-3.5" /> : <Wrench className="h-3.5 w-3.5" />}
+                {t("Сбросить данные")}</Button>
+            </div>
+          </Section>
+        </div>
+      )}
 
       {resetOpen && (
         <ConfirmOverlay
