@@ -23,9 +23,11 @@
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
-  ${If} ${FileExists} "$PROGRAMDATA\DiskWarden\update\update.flag"
+  ; $PROGRAMDATA в NSIS нет как константы — читаем переменную окружения
+  ReadEnvStr $0 "PROGRAMDATA"
+  ${If} ${FileExists} "$0\DiskWarden\update\update.flag"
     ; мусор от установки: скачанный установщик + маркер (вся папка update)
-    RMDir /r "$PROGRAMDATA\DiskWarden\update"
+    RMDir /r "$0\DiskWarden\update"
     ; запускаем обновлённую программу
     Exec '"$INSTDIR\DiskWarden.exe"'
   ${EndIf}
