@@ -3,7 +3,7 @@
 import { t, plural, numberLocale, lazy } from "@/lib/i18n";
 
 import { useCallback, useEffect, useId, useMemo, useState } from "react";
-import { Activity, AlertTriangle, ArrowLeft, Brush, Clock, Database, HardDrive, Play, Plus, Signal, Thermometer } from "lucide-react";
+import { Activity, AlertTriangle, ArrowLeft, Brush, Clock, Database, HardDrive, PieChart, Play, Plus, Signal, Thermometer } from "lucide-react";
 import { toast } from "@/hooks/use-toast";
 import { ruleRunToast } from "@/lib/toasts";
 import { Button } from "@/components/ui/button";
@@ -14,6 +14,7 @@ import { HistoryChart } from "../history-chart";
 import { Segmented } from "../custom-select";
 import { InfoHint } from "../custom-tooltip";
 import { DataTable, Th, EmptyState, ErrorState, HealthBadge, HeroTile, LoadingRows, Panel, ProgressBar, RingGaugeCenter, Spinner, StatTile, TemperatureBadge, TRIGGER_META, diskAlertLevel, alertOutline, tempLevelTone, lifeLevel, toneText, toneFill } from "../ui-kit";
+import { SpaceAnalyzerDialog } from "./space-analyzer";
 import { Area, AreaChart, CartesianGrid, Line, LineChart, ReferenceLine, ResponsiveContainer, Tooltip as RTooltip, XAxis, YAxis } from "recharts";
 import { TEMP_CRIT, TEMP_WARN } from "@/lib/levels";
 import type { ActivityPoint, CleanupRuleDTO, DiskDTO, DiskDetailsDTO, DriveLifeDTO, HistoryPoint, StateDTO } from "@/lib/types";
@@ -35,6 +36,8 @@ type DiskTab = "overview" | "history";
  * Ресурс носителя → история занятости → сведения → SMART → правила диска.
  */
 export function DiskSection({ state, diskId, onBack, onOpenCleanup, onCreateRule, refresh }: DiskSectionProps) {
+  /** диалог «Анализ места» (WinDirStat-подобное дерево) */
+  const [spaceOpen, setSpaceOpen] = useState(false);
   const [range, setRange] = useState<Range>("day");
   const [details, setDetails] = useState<DiskDetailsDTO | null>(null);
   const [notFound, setNotFound] = useState(false);
@@ -170,6 +173,9 @@ export function DiskSection({ state, diskId, onBack, onOpenCleanup, onCreateRule
               <Button id="btn-disk-create-rule" size="sm" onClick={() => onCreateRule(disk.id)} className="gap-1.5" title={t("Создать правило очистки для этого диска")}>
                 <Plus className="h-3.5 w-3.5" />
                 {t("Создать правило")}</Button>
+              <Button id="btn-disk-space" size="sm" onClick={() => setSpaceOpen(true)} className="gap-1.5" title={t("Анализ места: дерево папок с размерами, выделение и удаление")}>
+                <PieChart className="h-3.5 w-3.5" />
+                {t("Анализ места")}</Button>
             </div>
           </div>
 
@@ -258,6 +264,9 @@ export function DiskSection({ state, diskId, onBack, onOpenCleanup, onCreateRule
           <DiskRulesBlock diskId={diskId} refresh={refresh} />
         </>
       )}
+
+      {/* анализ места: дерево папок с размерами, выделение, удаление */}
+      <SpaceAnalyzerDialog disk={disk} open={spaceOpen} onOpenChange={setSpaceOpen} />
     </div>
   );
 }

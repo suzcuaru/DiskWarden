@@ -719,6 +719,171 @@ pub fn scan_duplicates_many(roots: &[PathBuf], min_size_mb: i64) -> (i64, Vec<Du
     (scanned, groups)
 }
 
+// ───────────────────────── Анализ пространства (как WinDirStat) ─────────────────────────
+
+#[derive(Clone, serde::Serialize)]
+pub struct DirStat {
+    /// полный путь папки («C:\Users\x»)
+    pub p: String,
+    /// суммарный размер содержимого, байт
+    pub s: i64,
+    /// файлов внутри (рекурсивно)
+    pub f: i64,
+}
+
+#[derive(Clone, serde::Serialize)]
+pub struct SpaceScan {
+    pub disk_id: String,
+    pub target: String,
+    /// все папки тома, отсортированы по пути (корень тома — «C:\»)
+    pub dirs: Vec<DirStat>,
+    /// файлов на всём томе
+    pub files: i64,
+    pub total_bytes: i64,
+    pub free_bytes: i64,
+    pub duration_ms: i64,
+    pub scanned_at: i64,
+}
+
+/// Полный обход тома: агрегирует размер и число файлов по каждой папке
+/// (включая промежуточных предков). Служебные каталоги Windows пропускаются.
+pub fn scan_space(disk: &RealDisk) -> SpaceScan {
+    let t0 = std::time::Instant::now();
+    let root = PathBuf::from(&disk.target);
+    let mut agg: std::collections::HashMap<String, (i64, i64)> = std::collections::HashMap::new();
+    let mut files = 0i64;
+    let skip_name = |e: &walkdir::DirEntry| -> bool {
+        if e.file_type().is_dir() {
+            let n = e.file_name().to_string_lossy().to_lowercase();
+            n == "$recycle.bin" || n == "system volume information"
+        } else {
+            false
+        }
+    };
+    for e in WalkDir::new(&root)
+        .into_iter()
+        .filter_entry(|e| !skip_name(e))
+        .filter_map(|e| e.ok())
+    {
+        if !e.file_type().is_file() {
+            continue;
+        }
+        let Ok(md) = e.metadata() else { continue };
+        let sz = md.len() as i64;
+        files += 1;
+        // начисляем размер папке самого файла и всем предкам вплоть до корня тома
+        let mut cur = e.path().to_path_buf();
+        loop {
+            let Some(par) = cur.parent() else { break };
+            let ps = par.to_string_lossy().to_string();
+            if ps.len() < 3 {
+                break; // ниже корня тома не бывает
+            }
+            let ent = agg.entry(ps).or_insert((0, 0));
+            ent.0 += sz;
+            ent.1 += 1;
+            if par == root {
+                break;
+            }
+            cur = par.to_path_buf();
+        }
+    }
+    let mut dirs: Vec<DirStat> = agg
+        .into_iter()
+        .map(|(p, (s, f))| DirStat { p, s, f })
+        .collect();
+    dirs.sort_by(|a, b| a.p.cmp(&b.p));
+    SpaceScan {
+        disk_id: disk.id.clone(),
+        target: disk.target.clone(),
+        dirs,
+        files,
+        total_bytes: disk.total_bytes,
+        free_bytes: disk.free_bytes,
+        duration_ms: t0.elapsed().as_millis() as i64,
+        scanned_at: now_ms(),
+    }
+}
+
+/// Непосредственные дети папки из кэша анализа (только папки; файлы отдаёт list).
+pub fn space_children(scan: &SpaceScan, path: &str) -> Vec<DirStat> {
+    scan.dirs
+        .iter()
+        .filter(|d| parent_of(&d.p).as_deref() == Some(path))
+        .cloned()
+        .collect()
+}
+
+/// Родительский путь windows-строки: «C:\a\b» → «C:\a», «C:\a» → «C:\», корень → None.
+pub fn parent_of(p: &str) -> Option<String> {
+    if p.len() <= 3 {
+        return None; // «C:\» — корень тома
+    }
+    let idx = p.rfind('\\')?;
+    if idx < 2 {
+        return None;
+    }
+    if idx == 2 {
+        Some(format!("{}\\", &p[..2])) // «C:\a» → корень «C:\»
+    } else {
+        Some(p[..idx].to_string())
+    }
+}
+
+/// Удалить в корзину средствами shell (FOF_ALLOWUNDO — восстановимо).
+#[cfg(windows)]
+pub fn recycle_paths(paths: &[String]) -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Shell::{FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, SHFILEOPSTRUCTW, SHFileOperationW};
+    if paths.is_empty() {
+        return false;
+    }
+    let mut from: Vec<u16> = Vec::new();
+    for p in paths {
+        from.extend(p.encode_utf16());
+        from.push(0);
+    }
+    from.push(0); // список завершается двойным нулём
+    let mut op = SHFILEOPSTRUCTW {
+        hwnd: HWND::default(),
+        wFunc: FO_DELETE,
+        pFrom: PCWSTR(from.as_ptr()),
+        pTo: PCWSTR::null(),
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI).0 as u16,
+        fAnyOperationsAborted: Default::default(),
+        hNameMappings: std::ptr::null_mut(),
+        lpszProgressTitle: PCWSTR::null(),
+    };
+    unsafe { SHFileOperationW(&mut op) == 0 }
+}
+
+#[cfg(not(windows))]
+pub fn recycle_paths(_paths: &[String]) -> bool {
+    false
+}
+
+/// Удаление навсегда: файлы — remove_file, папки — remove_dir_all.
+/// Возвращает (успешно удалено, байт, список ошибок).
+pub fn delete_paths_permanent(paths: &[String]) -> (i64, i64, Vec<String>) {
+    let mut ok = 0i64;
+    let mut freed = 0i64;
+    let mut errs = Vec::new();
+    for p in paths {
+        let pb = PathBuf::from(p);
+        let md = fs::metadata(&pb);
+        let res = if pb.is_dir() { fs::remove_dir_all(&pb) } else { fs::remove_file(&pb) };
+        match res {
+            Ok(()) => {
+                ok += 1;
+                freed += md.map(|m| m.len() as i64).unwrap_or(0);
+            }
+            Err(_) => errs.push(p.clone()),
+        }
+    }
+    (ok, freed, errs)
+}
+
 pub fn delete_files(paths: &[String]) -> i64 {
     let mut freed = 0i64;
     for p in paths {
