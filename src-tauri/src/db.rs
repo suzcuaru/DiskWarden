@@ -117,7 +117,8 @@ pub fn open() -> Connection {
             id TEXT PRIMARY KEY, name TEXT NOT NULL, sourcePath TEXT NOT NULL, targetPath TEXT NOT NULL,
             fileTypes TEXT NOT NULL DEFAULT '*', dateSource TEXT NOT NULL DEFAULT 'created',
             intervalHours INTEGER NOT NULL DEFAULT 24, enabled INTEGER NOT NULL DEFAULT 1,
-            lastRunAt INTEGER, lastRunResult TEXT, createdAt INTEGER NOT NULL
+            lastRunAt INTEGER, lastRunResult TEXT, createdAt INTEGER NOT NULL,
+            scheduleDays TEXT NOT NULL DEFAULT '[]', scheduleTime TEXT
         );
         CREATE TABLE IF NOT EXISTS EventLog (
             id TEXT PRIMARY KEY, category TEXT NOT NULL, severity TEXT NOT NULL,
@@ -145,6 +146,9 @@ pub fn open() -> Connection {
         // расписание правил: дни недели (JSON, 0=Пн..6=Вс) и время «ЧЧ:ММ» (2.6.0)
         "ALTER TABLE CleanupRule ADD COLUMN scheduleDays TEXT NOT NULL DEFAULT '[]'",
         "ALTER TABLE CleanupRule ADD COLUMN scheduleTime TEXT",
+        // то же расписание у правил архивации (2.6.0)
+        "ALTER TABLE ArchiveRule ADD COLUMN scheduleDays TEXT NOT NULL DEFAULT '[]'",
+        "ALTER TABLE ArchiveRule ADD COLUMN scheduleTime TEXT",
     ] {
         let _ = conn.execute(stmt, []);
     }

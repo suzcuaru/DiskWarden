@@ -202,6 +202,10 @@ export interface ArchiveRuleDTO {
   enabled: boolean;
   lastRunAt: number | null;
   lastRunResult: string | null;
+  /** дни недели 0=Пн..6=Вс; пусто — каждый день */
+  scheduleDays: number[];
+  /** «ЧЧ:ММ» или null — интервальный режим «каждые intervalHours часов» */
+  scheduleTime: string | null;
 }
 
 export interface JunkItem {

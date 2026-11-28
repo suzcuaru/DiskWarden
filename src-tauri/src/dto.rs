@@ -192,6 +192,10 @@ pub struct ArchiveRuleDTO {
     pub enabled: bool,
     pub lastRunAt: Option<i64>,
     pub lastRunResult: Option<String>,
+    /// расписание: дни недели (0=Пн..6=Вс, пусто — каждый день) и время «ЧЧ:ММ»
+    /// (None — интервальный режим «каждые intervalHours часов»)
+    pub scheduleDays: Vec<i64>,
+    pub scheduleTime: Option<String>,
 }
 
 #[derive(Clone, Serialize)]

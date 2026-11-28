@@ -134,6 +134,30 @@ pub fn tick(db: &Db) {
                 }
             }
         }
+
+        // 2б) правила архивации: тот же принцип расписания, что у очистки
+        // (scheduleTime есть — запуск в HH:MM разрешённого дня; нет — каждые intervalHours часов)
+        let archives: Vec<(String, String, i64, Option<i64>, Option<String>, Option<String>)> = conn
+            .prepare("SELECT id, name, intervalHours, lastRunAt, scheduleDays, scheduleTime FROM ArchiveRule WHERE enabled=1")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))
+            .unwrap()
+            .flatten()
+            .collect();
+        for (id, _name, interval_h, last_run, days_json, time_s) in archives {
+            let sched_days: Vec<i64> = serde_json::from_str(&days_json.unwrap_or_default()).unwrap_or_default();
+            let due = match parse_hm(&time_s.unwrap_or_default()) {
+                Some((h, m)) => next_occurrence(last_run.unwrap_or(0), h, m, &sched_days).is_some_and(|n| now >= n),
+                None => {
+                    (sched_days.is_empty() || sched_days.contains(&(weekday_of(now) as i64)))
+                        && now - last_run.unwrap_or(0) >= interval_h.max(1) * 3_600_000
+                }
+            };
+            if due {
+                // archive_run сам пишет событие в журнал и обновляет lastRunAt
+                let _ = crate::ops::archive_run(&conn, &id);
+            }
+        }
     }
 
     // 3) удержание журнала

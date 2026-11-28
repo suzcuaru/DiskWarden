@@ -15,6 +15,7 @@ import { ARCHIVE_TYPE_PRESETS } from "@/lib/presets";
 import { Badge, ConfirmOverlay, Dialog, EmptyState, FormField, LoadingRows, PageHeader, Panel, Spinner, StatTile, SwitchRow } from "../ui-kit";
 import { CustomMultiSelect } from "../custom-tooltip";
 import { CustomSelect } from "../custom-select";
+import { daysLabel, ScheduleMode, SchedulePicker } from "../schedule-fields";
 import type { ArchivePreviewDTO, ArchiveRuleDTO, ArchiveRunResultDTO, StateDTO } from "@/lib/types";
 
 interface ArchiveDraft {
@@ -24,6 +25,12 @@ interface ArchiveDraft {
   fileTypes: string[];
   dateSource: "created" | "moved";
   intervalHours: string;
+  /** дни недели 0=Пн..6=Вс; пусто — каждый день */
+  scheduleDays: number[];
+  /** «ЧЧ:ММ» или "" — по интервалу */
+  scheduleTime: string;
+  /** способ запуска: интервал ИЛИ дни+время — взаимоисключающие */
+  scheduleMode: ScheduleMode;
   enabled: boolean;
 }
 
@@ -34,6 +41,9 @@ const emptyDraft: ArchiveDraft = {
   fileTypes: ["*.zip"],
   dateSource: "created",
   intervalHours: "24",
+  scheduleDays: [],
+  scheduleTime: "",
+  scheduleMode: "interval",
   enabled: true,
 };
 
@@ -86,6 +96,9 @@ export function ArchiveSection({ state, refresh }: ArchiveSectionProps) {
       fileTypes: r.fileTypes === "*" ? ["*"] : r.fileTypes.split(",").map((s) => s.trim()).filter(Boolean),
       dateSource: r.dateSource,
       intervalHours: String(r.intervalHours),
+      scheduleDays: r.scheduleDays ?? [],
+      scheduleTime: r.scheduleTime ?? "",
+      scheduleMode: (r.scheduleTime ?? "") !== "" ? "time" : "interval",
       enabled: r.enabled,
     });
     setDialogOpen(true);
@@ -105,6 +118,8 @@ export function ArchiveSection({ state, refresh }: ArchiveSectionProps) {
         fileTypes: draft.fileTypes.length ? draft.fileTypes.join(",") : "*",
         dateSource: draft.dateSource,
         intervalHours: Number(draft.intervalHours) || 24,
+        scheduleDays: draft.scheduleMode === "time" ? draft.scheduleDays : [],
+        scheduleTime: draft.scheduleMode === "time" ? draft.scheduleTime : "",
         enabled: draft.enabled,
       };
       const res = await fetchJson<{ ok?: boolean; error?: string }>(editing ? `/api/archive-rules/${editing.id}` : "/api/archive-rules", {
@@ -241,7 +256,11 @@ export function ArchiveSection({ state, refresh }: ArchiveSectionProps) {
                   <Badge variant="neutral">
                     {t("по")}{" "}{r.dateSource === "created" ? t("дате создания") : t("дате перемещения")}
                   </Badge>
-                  <Badge variant="neutral">{t("каждые")}{" "}{r.intervalHours} {t("ч")}</Badge>
+                  <Badge variant="neutral">
+                    {(r.scheduleTime ?? "") !== ""
+                      ? [t("ежедневно в {v1}", { v1: (r.scheduleTime ?? "") }), daysLabel(r.scheduleDays)].filter(Boolean).join(" · ")
+                      : t("каждые {v1} ч", { v1: (r.intervalHours) })}
+                  </Badge>
                 </div>
                 <div className="text-[11px] text-muted-foreground" id={`archive-status-${r.id}`}>
                   {t("Последний запуск:")}{fmtAgo(r.lastRunAt)}
@@ -502,9 +521,13 @@ export function ArchiveSection({ state, refresh }: ArchiveSectionProps) {
               ariaLabel={t("Основание даты")}
             />
           </FormField>
-          <FormField label={t("Интервал проверки, ч")} hint={t("Как часто правило проверяет папку-источник")} hintId="archive-interval-hint" htmlFor="archive-interval-input">
-            <Input id="archive-interval-input" type="number" min={1} value={draft.intervalHours} onChange={(e) => setDraft({ ...draft, intervalHours: e.target.value })} />
-          </FormField>
+          <SchedulePicker
+            idPrefix="archive"
+            value={{ intervalHours: draft.intervalHours, scheduleDays: draft.scheduleDays, scheduleTime: draft.scheduleTime, mode: draft.scheduleMode }}
+            onChange={(v) => setDraft({ ...draft, intervalHours: v.intervalHours, scheduleDays: v.scheduleDays, scheduleTime: v.scheduleTime, scheduleMode: v.mode })}
+            intervalLabel={t("Интервал проверки, ч")}
+            intervalHint={t("Как часто правило проверяет папку-источник")}
+          />
           <SwitchRow id="archive-enabled" mutedLabel label={t("Правило включено")} checked={draft.enabled} onChange={(v) => setDraft({ ...draft, enabled: v })} />
         </div>
       </Dialog>

@@ -1276,10 +1276,12 @@ fn archive_dto(row: &rusqlite::Row) -> rusqlite::Result<ArchiveRuleDTO> {
         enabled: row.get(7)?,
         lastRunAt: row.get(8)?,
         lastRunResult: row.get(9)?,
+        scheduleDays: serde_json::from_str(&row.get::<_, String>(10).unwrap_or_default()).unwrap_or_default(),
+        scheduleTime: row.get(11)?,
     })
 }
 
-const ARCH_COLS: &str = "id,name,sourcePath,targetPath,fileTypes,dateSource,intervalHours,enabled,lastRunAt,lastRunResult";
+const ARCH_COLS: &str = "id,name,sourcePath,targetPath,fileTypes,dateSource,intervalHours,enabled,lastRunAt,lastRunResult,scheduleDays,scheduleTime";
 
 async fn api_archive_get(State(st): State<SharedState>) -> Response {
     let conn = st.db.0.lock().unwrap_or_else(|p| p.into_inner());
@@ -1301,8 +1303,20 @@ async fn api_archive_post(State(st): State<SharedState>, body: Option<Json<Value
     };
     let mut conn = st.db.0.lock().unwrap_or_else(|p| p.into_inner());
     let id = db::new_id();
+    // расписание: дни недели (0=Пн..6=Вс) и время «ЧЧ:ММ» (пусто — интервальный режим)
+    let arch_days: Vec<i64> = body
+        .get("scheduleDays")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_i64()).filter(|d| (0..7).contains(d)).collect())
+        .unwrap_or_default();
+    let arch_time = body
+        .get("scheduleTime")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && crate::engine::parse_hm(s).is_some())
+        .map(String::from);
     let _ = conn.execute(
-        "INSERT INTO ArchiveRule(id,name,sourcePath,targetPath,fileTypes,dateSource,intervalHours,enabled,createdAt) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        "INSERT INTO ArchiveRule(id,name,sourcePath,targetPath,fileTypes,dateSource,intervalHours,enabled,createdAt,scheduleDays,scheduleTime) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
         params![
             id, name, src, dst,
             body.get("fileTypes").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).unwrap_or("*"),
@@ -1310,6 +1324,8 @@ async fn api_archive_post(State(st): State<SharedState>, body: Option<Json<Value
             (body.get("intervalHours").and_then(|v| v.as_f64()).unwrap_or(24.0) as i64).max(1),
             body.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true),
             db::now_ms(),
+            serde_json::to_string(&arch_days).unwrap_or_else(|_| "[]".into()),
+            arch_time,
         ],
     );
     db::log_event(&conn, "archive", "info", &format!("Создано правило архивации «{name}»: {src} → {dst}"), None);
@@ -1340,6 +1356,16 @@ async fn api_archive_put(State(st): State<SharedState>, Path(id): Path<String>, 
     if let Some(v) = body.get("dateSource") { add!("dateSource", if v == "moved" { "moved".to_string() } else { "created".to_string() }); }
     if let Some(v) = body.get("intervalHours").and_then(|v| v.as_f64()) { add!("intervalHours", (v as i64).max(1)); }
     if let Some(v) = body.get("enabled").and_then(|v| v.as_bool()) { add!("enabled", v); }
+    // расписание: дни недели и время («»/null — по интервалу)
+    if let Some(v) = body.get("scheduleDays") {
+        let days: Vec<i64> = v.as_array().map(|a| a.iter().filter_map(|x| x.as_i64()).filter(|d| (0..7).contains(d)).collect()).unwrap_or_default();
+        add!("scheduleDays", serde_json::to_string(&days).unwrap_or_else(|_| "[]".into()));
+    }
+    if let Some(v) = body.get("scheduleTime") {
+        let s = v.as_str().unwrap_or("").trim();
+        let s = if s.is_empty() || crate::engine::parse_hm(s).is_some() { s.to_string() } else { String::new() };
+        add!("scheduleTime", s);
+    }
     if !sets.is_empty() {
         vals.push(Box::new(id.clone()));
         let sql = format!("UPDATE ArchiveRule SET {} WHERE id=?", sets.join(","));
