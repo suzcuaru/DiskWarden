@@ -19,6 +19,8 @@ export interface ActivityPoint {
   t: number;
   r: number; // байт/с чтение
   w: number; // байт/с запись
+  /** занятость тома в % на момент точки (в старых буферах может отсутствовать) */
+  u?: number;
 }
 
 export interface DiskDTO {

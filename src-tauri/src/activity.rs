@@ -12,6 +12,8 @@ pub struct ActivityPoint {
     pub t: i64,
     pub r: f64, // байт/с — чтение
     pub w: f64, // байт/с — запись
+    /// занятость тома в процентах на момент сэмпла (линия «использование диска»)
+    pub u: f64,
 }
 
 static HISTORY: Mutex<Option<HashMap<String, Vec<ActivityPoint>>>> = Mutex::new(None); // ключ: буква тома (заглавная)
@@ -120,7 +122,8 @@ fn sample() {
         prev_map.insert(*idx, PrevSample { read: *r_raw, write: *w_raw, at: Instant::now() });
 
         let pts = hist.entry(letter.clone()).or_default();
-        pts.push(ActivityPoint { t: now, r: r_bps, w: w_bps });
+        let usage = disk_usage(&format!("{letter}:\\"));
+        pts.push(ActivityPoint { t: now, r: r_bps, w: w_bps, u: usage });
         if pts.len() > POINTS_KEEP {
             pts.remove(0);
         }
@@ -128,6 +131,26 @@ fn sample() {
 
     *PREV.lock().unwrap_or_else(|p| p.into_inner()) = Some(prev_map);
     *HISTORY.lock().unwrap_or_else(|p| p.into_inner()) = Some(hist);
+}
+
+/// Занятость тома в процентах (для линии использования диска на графике активности).
+#[cfg(windows)]
+fn disk_usage(root: &str) -> f64 {
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let rootw: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut total: u64 = 0;
+    let mut free: u64 = 0;
+    let ok = unsafe { GetDiskFreeSpaceExW(PCWSTR(rootw.as_ptr()), None, Some(&mut total), Some(&mut free)) };
+    if !ok.is_ok() || total == 0 {
+        return 0.0;
+    }
+    ((total - free) as f64 * 100.0 / total as f64).clamp(0.0, 100.0)
+}
+
+#[cfg(not(windows))]
+fn disk_usage(_root: &str) -> f64 {
+    0.0
 }
 
 #[cfg(not(windows))]

@@ -963,17 +963,30 @@ function fmtRate(bps: number): string {
 }
 
 function ActivityChart({ points, height = 116 }: { points: ActivityPoint[]; height?: number }) {
+  const gradId = useId().replace(/[^a-zA-Z0-9]/g, "");
   const data = points.map((p) => ({
     t: p.t,
     r: p.r / 1024 ** 2,
     w: p.w / 1024 ** 2,
+    u: p.u,
   }));
   const fmtX = (t: number) => new Date(t).toLocaleTimeString(numberLocale, { hour: "2-digit", minute: "2-digit", second: "2-digit" });
   return (
     <div className="w-full" data-testid="activity-chart" style={{ height }}>
       <ResponsiveContainer width="100%" height="100%" debounce={200}>
-        {/* и чтение, и запись — линии: синяя/зелёная, как точки в легенде панели */}
-        <LineChart data={data} margin={{ top: 6, right: 4, bottom: 0, left: 4 }}>
+        {/* чтение — синее, запись — зелёная, с мягкой заливкой под линией;
+            пунктир — занятость диска в % (правая ось 0–100) */}
+        <LineChart data={data} margin={{ top: 6, right: 2, bottom: 0, left: 4 }}>
+          <defs>
+            <linearGradient id={`act-r-${gradId}`} x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stopColor="var(--info)" stopOpacity={0.28} />
+              <stop offset="100%" stopColor="var(--info)" stopOpacity={0.02} />
+            </linearGradient>
+            <linearGradient id={`act-w-${gradId}`} x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stopColor="var(--success)" stopOpacity={0.28} />
+              <stop offset="100%" stopColor="var(--success)" stopOpacity={0.02} />
+            </linearGradient>
+          </defs>
           <CartesianGrid strokeDasharray="3 3" stroke="currentColor" className="text-border" vertical={false} />
           <XAxis
             dataKey="t"
@@ -987,22 +1000,39 @@ function ActivityChart({ points, height = 116 }: { points: ActivityPoint[]; heig
             axisLine={false}
             minTickGap={36}
           />
+          <YAxis yAxisId="speed" domain={[0, "auto"]} hide />
+          <YAxis
+            yAxisId="usage"
+            orientation="right"
+            domain={[0, 100]}
+            width={34}
+            ticks={[0, 50, 100]}
+            tick={{ fontSize: 10, fill: "currentColor" }}
+            tickFormatter={(v: number) => `${v}%`}
+            tickLine={false}
+            axisLine={false}
+            className="text-muted-foreground/70"
+          />
           <RTooltip
             content={({ active, payload }) => {
               if (!active || !payload?.length) return null;
-              const p = payload[0].payload as { t: number; r: number; w: number };
+              const p = payload[0].payload as { t: number; r: number; w: number; u?: number };
               return (
                 <div className="rounded-lg border border-border bg-popover px-3 py-2 text-xs shadow-xl">
                   <div className="font-medium">{fmtX(p.t)}</div>
                   <div className="mt-1 text-muted-foreground">{t("чтение")}{" "}<span className="font-semibold text-foreground">{p.r.toFixed(2)} {t("МБ/с")}</span></div>
                   <div className="text-muted-foreground">{t("запись")}{" "}<span className="font-semibold text-foreground">{p.w.toFixed(2)} {t("МБ/с")}</span></div>
+                  {p.u != null && (
+                    <div className="text-muted-foreground">{t("занято")}{" "}<span className="font-semibold text-foreground">{Math.round(p.u)}%</span></div>
+                  )}
                 </div>
               );
             }}
           />
           {/* морф-анимация ~450мс: новое обновление данных перетекает плавно, а не прыгает */}
-          <Line type="monotone" dataKey="r" stroke="var(--info)" strokeWidth={1.8} dot={false} connectNulls animationDuration={450} animationEasing="ease-out" />
-          <Line type="monotone" dataKey="w" stroke="var(--success)" strokeWidth={1.8} dot={false} connectNulls animationDuration={450} animationEasing="ease-out" />
+          <Area yAxisId="speed" type="monotone" dataKey="w" stroke="var(--success)" strokeWidth={1.8} fill={`url(#act-w-${gradId})`} dot={false} connectNulls animationDuration={450} animationEasing="ease-out" />
+          <Area yAxisId="speed" type="monotone" dataKey="r" stroke="var(--info)" strokeWidth={1.8} fill={`url(#act-r-${gradId})`} dot={false} connectNulls animationDuration={450} animationEasing="ease-out" />
+          <Line yAxisId="usage" type="monotone" dataKey="u" stroke="var(--muted-foreground)" strokeWidth={1.5} strokeDasharray="5 4" dot={false} connectNulls animationDuration={450} animationEasing="ease-out" />
         </LineChart>
       </ResponsiveContainer>
     </div>
