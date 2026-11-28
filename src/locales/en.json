@@ -884,5 +884,14 @@
   "Проверить диски": "Scan disks",
   "Системный мусор: временные файлы, кэши, старые загрузки и корзина — один на весь компьютер, диски не участвуют": "System junk: temp files, caches, old downloads and the Recycle Bin — one for the whole computer, disks are not involved",
   "Умный поиск мусора на выбранных дисках: крупные файлы, старые файлы и известный мусор. Игры, система и Program Files не трогаются. Дубликаты — отдельной опцией ниже.": "Smart junk scan on the selected disks: large files, old files and known junk. Games, system and Program Files are never touched. Duplicates are a separate option below.",
-  "Системный мусор": "System junk"
+  "Системный мусор": "System junk",
+  "Найдено при проверке: {v1}": "Found at scan time: {v1}",
+  "Найдено при проверке может отличаться: файлы появляются и исчезают между проверкой и очисткой, часть занята другими программами": "The scan-time estimate can differ: files appear and disappear between the scan and the cleanup, and some are locked by other programs",
+  "Алгоритмы поиска мусора": "Junk detection algorithms",
+  "Большие файлы": "Large files",
+  "от 100 МБ": "100 MB+",
+  "180+ дней, от 10 МБ": "180+ days, 10 MB+",
+  "tmp/dmp/old, кэш-папки, логи 30+ дней": "tmp/dmp/old, cache folders, logs 30+ days",
+  "Системный мусор не найден — всё уже чисто": "No system junk found — everything is already clean",
+  "Все алгоритмы поиска выключены в опциях": "All detection algorithms are disabled in the options"
 }
