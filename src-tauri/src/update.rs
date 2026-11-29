@@ -28,6 +28,20 @@ fn curl_bytes(args: &[&str]) -> Result<Vec<u8>, String> {
 /// Скачать установщик из последнего релиза и запустить его в режиме обновления.
 /// Ok — установщик запущен и всё сделает сам; Err — текст для тоста.
 pub fn download_and_launch() -> Result<(), String> {
+    // механизм обновления через NSIS-установщик — только Windows
+    #[cfg(not(windows))]
+    {
+        let _ = RELEASE_API;
+        return Err("обновление через установщик поддерживается только в Windows".into());
+    }
+    #[cfg(windows)]
+    {
+        download_and_launch_windows()
+    }
+}
+
+#[cfg(windows)]
+fn download_and_launch_windows() -> Result<(), String> {
     // 1) метаданные последнего релиза
     let meta = curl_bytes(&["-H", "Accept: application/vnd.github+json", RELEASE_API])?;
     let meta: serde_json::Value = serde_json::from_slice(&meta).map_err(|e| format!("ответ GitHub не JSON: {e}"))?;

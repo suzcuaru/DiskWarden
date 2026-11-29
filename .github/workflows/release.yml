@@ -1,0 +1,177 @@
+# Сборка релиза DiskWarden: Windows Setup+Portable (x64 и x86),
+# Linux GUI (deb/AppImage) и Linux headless (только веб-интерфейс).
+# Запускается по тегу v* или вручную (workflow_dispatch) — тогда только артефакты.
+#
+# Подпись кода в CI не выполняется (сертификат — локальный секрет):
+# артефакты релиза можно подписать локально перед публикацией, либо
+# использовать локальный build-release.bat.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  # фронтенд собирается в out/ до tauri build (beforeBuildCommand в конфиге нет)
+  NEXT_TELEMETRY_DISABLED: 1
+
+jobs:
+  windows:
+    name: Windows ${{ matrix.arch }} (Setup + Portable)
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-pc-windows-msvc, arch: x64 }
+          - { target: i686-pc-windows-msvc, arch: x86 }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          key: ${{ matrix.target }}
+
+      - name: Сборка фронтенда (Next.js static export)
+        run: npx next build --webpack
+
+      - name: Сборка Tauri (установщик NSIS)
+        working-directory: src-tauri
+        run: npx @tauri-apps/cli@2 build --target ${{ matrix.target }}
+
+      - name: Сборка портативной версии
+        shell: pwsh
+        run: |
+          $ver = ((Get-Content src-tauri/Cargo.toml | Where-Object { $_ -match '^version\s*=\s*"([^"]+)"' }) -replace '^.*"([^"]+)".*','$1')
+          $arch = "${{ matrix.arch }}"
+          $bundle = Get-ChildItem "src-tauri/target/${{ matrix.target }}/release/bundle/nsis/*-setup.exe" | Select-Object -First 1
+          if (-not $bundle) { throw "setup.exe не найден" }
+          New-Item -ItemType Directory -Force -Path dst | Out-Null
+          Copy-Item $bundle.FullName "dst/DiskWarden-Setup-$ver-$arch.exe"
+          $port = "dst/DiskWarden-Portable-$ver-$arch"
+          New-Item -ItemType Directory -Force -Path $port | Out-Null
+          Copy-Item "src-tauri/target/${{ matrix.target }}/release/diskwarden.exe" "$port/DiskWarden.exe"
+          Copy-Item -Recurse -Force out "$port/ui"
+          Compress-Archive -Path $port -DestinationPath "dst/DiskWarden-Portable-$ver-$arch.zip" -Force
+          Remove-Item -Recurse -Force $port
+          Get-ChildItem dst
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-${{ matrix.arch }}
+          path: dst/*
+          if-no-files-found: error
+
+  linux-gui:
+    name: Linux GUI (deb + AppImage)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          key: linux-gui
+
+      - name: Зависимости Tauri (WebKitGTK и пр.)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file \
+            libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+
+      - name: Сборка фронтенда (Next.js static export)
+        run: npx next build --webpack
+
+      - name: Сборка Tauri (deb + AppImage)
+        working-directory: src-tauri
+        run: npx @tauri-apps/cli@2 build --target x86_64-unknown-linux-gnu --bundles deb,appimage
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-gui
+          path: |
+            src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/deb/*.deb
+            src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/appimage/*.AppImage
+          if-no-files-found: error
+
+  linux-headless:
+    name: Linux headless (только веб-интерфейс)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          key: linux-headless
+
+      - name: Сборка фронтенда (Next.js static export)
+        run: npx next build --webpack
+
+      - name: Сборка headless-ядра (без Tauri)
+        working-directory: src-tauri
+        run: cargo build --release --no-default-features --bin diskwarden
+
+      - name: Упаковка (бинарник + веб-интерфейс)
+        run: |
+          VER=$(grep -m1 '^version' src-tauri/Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
+          mkdir -p "pack/DiskWarden-headless-$VER-linux-x64"
+          cp src-tauri/target/release/diskwarden "pack/DiskWarden-headless-$VER-linux-x64/"
+          cp -r out "pack/DiskWarden-headless-$VER-linux-x64/ui"
+          cat > "pack/DiskWarden-headless-$VER-linux-x64/README.txt" << 'EOF'
+          DiskWarden headless — сервер без графического интерфейса.
+
+          Запуск:  ./diskwarden            (только сервер, порт из настроек)
+                   ./diskwarden --open     (сервер + открыть браузер с веб-интерфейсом)
+
+          Порт: настройка webPort (по умолчанию см. веб-интерфейс «Сеть и доступ»)
+          или переменная DW_PORT. Данные: ~/.local/share/diskwarden (XDG_DATA_HOME).
+          Веб-интерфейс — папка ui/ рядом с бинарником.
+          EOF
+          tar -czf "dst/DiskWarden-headless-$VER-linux-x64.tar.gz" -C pack "DiskWarden-headless-$VER-linux-x64"
+          mkdir -p dst
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-headless
+          path: dst/*
+          if-no-files-found: error
+
+  release:
+    name: GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, linux-gui, linux-headless]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+      - name: Публикация релиза
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          gh release create "$GITHUB_REF_NAME" \
+            --title "DiskWarden $VER" \
+            --notes "Автоматическая сборка. Windows: Setup (x64/x86) и Portable; Linux: deb/AppImage (GUI) и headless (только веб-интерфейс). Вариант без GUI в установщике Windows: \`Setup.exe /S /HEADLESS\`." \
+            dist/windows-x64/* dist/windows-x86/* dist/linux-gui/* dist/linux-headless/*

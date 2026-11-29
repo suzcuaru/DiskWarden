@@ -16,15 +16,23 @@ use std::collections::HashMap;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::sync::Arc;
+#[cfg(feature = "gui")]
 use tauri::Manager;
 use tower_http::services::{ServeDir, ServeFile};
+
+/// Дескриптор GUI-приложения. В сборке без интерфейса — заглушка `()`:
+/// сервер работает, все оконные API отвечают «приложение недоступно».
+#[cfg(feature = "gui")]
+pub type GuiApp = tauri::AppHandle;
+#[cfg(not(feature = "gui"))]
+pub type GuiApp = ();
 
 pub struct AppState {
     pub db: Db,
     pub ui_dir: PathBuf,
     pub started_at: i64,
-    /// дескриптор приложения (окна, выход); None — в тестах без Tauri
-    pub app: Option<tauri::AppHandle>,
+    /// дескриптор приложения (окна, выход); None — headless/тесты
+    pub app: Option<GuiApp>,
     /// сеансы полного доступа из сети
     pub sessions: crate::webaccess::Sessions,
     /// заявки мониторов на сопряжение (ожидание подтверждения пользователем)
@@ -489,7 +497,7 @@ async fn api_settings_put(State(st): State<SharedState>, body: Option<Json<Value
     if let Some(v) = n("pollTempSec") {
         let v = v.round().clamp(5.0, 600.0) as u64;
         db::set_setting(&conn, "pollTempSec", &v.to_string());
-        crate::smart_core::set_ttl(v);
+        crate::set_poll_ttl(v);
     }
     if let Some(v) = n("pollStateSec") { db::set_setting(&conn, "pollStateSec", &v.round().clamp(5.0, 120.0).to_string()); }
     if let Some(v) = b("detectRemovable") {
@@ -747,6 +755,7 @@ async fn api_v1_pair(State(st): State<SharedState>, body: Option<Json<Value>>) -
     drop(conn);
     db::log_event(&st.db.0.lock().unwrap_or_else(|p| p.into_inner()), "system", "info",
         &format!("Запрос на сопряжение монитора «{name}» ({fp}) — требуется подтверждение в настройках"), None);
+    #[cfg(feature = "gui")]
     if let Some(app) = &st.app {
         use tauri::Emitter;
         let _ = app.emit("dw-pair-request", json!({ "id": id, "name": name, "fingerprint": fp }));
@@ -1673,12 +1682,19 @@ async fn api_index_reveal(body: Option<Json<Value>>) -> Response {
 /// Нативный диалог выбора папки (кнопка «Обзор» у полей пути правил/архива).
 /// Диалог блокирующий — выполняется в отдельном потоке, чтобы не замирал
 /// async-рантайм; запрос живёт, пока пользователь не выберет папку или не закроет окно.
+#[cfg(feature = "gui")]
 async fn api_pick_folder() -> Response {
     let picked = tokio::task::spawn_blocking(|| rfd::FileDialog::new().pick_folder())
         .await
         .unwrap_or(None)
         .map(|p| p.display().to_string());
     Json(json!({ "path": picked })).into_response()
+}
+
+/// В сборке без интерфейса нативных диалогов нет.
+#[cfg(not(feature = "gui"))]
+async fn api_pick_folder() -> Response {
+    err("выбор папки недоступен в этом режиме", StatusCode::SERVICE_UNAVAILABLE)
 }
 
 /// Самообновление: скачать установщик из последнего GitHub-релиза и запустить
@@ -2116,13 +2132,14 @@ async fn api_app_open(State(st): State<SharedState>, body: Option<Json<Value>>) 
     let get = |k: &str| body.as_ref().and_then(|b| b.get(k)).and_then(|v| v.as_str()).map(|s| s.to_string());
     let section = get("section");
     let disk = get("diskCode");
-    match &st.app {
-        Some(app) => {
-            crate::show_window_for(app, section.as_deref(), disk.as_deref());
-            (StatusCode::NO_CONTENT).into_response()
-        }
-        None => err("приложение недоступно", StatusCode::SERVICE_UNAVAILABLE),
+    #[cfg(feature = "gui")]
+    if let Some(app) = &st.app {
+        crate::show_window_for(app, section.as_deref(), disk.as_deref());
+        return (StatusCode::NO_CONTENT).into_response();
     }
+    #[cfg(not(feature = "gui"))]
+    let _ = (section, disk);
+    err("приложение недоступно", StatusCode::SERVICE_UNAVAILABLE)
 }
 
 /// Текущая скорость чтения/записи тома (живой график во вкладке диска).
@@ -2140,6 +2157,7 @@ async fn api_disk_activity(Path(id): Path<String>) -> Response {
 
 /// Управление главным окном из шапки (она же строка заголовка):
 /// {"action": "minimize" | "maximize" | "close" | "drag"}.
+#[cfg(feature = "gui")]
 async fn api_app_window(State(st): State<SharedState>, body: Option<Json<Value>>) -> Response {
     let action = body.as_ref().and_then(|b| b.get("action")).and_then(|v| v.as_str()).unwrap_or("");
     let Some(app) = &st.app else { return err("приложение недоступно", StatusCode::SERVICE_UNAVAILABLE) };
@@ -2159,25 +2177,34 @@ async fn api_app_window(State(st): State<SharedState>, body: Option<Json<Value>>
     }
 }
 
+/// В сборке без интерфейса окна нет.
+#[cfg(not(feature = "gui"))]
+async fn api_app_window(State(st): State<SharedState>, body: Option<Json<Value>>) -> Response {
+    let _ = (st, body);
+    err("окна нет в этом режиме", StatusCode::SERVICE_UNAVAILABLE)
+}
+
 /// Завершить работу приложения.
 async fn api_app_exit(State(st): State<SharedState>) -> Response {
-    match &st.app {
-        Some(app) => {
-            crate::EXITING.store(true, std::sync::atomic::Ordering::SeqCst);
-            app.exit(0);
-            (StatusCode::NO_CONTENT).into_response()
-        }
-        None => err("приложение недоступно", StatusCode::SERVICE_UNAVAILABLE),
+    #[cfg(feature = "gui")]
+    if let Some(app) = &st.app {
+        crate::EXITING.store(true, std::sync::atomic::Ordering::SeqCst);
+        app.exit(0);
+        return (StatusCode::NO_CONTENT).into_response();
     }
+    err("приложение недоступно", StatusCode::SERVICE_UNAVAILABLE)
 }
 
 /// Скрыть всплывающее окно трея: {"window": "hover" | "panel"}.
 async fn api_tray_hide(State(st): State<SharedState>, body: Option<Json<Value>>) -> Response {
+    #[cfg(all(windows, feature = "gui"))]
     if let Some(app) = &st.app {
         match body.as_ref().and_then(|b| b.get("window")).and_then(|v| v.as_str()) {
             _ => crate::tray_panel::hide_panel(app),
         }
     }
+    #[cfg(not(all(windows, feature = "gui")))]
+    let _ = (st, body);
     (StatusCode::NO_CONTENT).into_response()
 }
 

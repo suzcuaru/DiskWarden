@@ -1000,6 +1000,7 @@ dependencies = [
  "axum",
  "chrono",
  "ed25519-dalek",
+ "libc",
  "rand_core 0.6.4",
  "rfd",
  "rusqlite",

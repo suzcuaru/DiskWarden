@@ -359,9 +359,65 @@ pub fn enumerate() -> Vec<RealDisk> {
     out
 }
 
+/// Не-Windows (Linux и пр.): локальные ФС из /proc/mounts, размеры через
+/// statvfs. SMART/температуры недоступны — «данных нет»; сетевые и служебные
+/// монтирования пропускаются.
 #[cfg(not(windows))]
 pub fn enumerate() -> Vec<RealDisk> {
-    Vec::new()
+    const REAL_FS: &[&str] = &[
+        "ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "jfs", "reiserfs", "zfs",
+        "ntfs", "ntfs3", "vfat", "exfat", "msdos", "fuseblk",
+    ];
+    let mut out = Vec::new();
+    let Ok(mounts) = std::fs::read_to_string("/proc/mounts") else { return out };
+    let mut seen = std::collections::HashSet::new();
+    for line in mounts.lines() {
+        let mut it = line.split_whitespace();
+        let (Some(dev), Some(mnt), Some(fs)) = (it.next(), it.next(), it.next()) else { continue };
+        // nodev-псевдофайлыё (proc/sys/tmpfs/…) и дублирующие бинды — мимо
+        if dev.starts_with("nodev") || !REAL_FS.contains(&fs) || !seen.insert(mnt.to_string()) {
+            continue;
+        }
+        let Ok(cpath) = std::ffi::CString::new(mnt.replace("\\040", " ").replace("\\134", "\\")) else { continue };
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        unsafe {
+            if libc::statvfs(cpath.as_ptr(), &mut st) != 0 {
+                continue;
+            }
+        }
+        let frsize = st.f_frsize.max(st.f_bsize) as i64;
+        let total = (st.f_blocks as i64) * frsize;
+        let free = (st.f_bavail as i64) * frsize;
+        if total <= 0 {
+            continue;
+        }
+        let is_system = mnt == "/";
+        let code = if is_system { "root".to_string() } else { mnt.trim_start_matches('/').replace('/', "-") };
+        let id = format!("ln-{:08x}", simple_hash(&format!("{dev}|{mnt}")));
+        // подпись: метки томов нет — путь монтирования; для корня — понятное «системный»
+        let name = if is_system { "Системный диск (/)".to_string() } else { mnt.to_string() };
+        out.push(RealDisk {
+            id,
+            code,
+            name,
+            target: mnt.to_string(),
+            kind: "local".into(),
+            protocol: None,
+            drive_type: "hdd".into(),
+            model: dev.to_string(),
+            serial: String::new(),
+            file_system: fs.to_string(),
+            total_bytes: total,
+            free_bytes: free,
+            is_system,
+            temperature_c: None,
+            smart_supported: false,
+            health: "unknown".into(),
+            latency_ms: 0.0,
+            drive_life: None,
+        });
+    }
+    out
 }
 
 fn simple_hash(s: &str) -> u32 {

@@ -8,25 +8,38 @@
 //   dw-service --console             — консольный режим (отладка)
 //   dw-service --install             — установить службу (нужны права админа)
 //   dw-service --uninstall           — удалить службу
-#![windows_subsystem = "windows"]
+//
+// Служба существует только в Windows: на других ОС бинарник собирается,
+// но запускается с подсказкой и завершается.
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
-use std::time::Duration;
-
+// пути у корня крейта: файлы service/* ссылаются на crate::dto / crate::smart_core
+#[cfg(windows)]
 #[path = "dto.rs"]
 pub mod dto;
+#[cfg(windows)]
 #[path = "service.rs"]
 mod service;
+#[cfg(windows)]
 #[path = "service/smart_core.rs"]
 mod smart_core;
+#[cfg(windows)]
 #[path = "service/server.rs"]
 mod server;
 
+#[cfg(windows)]
 const PIPE_NAME: &str = r"\\.\pipe\diskwarden-smart";
+#[cfg(windows)]
 const SVC_NAME: &str = "DiskWardenService";
+#[cfg(windows)]
 const SVC_DISPLAY: &str = "Служба DiskWarden";
+#[cfg(windows)]
 const SVC_DESC: &str = "Выполняет привилегированные операции DiskWarden (чтение SMART/температур дисков) и отдаёт результаты локальным приложениям.";
 
+#[cfg(windows)]
 fn main() {
+    use std::time::Duration;
+
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(|s| s.as_str()) {
         Some("--install") => {
@@ -55,8 +68,16 @@ fn main() {
     }
 }
 
+/// Не-Windows: служба с именованным пайпом и SCM невозможна.
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("dw-service: служба доступна только в Windows");
+    std::process::exit(1);
+}
+
 // ───────────────────────── установка/удаление ─────────────────────────
 
+#[cfg(windows)]
 fn install_service() {
     let exe = std::env::current_exe().unwrap_or_default();
     let path = format!("\"{}\"", exe.display());
@@ -100,6 +121,7 @@ fn install_service() {
     }
 }
 
+#[cfg(windows)]
 fn uninstall_service() {
     let ok = server::scm(|scm| unsafe {
         use windows::core::PCWSTR;
@@ -121,6 +143,7 @@ fn uninstall_service() {
     }
 }
 
+#[cfg(windows)]
 pub(crate) fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }

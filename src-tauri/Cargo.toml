@@ -5,14 +5,21 @@ description = "DiskWarden — менеджер дисков: реальные т
 authors = ["DiskWarden"]
 edition = "2021"
 
+# Фича «gui» — оконное приложение (Tauri: окно, трей, нативные диалоги).
+# Сборка без неё (--no-default-features) — headless-ядро: только axum-сервер
+# с веб-интерфейсом и фоновый движок (служба/сервер без GUI, Linux и пр.).
+[features]
+default = ["gui"]
+gui = ["dep:tauri", "dep:tauri-plugin-notification", "dep:rfd"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri = { version = "2", features = ["tray-icon", "image-png"], optional = true }
 tauri-plugin-autostart = "2"
 tauri-plugin-single-instance = "2"
-tauri-plugin-notification = "2"
+tauri-plugin-notification = { version = "2", optional = true }
 
 axum = "0.8"
 tokio = { version = "1", features = ["full"] }
@@ -24,11 +31,14 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 uuid = { version = "1", features = ["v4"] }
 chrono = "0.4"
 walkdir = "2"
-# нативный диалог выбора папки (кнопка «Обзор» у полей пути)
-rfd = "0.15"
+# нативный диалог выбора папки (кнопка «Обзор» у полей пути) — только с GUI
+rfd = { version = "0.15", optional = true }
 sha2 = "0.10"
 ed25519-dalek = "2"
 rand_core = { version = "0.6", features = ["getrandom"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [

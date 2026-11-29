@@ -1,0 +1,71 @@
+# Быстрая проверка каждой сборки: фронтенд, Rust-GUI на Windows,
+# Rust headless и Rust GUI на Linux (headless — без системных зависимостей).
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  NEXT_TELEMETRY_DISABLED: 1
+
+jobs:
+  frontend:
+    name: Фронтенд (tsc, i18n, next build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx tsc --noEmit -p .
+      - run: node scripts/i18n-check.cjs
+      - run: npx next build --webpack
+
+  rust-windows:
+    name: Windows (cargo check, gui + headless)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+      - run: cargo check
+        working-directory: src-tauri
+      - run: cargo check --no-default-features
+        working-directory: src-tauri
+
+  rust-linux-headless:
+    name: Linux headless (cargo check, без Tauri)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          key: linux-headless
+      - run: cargo check --no-default-features
+        working-directory: src-tauri
+
+  rust-linux-gui:
+    name: Linux GUI (cargo check)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          key: linux-gui
+      - name: Зависимости Tauri (WebKitGTK и пр.)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file \
+            libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+      - run: cargo check
+        working-directory: src-tauri

@@ -1,10 +1,14 @@
-// DiskWarden 2.0 — Rust-ядро (Tauri): окно, трей, движок, встроенный axum-сервер.
+// DiskWarden — Rust-ядро (Tauri): окно, трей, движок, встроенный axum-сервер.
 //
 //  - окно открывается СРАЗУ после загрузки интерфейса (startMinimized по желанию);
 //  - пер-мониторный DPI-скейлинг (Tauri/WebView2) — корректный масштаб на любых экранах;
 //  - ЛКМ по значку трея показывает окно, ПКМ — меню (состав из «Настроек»);
 //  - закрытие окна сворачивает в трей, приложение продолжает работать;
 //  - автозапуск с Windows синхронизируется с настройкой autostart.
+//
+// РЕЖИМ БЕЗ ИНТЕРФЕЙСА (headless): `--headless`, env DW_HEADLESS=1, маркер-файл
+// headless.flag из установщика (вариант «без GUI») или сборка без фичи «gui» —
+// тогда работают только axum-сервер с веб-интерфейсом и фоновый движок.
 #![windows_subsystem = "windows"]
 
 mod activity;
@@ -13,27 +17,170 @@ mod disks;
 mod dto;
 mod engine;
 mod monauth;
+#[cfg(feature = "gui")]
 mod notify;
 mod ops;
 mod routes;
 mod service;
 mod update;
+#[cfg(windows)]
 #[path = "service/smart_core.rs"]
 mod smart_core;
 mod smart;
 mod webaccess;
-#[cfg(windows)]
+#[cfg(all(windows, feature = "gui"))]
 mod tray_panel;
+
+#[cfg(feature = "gui")]
+use tauri::menu::{CheckMenuItem, Menu, MenuItem};
+#[cfg(feature = "gui")]
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+#[cfg(feature = "gui")]
+use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 
 use rusqlite::Connection;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tauri::menu::{CheckMenuItem, Menu, MenuItem};
-use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 
 static EXITING: AtomicBool = AtomicBool::new(false);
 
+/// Период опроса SMART/температур (окно кэша счётчиков) — Windows-only.
+pub fn set_poll_ttl(sec: u64) {
+    #[cfg(windows)]
+    smart_core::set_ttl(sec);
+    #[cfg(not(windows))]
+    let _ = sec;
+}
+
+// ─────────────── headless: обнаружение и запуск без интерфейса ───────────────
+
+/// Headless запрошен? Ключ `--headless`, переменная DW_HEADLESS=1 или
+/// маркер-файл headless.flag (его пишет установщик в варианте «без GUI»).
+fn headless_requested() -> bool {
+    if std::env::args().any(|a| a == "--headless") {
+        return true;
+    }
+    if std::env::var("DW_HEADLESS").map(|v| v == "1").unwrap_or(false) {
+        return true;
+    }
+    if let Some(dir) = db::data_dir() {
+        if dir.join("headless.flag").exists() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Открыть в браузере по умолчанию (после старта headless-сервера).
+fn open_in_browser(url: &str) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .creation_flags(0x0800_0000)
+            .spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+}
+
+/// Папка интерфейса для headless-запуска (без AppHandle): dev-режим ../out,
+/// портативная — ui рядом с exe, установленная — ресурсы установщика ui/.
+fn headless_ui_dir() -> std::path::PathBuf {
+    if cfg!(debug_assertions) {
+        let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../out");
+        if p.is_dir() {
+            return p;
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let ui = dir.join("ui");
+            if ui.is_dir() {
+                return ui;
+            }
+        }
+    }
+    std::path::PathBuf::from("ui")
+}
+
+/// Общая инициализация ядра для обоих режимов: настройки-интервалы,
+/// сброс зависшей индексации, фоновый движок. Возвращает соединение... — нет,
+/// соединение закрываем: движок и сервер открывают свои.
+fn init_core() {
+    let conn = db::open();
+    if db::get_setting(&conn, "engineStartedAt").is_none() {
+        db::set_setting(&conn, "engineStartedAt", &db::now_ms().to_string());
+        db::log_event(&conn, "system", "info", "DiskWarden 2.0 (Rust) запущен — диски определяются с системы", None);
+    }
+    // периоды опроса метрик из настроек — до запуска фоновых потоков
+    let s0 = db::get_settings(&conn);
+    activity::set_interval(s0.pollActivitySec as u64);
+    set_poll_ttl(s0.pollTempSec as u64);
+    disks::set_detect_removable(s0.detectRemovable);
+    // сброс зависшего статуса индексации (если приложение завершилось во время скана)
+    let _ = conn.execute("UPDATE DiskIndex SET status='idle' WHERE status='scanning'", []);
+    drop(conn);
+}
+
+fn main_headless() {
+    init_core();
+    db::log_event(&db::open(), "system", "info", "Запущен режим без интерфейса — работа через веб", None);
+    // фоновый движок: замеры, правила, retention
+    let db_arc = Arc::new(db::Db(std::sync::Mutex::new(db::open())));
+    engine::spawn(db_arc);
+    // сэмплер скорости чтения/записи (на Linux — заглушки)
+    activity::spawn();
+
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let rt_handle = rt.handle().clone();
+    let open_browser = std::env::args().any(|a| a == "--open");
+    rt_handle.spawn(async move {
+        let state = Arc::new(routes::AppState {
+            db: db::Db(std::sync::Mutex::new(db::open())),
+            ui_dir: headless_ui_dir(),
+            started_at: db::now_ms(),
+            app: None,
+            sessions: Default::default(),
+            pending: Default::default(),
+            nonces: Default::default(),
+            port: Default::default(),
+        });
+        match routes::serve(state).await {
+            Ok(port) => {
+                let url = format!("http://127.0.0.1:{port}/");
+                db::log_event(&db::open(), "system", "info", &format!("Веб-интерфейс доступен на {url}"), None);
+                println!("DiskWarden headless: {url}");
+                if open_browser {
+                    open_in_browser(&url);
+                }
+            }
+            Err(e) => eprintln!("server error: {e}"),
+        }
+        std::future::pending::<()>().await;
+    });
+    // сервер живёт в фоновых задачах рантайма — просто не даём main завершиться
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(3600));
+    }
+}
+
+fn main() {
+    // без фичи «gui» — всегда headless; с фичей — по запросу (ключ/env/маркер)
+    if cfg!(feature = "gui") && !headless_requested() {
+        #[cfg(feature = "gui")]
+        main_gui();
+    } else {
+        main_headless();
+    }
+}
+
+// ─────────────── GUI-режим (окно + трей) — только с фичей «gui» ───────────────
+
+#[cfg(feature = "gui")]
 struct TrayRefs {
     m_open: MenuItem<tauri::Wry>,
     m_quick: MenuItem<tauri::Wry>,
@@ -44,11 +191,13 @@ struct TrayRefs {
     m_autostart: CheckMenuItem<tauri::Wry>,
 }
 
+#[cfg(feature = "gui")]
 fn show_window(app: &tauri::AppHandle, section: Option<&str>) {
     show_window_for(app, section, None);
 }
 
 /// Показать главное окно и открыть в нём вкладку; при `disk_code` — карточку диска.
+#[cfg(feature = "gui")]
 fn show_window_for(app: &tauri::AppHandle, section: Option<&str>, disk_code: Option<&str>) {
     tray_panel::hide_panel(app);
     if let Some(w) = app.get_webview_window("main") {
@@ -76,6 +225,7 @@ fn show_window_for(app: &tauri::AppHandle, section: Option<&str>, disk_code: Opt
     }
 }
 
+#[cfg(feature = "gui")]
 fn ui_dir(app: &tauri::AppHandle) -> std::path::PathBuf {
     // dev-режим: сборка фронта рядом
     if cfg!(debug_assertions) {
@@ -99,6 +249,7 @@ fn ui_dir(app: &tauri::AppHandle) -> std::path::PathBuf {
         .unwrap_or_else(|_| std::path::PathBuf::from("ui"))
 }
 
+#[cfg(feature = "gui")]
 fn toggle_pause(app: &tauri::AppHandle) {
     let conn = db::open();
     let cur = db::get_settings(&conn).rulesPaused;
@@ -114,6 +265,7 @@ fn toggle_pause(app: &tauri::AppHandle) {
     rebuild_tray(app);
 }
 
+#[cfg(feature = "gui")]
 fn run_quick_clean(app: &tauri::AppHandle) {
     let app = app.clone();
     std::thread::spawn(move || {
@@ -160,8 +312,10 @@ fn xml_escape(s: &str) -> String {
 
 /// Задача «стартовать при входе любого пользователя». XML пишется во временный
 /// файл в UTF-16LE с BOM (schtasks /XML требует заявленную кодировку).
+/// Аргументы запуска зависят от режима: --autostart, а в варианте без GUI
+/// ещё и --headless (маркер-файл читается и без аргумента, но ключ надёжнее).
 #[cfg(windows)]
-fn autostart_task_xml(exe: &str) -> Vec<u8> {
+fn autostart_task_xml(exe: &str, args: &str) -> Vec<u8> {
     let body = format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
@@ -196,15 +350,26 @@ fn autostart_task_xml(exe: &str) -> Vec<u8> {
   <Actions Context="Author">
     <Exec>
       <Command>{exe}</Command>
-      <Arguments>--autostart</Arguments>
+      <Arguments>{args}</Arguments>
     </Exec>
   </Actions>
 </Task>"#,
-        exe = xml_escape(exe)
+        exe = xml_escape(exe),
+        args = xml_escape(args)
     );
     let mut bytes: Vec<u8> = vec![0xFF, 0xFE]; // BOM UTF-16LE
     bytes.extend(body.encode_utf16().flat_map(|u| u.to_le_bytes()));
     bytes
+}
+
+/// Аргументы задачи автозапуска: headless-вариант стартует без окна.
+#[cfg(windows)]
+fn autostart_args() -> &'static str {
+    if headless_requested() {
+        "--autostart --headless"
+    } else {
+        "--autostart"
+    }
 }
 
 #[cfg(windows)]
@@ -213,7 +378,7 @@ pub fn autostart_apply(on: bool) {
     let exe = exe.display().to_string();
     if on {
         // основной путь: XML-задача «на вход любого пользователя»
-        let xml = autostart_task_xml(&exe);
+        let xml = autostart_task_xml(&exe, autostart_args());
         let ok = (|| -> bool {
             let tmp = std::env::temp_dir().join("diskwarden-autostart.xml");
             if std::fs::write(&tmp, &xml).is_err() {
@@ -228,7 +393,7 @@ pub fn autostart_apply(on: bool) {
             // запасной путь: CLI-задача на вход текущего пользователя (старое поведение)
             schtasks(&[
                 "/Create", "/TN", AUTOSTART_TASK, "/SC", "ONLOGON", "/RL", "HIGHEST", "/F",
-                &format!("/TR \"{exe}\" --autostart"),
+                &format!("/TR \"{exe}\" {}", autostart_args()),
             ]);
         }
     } else {
@@ -242,8 +407,9 @@ fn autostart_registered() -> bool {
 }
 
 #[cfg(not(windows))]
-fn autostart_apply(_on: bool) {}
+pub fn autostart_apply(_on: bool) {}
 
+#[cfg(feature = "gui")]
 fn toggle_autostart(app: &tauri::AppHandle) {
     let conn = db::open();
     let want = !db::get_settings(&conn).autostart;
@@ -253,6 +419,7 @@ fn toggle_autostart(app: &tauri::AppHandle) {
     rebuild_tray(app);
 }
 
+#[cfg(feature = "gui")]
 fn fmt_gb(b: i64) -> String {
     // адаптивные единицы (см. ops::fmt_gb): «свободно 0.0 ГБ» вводило в заблуждение
     let v = b as f64;
@@ -270,6 +437,7 @@ fn fmt_gb(b: i64) -> String {
     }
 }
 
+#[cfg(feature = "gui")]
 fn pct_of(d: &dto::RealDisk) -> f64 {
     if d.total_bytes <= 0 {
         0.0
@@ -279,6 +447,7 @@ fn pct_of(d: &dto::RealDisk) -> f64 {
 }
 
 /// Подсказка трея — как настроено (trayHoverInfo).
+#[cfg(feature = "gui")]
 fn build_tooltip(conn: &Connection) -> String {
     let settings = db::get_settings(conn);
     let disks = disks::enumerate();
@@ -322,6 +491,7 @@ fn build_tooltip(conn: &Connection) -> String {
     }
 }
 
+#[cfg(feature = "gui")]
 fn rebuild_tray(app: &tauri::AppHandle) {
     let Some(state) = app.try_state::<TrayRefs>() else { return };
     let conn = db::open();
@@ -340,24 +510,13 @@ fn rebuild_tray(app: &tauri::AppHandle) {
     }
 }
 
-fn main() {
+#[cfg(feature = "gui")]
+fn main_gui() {
     // backend-рантайм: сервер
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
     let rt_handle = rt.handle().clone();
 
-    let conn = db::open();
-    if db::get_setting(&conn, "engineStartedAt").is_none() {
-        db::set_setting(&conn, "engineStartedAt", &db::now_ms().to_string());
-        db::log_event(&conn, "system", "info", "DiskWarden 2.0 (Rust) запущен — диски определяются с системы", None);
-    }
-    // периоды опроса метрик из настроек — до запуска фоновых потоков
-    let s0 = db::get_settings(&conn);
-    activity::set_interval(s0.pollActivitySec as u64);
-    smart_core::set_ttl(s0.pollTempSec as u64);
-    disks::set_detect_removable(s0.detectRemovable);
-    // сброс зависшего статуса индексации (если приложение завершилось во время скана)
-    let _ = conn.execute("UPDATE DiskIndex SET status='idle' WHERE status='scanning'", []);
-    drop(conn);
+    init_core();
 
     // фоновый движок: замеры, правила, retention
     let db_arc = Arc::new(db::Db(std::sync::Mutex::new(db::open())));
@@ -365,7 +524,7 @@ fn main() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
-                .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_window(app, None);
         }))
         .setup(move |app| {

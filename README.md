@@ -76,6 +76,31 @@ build-release.bat                 &:: Setup + Portable в dst/, подпись A
 
 Проверки: `npx tsc --noEmit -p .`, `node scripts/i18n-check.cjs`. Сборка фронтенда — только через `--webpack` (Turbopack не используется).
 
+## Режимы и платформы
+
+- **Windows x64/x86** — установщик NSIS (Program Files, для всех пользователей) и портативная версия.
+- **Linux GUI** — deb/AppImage (Tauri, WebKitGTK).
+- **Linux headless** — бинарник без GUI: только axum-сервер с веб-интерфейсом и фоновый движок
+  (сборка `cargo build --release --no-default-features`; веб-интерфейс — папка `ui/` рядом с бинарником).
+
+### Работа без GUI (Windows)
+
+Программа умеет работать как сервис без окна — только веб-интерфейс:
+
+- установка: `DiskWarden-Setup-<вер>.exe /S /HEADLESS` — установщик закроет старую версию,
+  поставит новую, запустит её без окна и откроет браузер с веб-интерфейсом;
+- вручную: `DiskWarden.exe --headless` (ключ), переменная `DW_HEADLESS=1` или маркер-файл
+  `%ProgramData%\DiskWarden\headless.flag` (его и пишет установщик);
+- `--open` — после старта сервера открыть браузер сам;
+- возврат к оконному режиму: удалить `headless.flag` и запустить программу.
+
+## CI/CD
+
+GitHub Actions собирают релизы автоматически: `.github/workflows/release.yml` — по тегу `v*`
+(Setup x64/x86 + Portable x64/x86, Linux deb/AppImage + headless-архив, публикация GitHub Release);
+`.github/workflows/ci.yml` — проверки на каждый push (tsc/i18n/next build, cargo check Windows,
+Linux headless и Linux GUI). Подпись Authenticode остаётся локальной (сертификат не покидает машину).
+
 ## Лицензия
 
 Проект распространяется под лицензией **Apache License 2.0** — см. [LICENSE](LICENSE).
