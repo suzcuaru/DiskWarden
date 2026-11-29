@@ -504,7 +504,8 @@ export const SEV_META: Record<string, { label: string; badge: string; dot: strin
 export function SevBadge({ severity }: { severity: string }) {
   const m = SEV_META[severity] ?? SEV_META.info;
   return (
-    <Badge dot testId={`sev-${severity}`}>
+    // цвет по уровню: успех зелёный, внимание янтарь, ошибка красный, инфо нейтральный
+    <Badge dot testId={`sev-${severity}`} className={m.badge}>
       {m.label}
     </Badge>
   );

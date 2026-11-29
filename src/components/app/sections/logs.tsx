@@ -8,7 +8,7 @@ import { toast } from "@/hooks/use-toast";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
-import { fmtTime } from "@/lib/format";
+import { fmtBytes, fmtTime } from "@/lib/format";
 import { fetchJson } from "@/lib/client-api";
 import { CustomSelect, Segmented } from "../custom-select";
 import { CAT_META, CatBadge, ConfirmOverlay, DataTable, EmptyState, PageHeader, Panel, SevBadge, Spinner, Th } from "../ui-kit";
@@ -16,6 +16,97 @@ import type { SelectOption } from "../custom-select";
 import type { LogDTO, StateDTO } from "@/lib/types";
 
 type LogRange = "today" | "week" | "month" | "all";
+
+// ─────────────── Подробности записи: JSON → человеческие строки ───────────────
+
+/** Подписи категорий мусора (id из ядра CATEGORIES). */
+const JUNK_LABELS: Record<string, string> = lazy({
+  "win-temp": (() => t("Временные файлы Windows")),
+  "user-temp": (() => t("Временные файлы пользователя")),
+  "browser-cache": (() => t("Кэш браузеров")),
+  "recycle-bin": (() => t("Корзина")),
+  "thumbnails": (() => t("Кэш эскизов проводника")),
+  "updates": (() => t("Остатки обновлений Windows")),
+  "store-cache": (() => t("Кэш Microsoft Store")),
+  "dump-logs": (() => t("Дампы памяти и отчёты")),
+  "downloads": (() => t("Старые загрузки (30+ дней)")),
+  "net-temp": (() => t("Временные папки ресурса")),
+  "net-cache": (() => t("Кэш превью NAS")),
+});
+
+interface DetailRow {
+  label: string;
+  value: string;
+  mono?: boolean;
+}
+
+function humanRow(key: string, v: unknown): DetailRow {
+  switch (key) {
+    case "disks":
+      return { label: t("Диски"), value: Array.isArray(v) ? v.map((x) => `${String(x).toUpperCase()}:`).join(", ") : String(v) };
+    case "categories":
+      return {
+        label: t("Категории"),
+        value: Array.isArray(v) ? v.map((c) => JUNK_LABELS[String(c)] ?? String(c)).join(", ") : String(v),
+      };
+    case "freedBytes":
+      return { label: t("Освобождено"), value: fmtBytes(Number(v) || 0) };
+    case "movedBytes":
+      return { label: t("Перемещено"), value: fmtBytes(Number(v) || 0) };
+    case "files":
+      return { label: t("Файлов"), value: (Number(v) || 0).toLocaleString(numberLocale) };
+    case "failed":
+      return { label: t("Не удалось"), value: String(v) };
+    case "source":
+      return { label: t("Источник"), value: String(v), mono: true };
+    case "target":
+      return { label: t("Приёмник"), value: String(v), mono: true };
+    case "fromPath":
+      return { label: t("Откуда"), value: String(v), mono: true };
+    case "toPath":
+      return { label: t("Куда"), value: String(v), mono: true };
+    default:
+      return {
+        label: key,
+        value: typeof v === "object" ? JSON.stringify(v) : String(v),
+        mono: typeof v !== "string",
+      };
+  }
+}
+
+/** Разобрать details в читаемые строки; не-JSON или пустой объект — null (показываем как есть). */
+function parseDetails(details: string): DetailRow[] | null {
+  let obj: unknown;
+  try {
+    obj = JSON.parse(details);
+  } catch {
+    return null;
+  }
+  if (obj === null || typeof obj !== "object" || Array.isArray(obj)) return null;
+  const rows = Object.entries(obj as Record<string, unknown>).map(([k, v]) => humanRow(k, v));
+  return rows.length ? rows : null;
+}
+
+function LogDetails({ details }: { details: string }) {
+  const rows = useMemo(() => parseDetails(details), [details]);
+  if (!rows) {
+    return (
+      <pre className="app-scroll max-h-52 overflow-auto whitespace-pre-wrap break-all rounded-lg bg-muted/50 p-3 font-mono text-[11px] leading-relaxed text-foreground/80">
+        {details}
+      </pre>
+    );
+  }
+  return (
+    <div className="flex flex-wrap items-stretch gap-2" data-testid="log-details-rows">
+      {rows.map((r) => (
+        <div key={r.label} className="max-w-full rounded-lg border border-border bg-muted/40 px-3 py-1.5 text-xs">
+          <span className="text-muted-foreground">{r.label}:{" "}</span>
+          <span className={cn("font-medium text-foreground", r.mono && "break-all font-mono text-[11px]")}>{r.value}</span>
+        </div>
+      ))}
+    </div>
+  );
+}
 
 interface LogsSectionProps {
   state: StateDTO;
@@ -236,9 +327,7 @@ export function LogsSection({ state, refresh }: LogsSectionProps) {
                       <tr id={`log-details-${log.id}`}>
                         <td colSpan={5} className="border-b border-border bg-muted/20 px-4 py-3">
                           {log.details ? (
-                            <pre className="app-scroll max-h-52 overflow-auto whitespace-pre-wrap break-all rounded-lg bg-muted/50 p-3 font-mono text-[11px] leading-relaxed text-foreground/80">
-                              {JSON.stringify(JSON.parse(log.details), null, 2)}
-                            </pre>
+                            <LogDetails details={log.details} />
                           ) : (
                             <div className="text-xs text-muted-foreground">{t("Дополнительных данных нет")}</div>
                           )}
