@@ -604,7 +604,15 @@ fn main_gui() {
             let icon = tauri::image::Image::from_bytes(include_bytes!("../icons/tray32.png"))?;
             // классическое меню не привязано к значку: обычный ПКМ открывает панель,
             // меню показывается только по Shift + ПКМ (см. tray_panel::on_event)
-            let _ = tray_panel::NATIVE_MENU.set(menu.clone());
+            // (панель трея — Windows-механика; на Linux просто родное меню)
+            #[cfg(windows)]
+            {
+                let _ = tray_panel::NATIVE_MENU.set(menu.clone());
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = tray.set_menu(menu.clone());
+            }
             let _tray = TrayIconBuilder::with_id("main")
                 .icon(icon)
                 .tooltip("DiskWarden")
