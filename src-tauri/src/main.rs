@@ -199,6 +199,8 @@ fn show_window(app: &tauri::AppHandle, section: Option<&str>) {
 /// Показать главное окно и открыть в нём вкладку; при `disk_code` — карточку диска.
 #[cfg(feature = "gui")]
 fn show_window_for(app: &tauri::AppHandle, section: Option<&str>, disk_code: Option<&str>) {
+    // панель трея — Windows-механика
+    #[cfg(windows)]
     tray_panel::hide_panel(app);
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.unminimize();
