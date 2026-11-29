@@ -249,6 +249,13 @@ export function SpaceAnalyzerDialog({ disk, open, onOpenChange }: { disk: DiskDT
   };
 
   const clickRow = (row: Row, idx: number, e: React.MouseEvent) => {
+    // обычный клик: выбрать папку и сразу развернуть/свернуть её
+    if (!e.shiftKey && !e.ctrlKey && !e.metaKey) {
+      setLastIdx(idx);
+      setSel(new Set([row.path]));
+      if (row.isDir) toggleExpand(row);
+      return;
+    }
     setSel((prev) => {
       if (e.shiftKey && lastIdx !== null) {
         const [a, b] = [Math.min(lastIdx, idx), Math.max(lastIdx, idx)];
@@ -256,15 +263,12 @@ export function SpaceAnalyzerDialog({ disk, open, onOpenChange }: { disk: DiskDT
         for (let i = a; i <= b; i++) next.add(rows[i].path);
         return next;
       }
-      if (e.ctrlKey || e.metaKey) {
-        const next = new Set(prev);
-        if (next.has(row.path)) next.delete(row.path);
-        else next.add(row.path);
-        setLastIdx(idx);
-        return next;
-      }
+      // ctrl/shift-клик — только выделение, дерево не трогаем
+      const next = new Set(prev);
+      if (next.has(row.path)) next.delete(row.path);
+      else next.add(row.path);
       setLastIdx(idx);
-      return new Set([row.path]);
+      return next;
     });
   };
 
@@ -394,7 +398,7 @@ export function SpaceAnalyzerDialog({ disk, open, onOpenChange }: { disk: DiskDT
               <Stat label={t("Файлов")} value={scan.files.toLocaleString(numberLocale)} tone="text-muted-foreground" />
             </div>
             <div className="text-[11px] text-muted-foreground" id="space-hint">
-              {t("Клик — выбрать, Ctrl — добавить, Shift — диапазон. Клик по папке-строке выбирает её, по стрелке — раскрывает.")}
+              {t("Клик — выбрать и раскрыть папку, Ctrl — добавить, Shift — диапазон. Стрелка — раскрыть без выбора.")}
             </div>
             {/* дерево */}
             <div className="h-[24rem] overflow-auto app-scroll rounded-lg border border-border" id="space-tree" data-testid="space-tree">

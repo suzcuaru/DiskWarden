@@ -922,5 +922,6 @@
   "Анализ остановлен": "Scan stopped",
   "Показаны папки, которые успели обработать": "Showing the folders that were processed in time",
   "Отменить": "Cancel",
-  "Прогресс анализа": "Scan progress"
+  "Прогресс анализа": "Scan progress",
+  "Клик — выбрать и раскрыть папку, Ctrl — добавить, Shift — диапазон. Стрелка — раскрыть без выбора.": "Click — select and expand a folder, Ctrl — add, Shift — range. Arrow — expand without selecting."
 }
