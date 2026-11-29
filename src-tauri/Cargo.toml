@@ -10,15 +10,15 @@ edition = "2021"
 # с веб-интерфейсом и фоновый движок (служба/сервер без GUI, Linux и пр.).
 [features]
 default = ["gui"]
-gui = ["dep:tauri", "dep:tauri-plugin-notification", "dep:rfd"]
+gui = ["dep:tauri", "dep:tauri-plugin-autostart", "dep:tauri-plugin-single-instance", "dep:tauri-plugin-notification", "dep:rfd"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = ["tray-icon", "image-png"], optional = true }
-tauri-plugin-autostart = "2"
-tauri-plugin-single-instance = "2"
+tauri-plugin-autostart = { version = "2", optional = true }
+tauri-plugin-single-instance = { version = "2", optional = true }
 tauri-plugin-notification = { version = "2", optional = true }
 
 axum = "0.8"

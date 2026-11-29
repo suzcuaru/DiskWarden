@@ -14,6 +14,13 @@ fn main() {
     // DW_NO_ADMIN=1 — собрать без запроса UAC (тесты/пользователи без прав).
     // Таблицы SMART SATA-дисков Windows отдаёт только процессу с правами администратора
     // (root\wmi и IOCTL_STORAGE_PREDICT_FAILURE), поэтому по умолчанию — requireAdministrator.
+    // Ресурсы бандла (../out → ui/) tauri_build требует существующими даже для
+    // cargo check — на чистом дереве кладём заглушку (настоящий out/ перезапишет).
+    let out_dir = std::path::Path::new("../out");
+    if !out_dir.exists() {
+        let _ = std::fs::create_dir_all(out_dir);
+        let _ = std::fs::write(out_dir.join("index.html"), "<!doctype html><title>DiskWarden</title>");
+    }
     let level = if std::env::var("DW_NO_ADMIN").is_ok() { "asInvoker" } else { "requireAdministrator" };
     let manifest = format!(include_str!("app-manifest.xml"), level = level);
     let attrs = tauri_build::Attributes::new()
