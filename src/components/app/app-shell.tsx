@@ -3,7 +3,7 @@
 import { useAccess, useReadOnly } from "@/components/app/access";
 import { t, numberLocale , lazy } from "@/lib/i18n";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { Activity, Archive, Brush, Database, DatabaseZap, HardDrive, LayoutDashboard, MonitorSmartphone, ScrollText, Settings, Minus, Square, X, Lock } from "lucide-react";
 import { toast } from "@/hooks/use-toast";
 import { cn } from "@/lib/utils";
@@ -16,18 +16,18 @@ import { type SectionId, OverviewSection, DiskSection, CleanupSection, RulesSect
 import type { StateDTO } from "@/lib/types";
 
 const NAV: { id: SectionId; label: string; desc: string; icon: React.ReactNode }[] = lazy([
-  { id: "overview", label: (() => t("Обзор")), desc: (() => t("Состояние всех дисков")), icon: <LayoutDashboard className="h-4 w-4" /> },
-  { id: "cleanup", label: (() => t("Очистка")), desc: (() => t("Мусор и дубликаты")), icon: <Brush className="h-4 w-4" /> },
-  { id: "rules", label: (() => t("Правила")), desc: (() => t("Автоочистка по условию")), icon: <Activity className="h-4 w-4" /> },
-  { id: "archive", label: (() => t("Архив")), desc: (() => t("Раскладка файлов по датам")), icon: <Archive className="h-4 w-4" /> },
-  { id: "index", label: (() => t("Индекс")), desc: (() => t("Мгновенный поиск файлов")), icon: <Database className="h-4 w-4" /> },
-  { id: "logs", label: (() => t("Журнал")), desc: (() => t("Что происходило")), icon: <ScrollText className="h-4 w-4" /> },
-  { id: "settings", label: (() => t("Настройки")), desc: (() => t("Поведение и оформление")), icon: <Settings className="h-4 w-4" /> },
+  { id: "overview", label: (() => t("Обзор")), desc: (() => t("Состояние всех дисков")), icon: <LayoutDashboard className="h-5 w-5" /> },
+  { id: "cleanup", label: (() => t("Очистка")), desc: (() => t("Мусор и дубликаты")), icon: <Brush className="h-5 w-5" /> },
+  { id: "rules", label: (() => t("Правила")), desc: (() => t("Автоочистка по условию")), icon: <Activity className="h-5 w-5" /> },
+  { id: "archive", label: (() => t("Архив")), desc: (() => t("Раскладка файлов по датам")), icon: <Archive className="h-5 w-5" /> },
+  { id: "index", label: (() => t("Индекс")), desc: (() => t("Мгновенный поиск файлов")), icon: <Database className="h-5 w-5" /> },
+  { id: "logs", label: (() => t("Журнал")), desc: (() => t("Что происходило")), icon: <ScrollText className="h-5 w-5" /> },
+  { id: "settings", label: (() => t("Настройки")), desc: (() => t("Поведение и оформление")), icon: <Settings className="h-5 w-5" /> },
 ]);
 
 /** Управление окном через ядро: рамки у окна нет, шапка — его строка заголовка. */
 function postWindow(action: "minimize" | "maximize" | "close" | "drag") {
-  fetch("/api/app/window", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action }) }).catch(() => {});
+  void fetchJson("/api/app/window", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action }) });
 }
 
 // вкладки нижней группы боковой панели
@@ -107,8 +107,8 @@ export function AppShell() {
         aria-current={active ? "page" : undefined}
         className={cn(
           "group relative flex items-center rounded-lg text-sm font-medium transition-colors",
-          // свёрнуто — квадрат 40×40 (размер иконки приложения); развёрнуто — строка с подписью
-          rail ? "h-10 w-10 justify-center" : "w-full gap-2.5 px-2.5 py-2",
+          // свёрнуто — квадрат 44×44 (крупная иконка); развёрнуто — строка с подписью
+          rail ? "h-11 w-11 justify-center" : "w-full gap-3 px-3 py-2.5",
           // по просьбе пользователя: без фона и обводки — виден только текст,
           // активный пункт отличается цветом (зелёная иконка и подпись)
           active ? "text-success" : "text-muted-foreground hover:text-foreground",
@@ -121,12 +121,14 @@ export function AppShell() {
           // подписей влево (наверху по цепочке наследуется center, из-за него текст стоял по центру)
           <span className="flex min-w-0 flex-1 flex-col text-left">
             <span className="truncate leading-tight">{item.label}</span>
-            <span className={cn("truncate text-[10px] font-normal leading-tight", active ? "text-success/70" : "text-muted-foreground/60")}>{item.desc}</span>
           </span>
         )}
       </button>
     );
-    // подсказка нужна в обоих режимах: в развёрнутой панели подписи обрезаются
+    // подсказка — только в свёрнутой панели: в развёрнутой подписи и так видны целиком
+    if (!rail) {
+      return <Fragment key={item.id}>{btn}</Fragment>;
+    }
     return (
       <CustomTooltip key={item.id} id={`nav-tt-${item.id}`} side="right" content={<span className="whitespace-nowrap"><b className="font-semibold">{item.label}</b> — {item.desc}</span>}>
         {btn}
@@ -293,7 +295,7 @@ export function AppShell() {
           логотип-меню, хлебные крошки, статус движка и кнопки окна */}
       <header className="z-40 shrink-0 border-b border-border bg-background/85 backdrop-blur supports-[backdrop-filter]:bg-background/70" id="app-header">
         <div
-          className="flex h-14 w-full select-none items-center gap-2 pl-2 pr-3 sm:gap-3 sm:pr-4"
+          className="flex min-h-14 w-full select-none items-center gap-2 pl-2 pr-3 sm:gap-3 sm:pr-4"
           onMouseDown={(e) => {
             // тянем из любого свободного места шапки, кроме кнопок/полей/подсказок
             const el = e.target as HTMLElement;
@@ -304,27 +306,12 @@ export function AppShell() {
             if (!el.closest("button, a, input, select, textarea, [role='switch'], [data-no-drag]")) postWindow("maximize");
           }}
         >
-          {state && (
-            <TrayMenu
-              settings={state.settings}
-              disks={state.disks}
-              version={state.version}
-              onNavigate={navigate}
-              onQuickClean={quickClean}
-              onTogglePause={togglePause}
-              cleaning={cleaning}
-              navWide={navWide}
-              onToggleNav={toggleNav}
-              asLogo
-            />
-          )}
-
           {/* навигация из трея/ядра идёт через window.__dwOpen (см. эффект выше) */}
 
           {/* свободное поле шапки — за него тянется окно */}
           <div
             id="bar-title"
-            className="flex h-14 min-w-0 flex-1 items-center gap-3 px-2"
+            className="flex min-h-14 min-w-0 flex-1 items-center gap-3 px-2 py-1"
             onMouseDown={(e) => {
               if (e.button === 0) postWindow("drag");
             }}
@@ -332,7 +319,7 @@ export function AppShell() {
           />
           <div className="flex shrink-0 items-center gap-2">
             {/* пилюлю статуса движка в шапке убрали по просьбе пользователя — статус виден в статус-баре */}
-            <div className="ml-1 flex items-center border-l border-border pl-2" id="window-controls">
+            <div className="ml-1 hidden items-center border-l border-border pl-2 sm:flex" id="window-controls">
               <button type="button" id="btn-win-min" aria-label={t("Свернуть окно")} className="flex h-8 w-10 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground" onClick={() => postWindow("minimize")}>
                 <Minus className="h-4 w-4" />
               </button>
@@ -364,8 +351,20 @@ export function AppShell() {
           <nav className={cn("flex flex-col gap-1 px-2", rail && "items-center")}>
             {NAV.filter((i) => !NAV_BOTTOM_IDS.has(i.id) && !(readonly && i.id === "settings")).map(navButton)}
           </nav>
-          {/* журнал и настройки — прижаты к низу панели */}
+          {/* «Ещё» (меню быстрых действий) и журнал с настройками — прижаты к низу панели */}
           <nav className={cn("mt-auto flex flex-col gap-1 px-2 pt-3", rail && "items-center")}>
+            {state && (
+              <TrayMenu
+                compact={rail}
+                settings={state.settings}
+                onQuickClean={quickClean}
+                onTogglePause={togglePause}
+                cleaning={cleaning}
+                onCollapse={() => postWindow("close")}
+                navWide={navWide}
+                onToggleNav={toggleNav}
+              />
+            )}
             {NAV.filter((i) => NAV_BOTTOM_IDS.has(i.id) && !(readonly && i.id === "settings")).map(navButton)}
           </nav>
         </aside>

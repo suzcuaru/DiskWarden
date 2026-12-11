@@ -8,6 +8,7 @@ import { fmtBytes, fmtIn } from "@/lib/format";
 import { usageLevel, tempLevelTone, toneText, toneFill } from "@/lib/levels";
 import { Badge, ProgressBar, Spinner, TRIGGER_META } from "../app/ui-kit";
 import type { CleanupRuleDTO, DiskDTO, StateDTO } from "@/lib/types";
+import { fetchJson, fetchJsonOk } from "@/lib/client-api";
 
 async function post(path: string, body?: unknown) {
   try {
@@ -132,12 +133,12 @@ function PanelView() {
 
   const load = useCallback(async () => {
     try {
-      const [r1, r2] = await Promise.all([fetch("/api/state"), fetch("/api/rules")]);
-      if (r1.ok) setState(await r1.json());
-      if (r2.ok) {
-        const all: CleanupRuleDTO[] = await r2.json();
-        setRules(all.filter((r) => r.enabled));
-      }
+      const [s1, all] = await Promise.all([
+        fetchJsonOk<StateDTO>("/api/state"),
+        fetchJsonOk<CleanupRuleDTO[]>("/api/rules"),
+      ]);
+      if (s1) setState(s1);
+      if (all) setRules(all.filter((r) => r.enabled));
     } catch {
       /* панель скрыта или сервер ещё не готов */
     }
@@ -169,9 +170,8 @@ function PanelView() {
   const quickClean = useCallback(async () => {
     setBusy("clean");
     try {
-      const r = await fetch("/api/cleanup/quick", { method: "POST" });
-      if (r.ok) {
-        const d = await r.json();
+      const d = await fetchJsonOk<{ freedBytes: number }>("/api/cleanup/quick", { method: "POST" });
+      if (d) {
         flash(t("Освобождено {v1}", { v1: (fmtBytes(d.freedBytes)) }));
         await load();
       }
@@ -184,7 +184,7 @@ function PanelView() {
     if (!state) return;
     setBusy("pause");
     try {
-      await fetch("/api/settings", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ rulesPaused: !state.settings.rulesPaused }) });
+      await fetchJson("/api/settings", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ rulesPaused: !state.settings.rulesPaused }) });
       await load();
     } finally {
       setBusy(null);

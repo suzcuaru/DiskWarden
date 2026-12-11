@@ -1,0 +1,13 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  // MCP-сервер inspo перенесён из ZCode (~/.zcode/cli/config.json).
+  // Скилы лежат в .opencode/skills/ и подхватываются автоматически.
+  "mcp": {
+    "servers": {
+      "inspo": {
+        "type": "remote",
+        "url": "https://inspomcp.dev/api/mcp"
+      }
+    }
+  }
+}

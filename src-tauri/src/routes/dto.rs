@@ -1,0 +1,286 @@
+// Мапперы между строками БД / реальными дисками и DTO фронтенда.
+// Используются несколькими доменными модулями routes/.
+
+use crate::db;
+use crate::dto::*;
+use crate::ops;
+use axum::response::Response;
+use rusqlite::params;
+use serde_json::{json, Value};
+
+use super::{bad, not_found, SharedState};
+
+/// Настройки с динамическими полями; без полного доступа ключ API не отдаётся.
+pub fn settings_dto(st: &SharedState, full: bool) -> SettingsDTO {
+    let conn = st.db.0.lock().unwrap_or_else(|p| p.into_inner());
+    let mut s = db::get_settings(&conn);
+    drop(conn);
+    let port = st.port.load(std::sync::atomic::Ordering::SeqCst);
+    s.webPortActual = port as i64;
+    s.lanUrls = if s.lanAccess { crate::webaccess::lan_urls(port) } else { vec![] };
+    if !full {
+        s.apiKey.clear();
+    }
+    s
+}
+pub(crate) fn disk_dto(conn: &rusqlite::Connection, d: &RealDisk, sparkline: Vec<HistoryPoint>) -> DiskDTO {
+    let used = d.total_bytes - d.free_bytes;
+    let net = d.kind == "network";
+    DiskDTO {
+        id: d.id.clone(),
+        code: d.code.clone(),
+        name: d.name.clone(),
+        target: d.target.clone(),
+        kind: d.kind.clone(),
+        protocol: d.protocol.clone(),
+        driveType: d.drive_type.clone(),
+        model: d.model.clone(),
+        serialNumber: d.serial.clone(),
+        fileSystem: d.file_system.clone(),
+        totalBytes: d.total_bytes,
+        usedBytes: used.max(0),
+        freeBytes: d.free_bytes.max(0),
+        usagePercent: if d.total_bytes > 0 { used as f64 * 100.0 / d.total_bytes as f64 } else { 0.0 },
+        smartSupported: d.smart_supported,
+        health: d.health.clone(),
+        isSystem: d.is_system,
+        temperatureC: d.temperature_c,
+        latencyMs: if net { d.latency_ms } else { 0.0 },
+        scanSlow: net,
+        sparkline,
+        driveLife: d.drive_life.clone(),
+    }
+}
+
+/// Буква тома из target ("C:\"): "C"
+pub(crate) fn letter_of(target: &str) -> Option<String> {
+    let c = target.chars().next()?;
+    if target.len() >= 2 && c.is_ascii_alphabetic() {
+        Some(format!("{}:", c.to_ascii_uppercase()))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn sparkline_for(conn: &rusqlite::Connection, disk_id: &str) -> Vec<HistoryPoint> {
+    let now = db::now_ms();
+    let rows: Vec<HistoryPoint> = conn
+        .prepare("SELECT recordedAt, usedBytes, tempC, lifeP, powerOnH, realloc, pending, uncorrect, tbw FROM DiskHistory WHERE diskId=?1 AND recordedAt>=?2 ORDER BY recordedAt ASC LIMIT 200")
+        .unwrap()
+        .query_map(params![disk_id, now - 24 * 3_600_000], hist_row)
+        .unwrap()
+        .flatten()
+        .collect();
+    let step = (rows.len() as f64 / 30.0).floor().max(1.0) as usize;
+    rows.iter().step_by(step).cloned().collect()
+}
+
+/// HistoryPoint из строки DiskHistory (колонки по порядку SELECT).
+pub(crate) fn hist_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryPoint> {
+    Ok(HistoryPoint {
+        t: r.get(0)?,
+        used: r.get(1)?,
+        tempC: r.get(2)?,
+        lifeP: r.get(3)?,
+        powerOnH: r.get(4)?,
+        realloc: r.get(5)?,
+        pending: r.get(6)?,
+        uncorrect: r.get(7)?,
+        tbw: r.get(8)?,
+    })
+}
+
+pub(crate) fn find_disk<'a>(disks: &'a [RealDisk], id: &str) -> Option<&'a RealDisk> {
+    disks.iter().find(|d| d.id == id || d.code == id)
+}
+
+/// Диски, выбранные в запросе: diskIds (несколько) или diskId (один).
+pub(crate) fn selected_disks(body: &Value) -> Result<Vec<RealDisk>, Response> {
+    let all = crate::disks::enumerate();
+    let ids: Vec<String> = body
+        .get("diskIds")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .or_else(|| body.get("diskId").and_then(|v| v.as_str()).map(|s| vec![s.to_string()]))
+        .unwrap_or_default();
+    if ids.is_empty() {
+        return Err(bad("Укажите диск"));
+    }
+    let picked: Vec<RealDisk> = ids.iter().filter_map(|i| all.iter().find(|d| &d.id == i || &d.code == i)).cloned().collect();
+    if picked.is_empty() {
+        Err(not_found("Диск не найден"))
+    } else {
+        Ok(picked)
+    }
+}
+
+/// Для какой пары «категория — диск» выполнять работу: локальные категории —
+/// на КАЖДОМ выбранном локальном диске (корзина живёт на каждом томе, а
+/// системные каталоги Windows и профиль фильтруются по букве тома в ops),
+/// сетевые — на каждом выбранном сетевом.
+pub(crate) fn junk_targets(cat: &str, sel: &[RealDisk]) -> Vec<RealDisk> {
+    if ops::category(cat).is_some_and(|c| c.network_only) {
+        sel.iter().filter(|d| d.kind == "network").cloned().collect()
+    } else {
+        sel.iter().filter(|d| d.kind == "local").cloned().collect()
+    }
+}
+
+/// Подпись пути категории из фактически просканированных корней: для корзины —
+/// «$Recycle.Bin (C:, D:)», для остальных — реальные пути через « · ».
+pub(crate) fn junk_path_label(path_label: &str, paths: &[String]) -> String {
+    if paths.len() > 1 && paths.iter().all(|p| p.ends_with("$Recycle.Bin")) {
+        // «C:\$Recycle.Bin» → «C:» (буква тома уже с двоеточием)
+        let letters: Vec<String> = paths
+            .iter()
+            .map(|p| p.split('\\').next().unwrap_or_default().to_uppercase())
+            .collect();
+        format!("$Recycle.Bin ({})", letters.join(", "))
+    } else if !paths.is_empty() {
+        paths.join(" · ")
+    } else {
+        // нечего было сканировать — показываем статичную подпись пути из справочника
+        path_label.to_string()
+    }
+}
+/// Размер файлов базы данных (data.db + журнал WAL).
+pub(crate) fn db_size_bytes() -> i64 {
+    let dir = match db::data_dir() {
+        Some(d) => d,
+        None => return 0,
+    };
+    let mut total = 0i64;
+    for name in ["data.db", "data.db-wal", "data.db-shm"] {
+        if let Ok(md) = std::fs::metadata(dir.join(name)) {
+            total += md.len() as i64;
+        }
+    }
+    total
+}
+/// Сведения о диске для API (буквы, объём, SMART).
+pub(crate) fn api_disk_brief(d: &RealDisk) -> Value {
+    let total = d.total_bytes;
+    let used = total.saturating_sub(d.free_bytes);
+    let life = d.drive_life.as_ref();
+    json!({
+        "id": d.id, "letter": d.code, "name": d.name, "kind": d.kind, "driveType": d.drive_type,
+        "target": d.target, "model": d.model, "serialNumber": d.serial, "fileSystem": d.file_system,
+        "isSystem": d.is_system,
+        "totalBytes": total, "usedBytes": used, "freeBytes": d.free_bytes,
+        "usagePercent": if total > 0 { used as f64 * 100.0 / total as f64 } else { 0.0 },
+        "temperatureC": d.temperature_c,
+        "health": d.health,
+        "smartSupported": d.smart_supported,
+        "lifeLeftPercent": life.and_then(|l| l.lifeLeftPercent),
+        "powerOnHours": life.and_then(|l| l.powerOnHours),
+        "powerCycles": life.and_then(|l| l.powerCycles),
+        "unsafeShutdowns": life.and_then(|l| l.unsafeShutdowns),
+        "tbwBytes": life.and_then(|l| l.tbwBytes),
+    })
+}
+pub(crate) fn rule_dto(disks: &[RealDisk], row: &rusqlite::Row) -> rusqlite::Result<CleanupRuleDTO> {
+    let id: String = row.get(0)?;
+    let disk_id: Option<String> = row.get(2)?;
+    // порядок колонок = RULE_COLS: id,name,diskId,path,fileTypes,olderThanDays,
+    // triggerType,intervalHours,usagePercent,freeSpaceMb,includeSubfolders,
+    // deleteEmptyFolders,enabled,lastRunAt,lastRunResult,createdAt
+    let enabled: bool = row.get(12)?;
+    let trig: String = row.get(6)?;
+    let interval: Option<i64> = row.get(7)?;
+    let last_run: Option<i64> = row.get(13)?;
+    let (disk_name, disk_kind) = disk_id
+        .as_ref()
+        .and_then(|did| disks.iter().find(|d| &d.id == did))
+        .map(|d| (Some(d.name.clone()), Some(d.kind.clone())))
+        .unwrap_or((None, None));
+    let sched_days: Vec<i64> = serde_json::from_str(&row.get::<_, Option<String>>(19)?.unwrap_or_else(|| "[]".into())).unwrap_or_default();
+    let sched_time: Option<String> = row.get(20)?;
+    let next_run_at = if enabled && trig == "schedule" {
+        match crate::engine::parse_hm(&sched_time.clone().unwrap_or_default()) {
+            // режим «в HH:MM»: ближайший разрешённый слот после текущего момента
+            Some((h, m)) => crate::engine::next_occurrence(db::now_ms(), h, m, &sched_days),
+            None => interval
+                .map(|h| last_run.unwrap_or_else(db::now_ms) + h * 3_600_000)
+                .map(|t| crate::engine::advance_to_allowed_day(t, &sched_days)),
+        }
+    } else {
+        None
+    };
+    Ok(CleanupRuleDTO {
+        id,
+        name: row.get(1)?,
+        diskId: disk_id,
+        diskName: disk_name,
+        diskKind: disk_kind,
+        path: row.get(3)?,
+        fileTypes: row.get(4)?,
+        olderThanDays: row.get(5)?,
+        triggerType: trig,
+        intervalHours: interval,
+        usagePercent: row.get(8)?,
+        freeSpaceMb: row.get(9)?,
+        includeSubfolders: row.get(10)?,
+        deleteEmptyFolders: row.get(11)?,
+        enabled,
+        lastRunAt: last_run,
+        lastRunResult: row.get(14)?,
+        nextRunAt: next_run_at,
+        scheduleDays: sched_days,
+        scheduleTime: sched_time,
+        kind: row.get::<_, Option<String>>(16)?.unwrap_or_else(|| "files".into()),
+        diskIds: serde_json::from_str(&row.get::<_, Option<String>>(17)?.unwrap_or_else(|| "[]".into())).unwrap_or_default(),
+        junkCategories: serde_json::from_str(&row.get::<_, Option<String>>(18)?.unwrap_or_else(|| "[]".into())).unwrap_or_default(),
+    })
+}
+
+pub(crate) const RULE_COLS: &str = "id,name,diskId,path,fileTypes,olderThanDays,triggerType,intervalHours,usagePercent,freeSpaceMb,includeSubfolders,deleteEmptyFolders,enabled,lastRunAt,lastRunResult,createdAt,kind,diskIds,junkCategories,scheduleDays,scheduleTime";
+
+/// Список из тела запроса: массив строк (или пусто).
+pub(crate) fn json_list(body: &Value, key: &str) -> String {
+    let v: Vec<String> = body.get(key).and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+    serde_json::to_string(&v).unwrap_or_else(|_| "[]".into())
+}
+pub(crate) fn archive_dto(row: &rusqlite::Row) -> rusqlite::Result<ArchiveRuleDTO> {
+    Ok(ArchiveRuleDTO {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        sourcePath: row.get(2)?,
+        targetPath: row.get(3)?,
+        fileTypes: row.get(4)?,
+        dateSource: row.get(5)?,
+        intervalHours: row.get(6)?,
+        enabled: row.get(7)?,
+        lastRunAt: row.get(8)?,
+        lastRunResult: row.get(9)?,
+        scheduleDays: serde_json::from_str(&row.get::<_, String>(10).unwrap_or_default()).unwrap_or_default(),
+        scheduleTime: row.get(11)?,
+        triggerType: row.get(12)?,
+        deviceKey: row.get(13)?,
+        originalAction: row.get(14)?,
+    })
+}
+
+pub(crate) const ARCH_COLS: &str = "id,name,sourcePath,targetPath,fileTypes,dateSource,intervalHours,enabled,lastRunAt,lastRunResult,scheduleDays,scheduleTime,triggerType,deviceKey,originalAction";
+pub(crate) fn index_dto_for(conn: &rusqlite::Connection, d: &RealDisk) -> IndexDTO {
+    let (enabled, watch, files, total, db_mb, last_scan, dur, status): (bool, bool, i64, i64, f64, Option<i64>, f64, String) = conn
+        .query_row(
+            "SELECT enabled,watchChanges,filesCount,totalBytes,dbSizeMb,lastScanAt,scanDurationSec,status FROM DiskIndex WHERE diskId=?1",
+            [&d.id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
+        )
+        .unwrap_or((false, false, 0, 0, 0.0, None, 0.0, "idle".into()));
+    IndexDTO {
+        diskId: d.id.clone(),
+        diskName: d.name.clone(),
+        diskTarget: d.target.clone(),
+        diskKind: d.kind.clone(),
+        enabled,
+        watchChanges: watch,
+        filesCount: files,
+        totalBytes: total,
+        dbSizeMb: db_mb,
+        lastScanAt: last_scan,
+        scanDurationSec: dur,
+        status,
+    }
+}

@@ -336,7 +336,7 @@ export function TruncateTooltipProvider({ children }: { children?: React.ReactNo
       const el = (e.target as Element | null)?.closest?.(".truncate, [data-truncate]") as HTMLElement | null;
       if (!el || el === restored.current) return;
       // у элемента уже есть своя подсказка — не дублируем
-      if (el.closest(".group\/tt")) return;
+      if (el.closest('[class~="group/tt"]')) return;
       const overflowX = el.scrollWidth > el.clientWidth + 1;
       const overflowY = el.classList.contains("truncate") ? false : el.scrollHeight > el.clientHeight + 1;
       if (!overflowX && !overflowY) return;

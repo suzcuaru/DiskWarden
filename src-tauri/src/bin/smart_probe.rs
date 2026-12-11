@@ -21,8 +21,8 @@ mod imp {
     use windows::Win32::Storage::FileSystem::{CreateFileW, OPEN_EXISTING, FILE_SHARE_READ, FILE_SHARE_WRITE};
     use windows::Win32::System::IO::DeviceIoControl;
     use windows::Win32::System::Ioctl::{
-        PropertyStandardQuery, STORAGE_PROPERTY_QUERY, STORAGE_PROTOCOL_DATA_DESCRIPTOR,
-        STORAGE_PROTOCOL_SPECIFIC_DATA,
+        IOCTL_STORAGE_PREDICT_FAILURE, PropertyStandardQuery, STORAGE_PREDICT_FAILURE,
+        STORAGE_PROPERTY_QUERY, STORAGE_PROTOCOL_DATA_DESCRIPTOR, STORAGE_PROTOCOL_SPECIFIC_DATA,
     };
 
     fn open_acc(n: u32, access: u32) -> Result<HANDLE, String> {
@@ -60,14 +60,16 @@ mod imp {
     }
 
     fn dump_attrs(data: &[u8]) {
+        // 512-байтная страница SMART: 2 байта версии, затем 30 записей по 12:
+        // id, flags(2), value, worst, raw(6), reserved.
         for i in 0..30 {
-            let o = 2 + i * 10;
-            if o + 10 > data.len() || data[o] == 0 {
+            let o = 2 + i * 12;
+            if o + 12 > data.len() || data[o] == 0 {
                 continue;
             }
-            let r = &data[o + 4..o + 10];
+            let r = &data[o + 5..o + 11];
             println!(
-                "  id={:3} flags={:02X} {:02X} val={:3} worst={:3} raw6={:02X} {:02X} {:02X} {:02X} {:02X} {:02X}  le48={}",
+                "  id={:3} flags={:02X}{:02X} val={:3} worst={:3} raw6={:02X} {:02X} {:02X} {:02X} {:02X} {:02X}  le48={}",
                 data[o], data[o + 1], data[o + 2], data[o + 3], data[o + 4],
                 r[0], r[1], r[2], r[3], r[4], r[5],
                 u64::from_le_bytes([r[0], r[1], r[2], r[3], r[4], r[5], 0, 0]),
@@ -110,16 +112,24 @@ mod imp {
     }
 
     unsafe fn predict(h: HANDLE) {
-        let mut buf = [0u8; 512 + 16];
+        let mut pred = STORAGE_PREDICT_FAILURE::default();
         let mut ret = 0u32;
-        let ok = DeviceIoControl(h, 0x74080, None, 0, Some(buf.as_mut_ptr() as *mut _), buf.len() as u32, Some(&mut ret), None);
+        let ok = DeviceIoControl(
+            h,
+            IOCTL_STORAGE_PREDICT_FAILURE,
+            None,
+            0,
+            Some(&mut pred as *mut _ as *mut _),
+            std::mem::size_of::<STORAGE_PREDICT_FAILURE>() as u32,
+            Some(&mut ret),
+            None,
+        );
         if ok.is_err() {
             println!("-- IOCTL_STORAGE_PREDICT_FAILURE: {}", result(ok));
             return;
         }
-        println!("-- IOCTL_STORAGE_PREDICT_FAILURE: OK ret={ret}");
-        let vs = &buf[1..513];
-        dump_attrs(vs);
+        println!("-- IOCTL_STORAGE_PREDICT_FAILURE: OK predict={} ret={ret}", pred.PredictFailure);
+        dump_attrs(&pred.VendorSpecific);
     }
 
     unsafe fn nvme(h: HANDLE, label: &str, sub4: u32, len: u32, in_hdr: usize, dtype: u32, outsz: usize, off: u32) {
@@ -286,9 +296,9 @@ mod imp {
                         if t.InstanceName == r.InstanceName {
                             let mut line = String::from("  thresholds:");
                             for i in 0..30 {
-                                let o = 2 + i * 10;
-                                if o + 10 <= t.VendorSpecific.len() && t.VendorSpecific[o] != 0 {
-                                    line.push_str(&format!(" {}:{}", t.VendorSpecific[o], t.VendorSpecific[o + 3]));
+                                let o = 2 + i * 12;
+                                if o + 12 <= t.VendorSpecific.len() && t.VendorSpecific[o] != 0 {
+                                    line.push_str(&format!(" {}:{}", t.VendorSpecific[o], t.VendorSpecific[o + 1]));
                                 }
                             }
                             println!("{line}");

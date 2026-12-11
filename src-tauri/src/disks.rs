@@ -50,6 +50,22 @@ pub struct VolumeMeta {
 
 static WMI_CACHE: Mutex<Option<(Instant, HashMap<String, VolumeMeta>)>> = Mutex::new(None);
 
+// Сетевые тома, перечисленные КЛИЕНТОМ в пользовательской сессии.
+// Служба работает под LocalSystem (сессия 0) и не видит `net use` пользователя —
+// клиент передаёт их по IPC, а enumerate() добавляет к своему списку.
+static CLIENT_DISKS: Mutex<Vec<RealDisk>> = Mutex::new(Vec::new());
+
+/// Принять диски и устройства из клиентского процесса. Локальные тома
+/// игнорируются: их надёжнее перечислять в службе (она видит все физические
+/// диски). Сетевые `net use` и MTP-устройства доступны только в сессии пользователя.
+pub fn set_client_disks(list: Vec<RealDisk>) {
+    let remote: Vec<RealDisk> = list
+        .into_iter()
+        .filter(|d| d.kind == "network" || d.kind == "portable")
+        .collect();
+    *CLIENT_DISKS.lock().unwrap_or_else(|p| p.into_inner()) = remote;
+}
+
 fn wmi_volume_meta() -> HashMap<String, VolumeMeta> {
     if let Some((t, m)) = &*WMI_CACHE.lock().unwrap() {
         if t.elapsed().as_secs() < 30 {
@@ -253,11 +269,14 @@ pub fn enumerate() -> Vec<RealDisk> {
             )
         };
         let latency = t0.elapsed().as_secs_f64() * 1000.0;
-        if !ok.is_ok() || total == 0 {
-            continue;
+        let reachable = ok.is_ok() && total > 0;
+        let mut total = total as i64;
+        let mut free = free as i64;
+        if !reachable {
+            // отключённый сетевой ресурс/недоступный том не выбрасываем из списка
+            total = 0;
+            free = 0;
         }
-        let total = total as i64;
-        let free = free as i64;
         let used = (total - free).max(0);
 
         let letter_upper = format!("{letter}:");
@@ -304,8 +323,8 @@ pub fn enumerate() -> Vec<RealDisk> {
         let temperature = if is_net { None } else { smart.temperature_c };
         let smart_supported = !is_net && smart.smart_supported;
 
-        let usage_pct = used as f64 * 100.0 / total as f64;
-        let health = if is_net {
+        let usage_pct = if total > 0 { used as f64 * 100.0 / total as f64 } else { 0.0 };
+        let health = if is_net || !reachable {
             "unknown".to_string()
         } else if temperature.unwrap_or(0) >= 75 || usage_pct >= 98.0 {
             "critical".to_string()
@@ -335,6 +354,12 @@ pub fn enumerate() -> Vec<RealDisk> {
             format!("{label} ({letter}:)")
         };
 
+        let name = if !reachable {
+            format!("{name} (недоступен)")
+        } else {
+            name
+        };
+
         out.push(RealDisk {
             id: code.clone(),
             code,
@@ -355,6 +380,15 @@ pub fn enumerate() -> Vec<RealDisk> {
             latency_ms: (latency * 10.0).round() / 10.0,
             drive_life: if is_net { None } else { smart.drive_life },
         });
+    }
+
+    // Служба не видит пользовательские `net use`: добавляем сетевые тома,
+    // которые передал клиент из своей сессии (по IPC).
+    let client = CLIENT_DISKS.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    for d in client {
+        if !out.iter().any(|x| x.id == d.id) {
+            out.push(d);
+        }
     }
     out
 }

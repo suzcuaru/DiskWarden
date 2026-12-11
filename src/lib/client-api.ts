@@ -33,7 +33,21 @@ export async function fetchJson<T = unknown>(url: string, init?: RequestInit): P
         return null;
       }
     }
-    return (await res.json()) as T;
+    // тело может быть пустым (204) — не падаем на разборе
+    const text = await res.text();
+    return (text ? JSON.parse(text) : {}) as T;
+  } catch {
+    return null;
+  }
+}
+
+/** То же, но строго по статусу: тело отдаётся только при res.ok, иначе null. */
+export async function fetchJsonOk<T = unknown>(url: string, init?: RequestInit): Promise<T | null> {
+  try {
+    const res = await fetch(url, init);
+    if (!res.ok) return null;
+    const text = await res.text();
+    return (text ? JSON.parse(text) : {}) as T;
   } catch {
     return null;
   }

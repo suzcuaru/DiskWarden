@@ -13,8 +13,8 @@ import { FormField } from "./ui-kit";
 // одинаковые чипы дней и свой 24-часовой пикер времени. id элементов
 // производятся от idPrefix, чтобы каждая форма сохраняла свои исходные id.
 
-/** Режим расписания: «каждые N часов» или «дни недели + точное время». */
-export type ScheduleMode = "interval" | "time";
+/** Режим запуска: «каждые N часов», «дни недели + точное время» или «при подключении». */
+export type ScheduleMode = "interval" | "time" | "onconnect";
 
 /** Значение блока расписания (все поля строковые/числовые — форма сама приводит типы). */
 export interface ScheduleValue {
@@ -46,18 +46,21 @@ export function SchedulePicker({
   onChange,
   intervalLabel,
   intervalHint,
+  allowOnConnect = false,
 }: {
   idPrefix: string;
   value: ScheduleValue;
   onChange: (v: ScheduleValue) => void;
   intervalLabel: string;
   intervalHint: string;
+  /** третья вкладка «При подключении» — только у правил архивации */
+  allowOnConnect?: boolean;
 }) {
   const p = idPrefix;
   return (
     <>
       {/* одно из двух: интервал ИЛИ дни недели + точное время */}
-      <FormField id={`${p}-schedule-kind`} label={t("Способ запуска")} hint={t("Либо повтор через интервал, либо дни недели и точное время — одно из двух")} hintId={`${p}-schedule-kind-hint`}>
+      <FormField id={`${p}-schedule-kind`} label={t("Способ запуска")} hint={allowOnConnect ? t("Интервал, точное время или запуск при подключении устройства") : t("Либо повтор через интервал, либо дни недели и точное время — одно из двух")} hintId={`${p}-schedule-kind-hint`}>
         <Segmented<ScheduleMode>
           id={`${p}-schedule-mode`}
           ariaLabel={t("Способ запуска")}
@@ -66,11 +69,12 @@ export function SchedulePicker({
           options={[
             { value: "interval", label: t("По интервалу") },
             { value: "time", label: t("По расписанию") },
+            ...(allowOnConnect ? [{ value: "onconnect" as const, label: t("При подключении") }] : []),
           ]}
         />
       </FormField>
 
-      {value.mode === "interval" ? (
+      {value.mode === "onconnect" ? null : value.mode === "interval" ? (
         <FormField id={`${p}-interval`} label={intervalLabel} hint={intervalHint} hintId={`${p}-interval-hint`} htmlFor={`${p}-interval-input`}>
           <Input id={`${p}-interval-input`} type="number" min={1} value={value.intervalHours} onChange={(e) => onChange({ ...value, intervalHours: e.target.value })} />
         </FormField>

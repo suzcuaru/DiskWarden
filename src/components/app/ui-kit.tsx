@@ -4,7 +4,7 @@ import { t, lazy } from "@/lib/i18n";
 
 import { createPortal } from "react-dom";
 import { useId, useMemo } from "react";
-import { Activity, Archive, Clock, Copy, Cog, Gauge, HardDrive, HardDriveDownload, MousePointerClick, Network, RefreshCw, Sparkles, Trash2, TriangleAlert } from "lucide-react";
+import { Activity, Archive, Clock, Copy, Cog, Gauge, HardDrive, HardDriveDownload, MousePointerClick, Network, RefreshCw, Smartphone, Sparkles, Trash2, TriangleAlert } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { CustomTooltip, InfoHint } from "./custom-tooltip";
 import type { DiskDTO, DiskKind, Health, HistoryPoint } from "@/lib/types";
@@ -56,21 +56,23 @@ export function RingGauge({ percent, size = 112, stroke = 11, className }: { per
 
 export function RingGaugeCenter({ percent, total, used, size = 112 }: { percent: number; total: string; used: string; size?: number }) {
   const tone = usageLevel(percent);
+  // внутри круга только процент: «занято/всего» не помещается по ширине,
+  // длинные числа вылезали за круг; подробности — строкой под кольцом
   return (
-    <RingProgress
-      fraction={percent / 100}
-      size={size}
-      stroke={11}
-      arcClassName={toneText[tone]}
-      testId="ring-gauge-center"
-      center={
-        <>
-          <span className={cn("text-lg font-bold leading-none tabular-nums", toneText[tone])}>{percent.toFixed(0)} % </span>
-          <span className="mt-1 text-[10px] leading-tight text-muted-foreground tabular-nums">{used}</span>
-          <span className="text-[10px] leading-tight text-muted-foreground/70 tabular-nums">{t("из")}{" "}{" "}{total}</span>
-        </>
-      }
-    />
+    <div className="flex shrink-0 flex-col items-center gap-1.5">
+      <RingProgress
+        fraction={percent / 100}
+        size={size}
+        stroke={11}
+        arcClassName={toneText[tone]}
+        testId="ring-gauge-center"
+        center={<span className={cn("text-lg font-bold leading-none tabular-nums", toneText[tone])}>{percent.toFixed(0)} %</span>}
+      />
+      <div className="max-w-full text-center text-[10px] leading-tight tabular-nums">
+        <span className="font-medium text-muted-foreground">{used}</span>{" "}
+        <span className="text-muted-foreground/70">{t("из")}{" "}{total}</span>
+      </div>
+    </div>
   );
 }
 
@@ -166,7 +168,7 @@ export function PageHeader({ id, actions, testId }: PageHeaderProps) {
         window.dispatchEvent(new Event("dw-dbl"));
       }}
     >
-      {actions && <div className="ml-auto flex shrink-0 flex-wrap items-center gap-2">{actions}</div>}
+      {actions && <div className="ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-1.5 sm:gap-2">{actions}</div>}
     </div>
   );
   return bar ? createPortal(content, bar) : content;
@@ -482,14 +484,15 @@ export function alertOutline(level: AlertLevel): string {
 
 export function KindBadge({ kind, protocol, className }: { kind: DiskKind; protocol?: string | null; className?: string }) {
   const isNet = kind === "network";
+  const isPortable = kind === "portable";
   return (
     <Badge
-      variant={isNet ? "teal" : "neutral"}
+      variant={isNet ? "teal" : isPortable ? "accent" : "neutral"}
       className={className}
       testId={`kind-badge-${kind}`}
-      icon={isNet ? <Network className="h-3 w-3" /> : <HardDrive className="h-3 w-3" />}
+      icon={isNet ? <Network className="h-3 w-3" /> : isPortable ? <Smartphone className="h-3 w-3" /> : <HardDrive className="h-3 w-3" />}
     >
-      {isNet ? t("Сеть · {v1}", { v1: (protocol ?? "SMB") }) : t("Локальный")}
+      {isNet ? t("Сеть · {v1}", { v1: (protocol ?? "SMB") }) : isPortable ? t("Устройство · MTP") : t("Локальный")}
     </Badge>
   );
 }

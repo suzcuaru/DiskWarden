@@ -125,6 +125,9 @@ pub fn open() -> Connection {
             message TEXT NOT NULL, details TEXT, createdAt INTEGER NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_log_created ON EventLog(createdAt);
+        CREATE TABLE IF NOT EXISTS IgnoredFile (
+            path TEXT PRIMARY KEY, createdAt INTEGER NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS AppSetting (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         "#,
     )
@@ -149,6 +152,10 @@ pub fn open() -> Connection {
         // то же расписание у правил архивации (2.6.0)
         "ALTER TABLE ArchiveRule ADD COLUMN scheduleDays TEXT NOT NULL DEFAULT '[]'",
         "ALTER TABLE ArchiveRule ADD COLUMN scheduleTime TEXT",
+        // правила архивации: запуск при подключении устройства и судьба оригиналов
+        "ALTER TABLE ArchiveRule ADD COLUMN triggerType TEXT NOT NULL DEFAULT 'schedule'",
+        "ALTER TABLE ArchiveRule ADD COLUMN deviceKey TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE ArchiveRule ADD COLUMN originalAction TEXT NOT NULL DEFAULT 'move'",
     ] {
         let _ = conn.execute(stmt, []);
     }

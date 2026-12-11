@@ -72,7 +72,7 @@ pub struct DiskDetailsDTO {
     pub history: Vec<HistoryPoint>,
 }
 
-#[derive(Clone, Serialize, Debug)]
+#[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct SettingsDTO {
     pub autostart: bool,
     pub startMinimized: bool,
@@ -196,6 +196,12 @@ pub struct ArchiveRuleDTO {
     /// (None — интервальный режим «каждые intervalHours часов»)
     pub scheduleDays: Vec<i64>,
     pub scheduleTime: Option<String>,
+    /// "schedule" — по расписанию; "onconnect" — при подключении устройства
+    pub triggerType: String,
+    /// идентификатор устройства (disk.id) для triggerType="onconnect"; пусто — любое съёмное
+    pub deviceKey: String,
+    /// "move" — переместить; "keep" — скопировать, оставить оригинал; "delete" — скопировать и удалить
+    pub originalAction: String,
 }
 
 #[derive(Clone, Serialize)]
@@ -297,7 +303,9 @@ pub struct IndexSearchDTO {
 }
 
 // ── внутреннее представление реального диска (живое перечисление) ──
-#[derive(Clone)]
+// Serialize/Deserialize нужны для передачи сетевых томов от клиента службе:
+// служба (LocalSystem) не видит net use из пользовательской сессии.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct RealDisk {
     pub id: String,
     pub code: String,

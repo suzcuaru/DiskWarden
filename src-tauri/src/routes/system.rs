@@ -1,0 +1,248 @@
+// Настройки, локали, утилиты ОС: выбор папки, самообновление, внешние ссылки,
+// управление окном и завершение приложения.
+
+use crate::db;
+use axum::extract::{Path, State};
+use axum::http::{header, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::{Extension, Json};
+use serde_json::{json, Value};
+
+#[cfg(feature = "gui")]
+use tauri::Manager;
+
+use super::dto::settings_dto;
+use super::{Access, bad, err, not_found, SharedState};
+// ───────────────────────── /api/settings ─────────────────────────
+
+pub(crate) async fn api_settings_get(State(st): State<SharedState>, Extension(access): Extension<Access>) -> Response {
+    Json(settings_dto(&st, access == Access::Full)).into_response()
+}
+
+pub(crate) async fn api_settings_put(State(st): State<SharedState>, body: Option<Json<Value>>) -> Response {
+    let Json(body) = body.unwrap_or(Json(json!({})));
+    let mut conn = st.db.0.lock().unwrap_or_else(|p| p.into_inner());
+    let b = |k: &str| body.get(k).and_then(|v| v.as_bool());
+    let n = |k: &str| body.get(k).and_then(|v| v.as_f64());
+    // Настройка autostart хранится здесь; саму задачу планировщика создаёт
+    // КЛИЕНТ (autostart.rs при старте и из меню трея) — она живёт в сессии
+    // пользователя и ведёт на его exe. Служба (LocalSystem) задачу не создаёт.
+    if let Some(v) = b("autostart") {
+        db::set_setting(&conn, "autostart", &v.to_string());
+    }
+    if let Some(v) = b("startMinimized") { db::set_setting(&conn, "startMinimized", &v.to_string()); }
+    if let Some(v) = b("confirmCleanup") { db::set_setting(&conn, "confirmCleanup", &v.to_string()); }
+    if let Some(v) = b("rulesPaused") { db::set_setting(&conn, "rulesPaused", &v.to_string()); }
+    if let Some(v) = b("watchNetworkChanges") { db::set_setting(&conn, "watchNetworkChanges", &v.to_string()); }
+    if let Some(v) = b("notifyProblems") { db::set_setting(&conn, "notifyProblems", &v.to_string()); }
+    if let Some(v) = b("notifyFreeSpace") { db::set_setting(&conn, "notifyFreeSpace", &v.to_string()); }
+    if let Some(v) = n("logRetentionDays") { db::set_setting(&conn, "logRetentionDays", &v.round().clamp(1.0, 365.0).to_string()); }
+    if let Some(v) = n("historyIntervalMin") { db::set_setting(&conn, "historyIntervalMin", &v.round().clamp(2.0, 60.0).to_string()); }
+    // периоды опроса метрик: сохраняем и сразу применяем к фоновым потокам
+    if let Some(v) = n("pollActivitySec") {
+        let v = v.round().clamp(5.0, 120.0) as u64;
+        db::set_setting(&conn, "pollActivitySec", &v.to_string());
+        crate::activity::set_interval(v);
+    }
+    if let Some(v) = n("pollTempSec") {
+        let v = v.round().clamp(5.0, 600.0) as u64;
+        db::set_setting(&conn, "pollTempSec", &v.to_string());
+        crate::set_poll_ttl(v);
+    }
+    if let Some(v) = n("pollStateSec") { db::set_setting(&conn, "pollStateSec", &v.round().clamp(5.0, 120.0).to_string()); }
+    if let Some(v) = b("detectRemovable") {
+        db::set_setting(&conn, "detectRemovable", &v.to_string());
+        crate::disks::set_detect_removable(v);
+    }
+    if let Some(v) = body.get("theme").and_then(|v| v.as_str()) { db::set_setting(&conn, "theme", v); }
+    if let Some(v) = n("textSizeDelta") { db::set_setting(&conn, "textSizeDelta", &v.round().clamp(-5.0, 5.0).to_string()); }
+    for k in ["trayItemOpen", "trayItemQuick", "trayItemPause", "trayItemLogs", "trayItemSettings", "trayItemExit"] {
+        if let Some(v) = b(k) { db::set_setting(&conn, k, &v.to_string()); }
+    }
+    if let Some(v) = body.get("trayHoverInfo").and_then(|v| v.as_str()) { db::set_setting(&conn, "trayHoverInfo", v); }
+    if let Some(v) = body.get("language").and_then(|v| v.as_str()) {
+        db::set_setting(&conn, "language", if v.is_empty() { "system" } else { v });
+    }
+    if let Some(v) = b("lanAccess") { db::set_setting(&conn, "lanAccess", &v.to_string()); }
+    if let Some(v) = n("webPort") { db::set_setting(&conn, "webPort", &v.round().clamp(1024.0, 65535.0).to_string()); }
+    if let Some(v) = b("apiEnabled") { db::set_setting(&conn, "apiEnabled", &v.to_string()); }
+    if let Some(v) = body.get("webPassword").and_then(|v| v.as_str()) {
+        // смена пароля завершает все открытые сеансы
+        st.sessions.clear();
+        if v.is_empty() {
+            db::set_setting(&conn, "webPasswordHash", "");
+        } else if v.chars().count() < 4 {
+            drop(conn);
+            return bad("Пароль должен быть не короче 4 символов");
+        } else {
+            db::set_setting(&conn, "webPasswordHash", &crate::webaccess::hash_password(v));
+        }
+    }
+    let lan = db::get_settings(&conn).lanAccess;
+    drop(conn);
+    // доступ из сети открывает порт в брандмауэре
+    if let Ok(exe) = std::env::current_exe() {
+        let port = st.port.load(std::sync::atomic::Ordering::SeqCst);
+        let _ = crate::webaccess::set_firewall_rule(&exe, port, lan);
+    }
+    Json(settings_dto(&st, true)).into_response()
+}
+/// Настройка языка и список доступных языков (встроенные + файлы из папки locales).
+pub(crate) async fn api_locales(State(st): State<SharedState>) -> Response {
+    let s = settings_dto(&st, true);
+    let locales: Vec<Value> = crate::webaccess::list_locales()
+        .into_iter()
+        .map(|(code, name, built_in)| json!({ "code": code, "name": name, "builtIn": built_in }))
+        .collect();
+    Json(json!({ "language": s.language, "locales": locales })).into_response()
+}
+
+/// Словарь пользовательского языка — содержимое файла.
+pub(crate) async fn api_locale_dict(Path(code): Path<String>) -> Response {
+    match crate::webaccess::read_locale(&code) {
+        Some(txt) => (
+            [(header::CONTENT_TYPE, header::HeaderValue::from_static("application/json; charset=utf-8"))],
+            txt,
+        )
+            .into_response(),
+        None => not_found("Язык не найден"),
+    }
+}
+/// Нативный диалог выбора папки (кнопка «Обзор» у полей пути правил/архива).
+/// Диалог блокирующий — выполняется в отдельном потоке, чтобы не замирал
+/// async-рантайм; запрос живёт, пока пользователь не выберет папку или не закроет окно.
+#[cfg(feature = "gui")]
+pub(crate) async fn api_pick_folder() -> Response {
+    let picked = tokio::task::spawn_blocking(|| rfd::FileDialog::new().pick_folder())
+        .await
+        .unwrap_or(None)
+        .map(|p| p.display().to_string());
+    Json(json!({ "path": picked })).into_response()
+}
+
+/// В сборке без интерфейса нативных диалогов нет.
+#[cfg(not(feature = "gui"))]
+pub(crate) async fn api_pick_folder() -> Response {
+    err("выбор папки недоступен в этом режиме", StatusCode::SERVICE_UNAVAILABLE)
+}
+
+/// Самообновление: скачать установщик из последнего GitHub-релиза и запустить
+/// его тихо. Установщик (NSIS-хуки) сам закроет программу, поставит новую
+/// версию и запустит её. Долгая операция — в отдельном потоке.
+pub(crate) async fn api_update_install() -> Response {
+    let result = tokio::task::spawn_blocking(|| crate::update::download_and_launch())
+        .await
+        .unwrap_or_else(|e| Err(format!("поток загрузки: {e}")));
+    match result {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => bad(&e),
+    }
+}
+
+/// Проверка обновлений: последний релиз GitHub против текущей версии ядра.
+/// Зеркала и кэш (авто-режим) — в update.rs. Сетевая операция — в отдельном потоке.
+pub(crate) async fn api_update_check() -> Response {
+    let info = tokio::task::spawn_blocking(|| crate::update::check_latest(false))
+        .await
+        .unwrap_or_else(|e| Err(format!("поток проверки: {e}")));
+    match info {
+        Ok(info) => Json(info).into_response(),
+        Err(e) => bad(&e),
+    }
+}
+
+/// Открыть внешнюю ссылку в браузере по умолчанию. Разрешены только адреса
+/// проекта на GitHub (кнопки «О программе»: репозиторий, релизы, звезда).
+pub(crate) async fn api_open_url(body: Option<Json<Value>>) -> Response {
+    let Json(body) = body.unwrap_or(Json(json!({})));
+    let url = body.get("url").and_then(|v| v.as_str()).unwrap_or_default().trim().to_string();
+    let allowed = url.starts_with("https://github.com/suzcuaru/DiskWarden") || url == "https://github.com/suzcuaru";
+    if !allowed {
+        return bad("Открывать разрешено только страницы проекта на GitHub");
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        // пустой заголовок окна после start — чтобы кавычки URL не съел parsing
+        if std::process::Command::new("cmd").args(["/C", "start", "", &url]).creation_flags(CREATE_NO_WINDOW).spawn().is_err() {
+            return bad("Не удалось открыть браузер");
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if std::process::Command::new("xdg-open").arg(&url).spawn().is_err() {
+            return bad("Не удалось открыть браузер");
+        }
+    }
+    Json(json!({ "ok": true })).into_response()
+}
+/// Показать главное окно (и открыть вкладку) — вызывается панелью трея.
+pub(crate) async fn api_app_open(State(st): State<SharedState>, body: Option<Json<Value>>) -> Response {
+    let get = |k: &str| body.as_ref().and_then(|b| b.get(k)).and_then(|v| v.as_str()).map(|s| s.to_string());
+    let section = get("section");
+    let disk = get("diskCode");
+    #[cfg(feature = "gui")]
+    if let Some(app) = &st.app {
+        crate::show_window_for(app, section.as_deref(), disk.as_deref());
+        return (StatusCode::NO_CONTENT).into_response();
+    }
+    #[cfg(not(feature = "gui"))]
+    let _ = (section, disk);
+    err("приложение недоступно", StatusCode::SERVICE_UNAVAILABLE)
+}
+/// Управление главным окном из шапки (она же строка заголовка):
+/// {"action": "minimize" | "maximize" | "close" | "drag"}.
+#[cfg(feature = "gui")]
+pub(crate) async fn api_app_window(State(st): State<SharedState>, body: Option<Json<Value>>) -> Response {
+    let action = body.as_ref().and_then(|b| b.get("action")).and_then(|v| v.as_str()).unwrap_or("");
+    let Some(app) = &st.app else { return err("приложение недоступно", StatusCode::SERVICE_UNAVAILABLE) };
+    let Some(w) = app.get_webview_window("main") else { return err("окно недоступно", StatusCode::NOT_FOUND) };
+    let r = match action {
+        "minimize" => w.minimize(),
+        "maximize" => {
+            if w.is_maximized().unwrap_or(false) { w.unmaximize() } else { w.maximize() }
+        }
+        "close" => w.close(),
+        "drag" => w.start_dragging(),
+        _ => return err("неизвестное действие", StatusCode::BAD_REQUEST),
+    };
+    match r {
+        Ok(()) => (StatusCode::NO_CONTENT).into_response(),
+        Err(e) => err(&e.to_string(), StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+/// В сборке без интерфейса окна нет.
+#[cfg(not(feature = "gui"))]
+pub(crate) async fn api_app_window(State(st): State<SharedState>, body: Option<Json<Value>>) -> Response {
+    let _ = (st, body);
+    err("окна нет в этом режиме", StatusCode::SERVICE_UNAVAILABLE)
+}
+
+/// Завершить работу приложения.
+pub(crate) async fn api_app_exit(State(st): State<SharedState>) -> Response {
+    #[cfg(feature = "gui")]
+    if let Some(app) = &st.app {
+        crate::EXITING.store(true, std::sync::atomic::Ordering::SeqCst);
+        app.exit(0);
+        return (StatusCode::NO_CONTENT).into_response();
+    }
+    err("приложение недоступно", StatusCode::SERVICE_UNAVAILABLE)
+}
+
+/// Скрыть всплывающее окно трея: {"window": "hover" | "panel"}.
+pub(crate) async fn api_tray_hide(State(st): State<SharedState>, body: Option<Json<Value>>) -> Response {
+    #[cfg(all(windows, feature = "gui"))]
+    if let Some(app) = &st.app {
+        match body.as_ref().and_then(|b| b.get("window")).and_then(|v| v.as_str()) {
+            _ => crate::tray_panel::hide_panel(app),
+        }
+    }
+    #[cfg(not(all(windows, feature = "gui")))]
+    let _ = (st, body);
+    (StatusCode::NO_CONTENT).into_response()
+}
+pub(crate) async fn api_root() -> Response {
+    Json(json!({ "message": "Hello, world!" })).into_response()
+}

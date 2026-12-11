@@ -361,26 +361,30 @@ export function SpaceAnalyzerDialog({ disk, open, onOpenChange }: { disk: DiskDT
         }
       >
         {scanning && (
-          <div className="flex flex-col items-center gap-3 py-10" data-testid="space-scan-progress">
-            <Spinner className="h-6 w-6 text-info" />
-            <div className="text-sm font-medium">{t("Анализируем структуру диска…")}</div>
+          <div className="flex flex-col items-center gap-2.5 py-6" data-testid="space-scan-progress">
+            <div className="flex items-center gap-2">
+              <Spinner className="h-5 w-5 text-info" />
+              <div className="text-sm font-medium">{t("Анализируем структуру диска…")}</div>
+            </div>
             {/* прогресс по байтам относительно занятого объёма тома */}
-            <div className="w-full max-w-sm space-y-1.5" id="space-scan-progressbar">
-              <ProgressBar value={prog?.percent ?? 0} tone="info" ariaLabel={t("Прогресс анализа")} testId="space-scan-bar" />
-              <div className="flex items-center justify-between text-[11px] text-muted-foreground tabular-nums">
-                <span data-testid="space-scan-percent">{Math.round(prog?.percent ?? 0)}%</span>
-                <span>
+            <div className="w-full max-w-md space-y-2 rounded-lg border border-border bg-muted/20 px-4 py-3" id="space-scan-progressbar">
+              <div className="flex items-baseline justify-between gap-2">
+                <span className="text-2xl font-bold tabular-nums text-info" data-testid="space-scan-percent">{Math.round(prog?.percent ?? 0)}%</span>
+                <span className="text-[11px] text-muted-foreground tabular-nums">
                   {(prog?.files ?? 0).toLocaleString(numberLocale)}{" "}{plural(prog?.files ?? 0, "файл", "файла", "файлов")}{" "}·{" "}{fmtBytes(prog?.bytes ?? 0)}
                 </span>
               </div>
+              <ProgressBar value={prog?.percent ?? 0} tone="info" size="h-1.5" ariaLabel={t("Прогресс анализа")} testId="space-scan-bar" />
               <div className="truncate text-center font-mono text-[10px] text-muted-foreground/70" title={prog?.path}>
                 {prog?.path || disk.target}
               </div>
             </div>
-            <Button id="btn-space-scan-cancel" variant="outline" size="sm" className="gap-1.5" onClick={() => void cancelScan()}>
-              <Square className="h-3 w-3" />
-              {t("Отменить")}</Button>
-            <div className="text-[11px] text-muted-foreground">{t("Обход всех папок тома — как индексация, может занять до минуты.")}</div>
+            <div className="flex flex-wrap items-center justify-center gap-3">
+              <Button id="btn-space-scan-cancel" variant="outline" size="sm" className="gap-1.5" onClick={() => void cancelScan()}>
+                <Square className="h-3 w-3" />
+                {t("Отменить")}</Button>
+              <div className="text-[11px] text-muted-foreground">{t("Обход всех папок тома — как индексация, может занять до минуты.")}</div>
+            </div>
           </div>
         )}
         {!scanning && err && (
@@ -408,7 +412,7 @@ export function SpaceAnalyzerDialog({ disk, open, onOpenChange }: { disk: DiskDT
                     {sortTh("n", t("Папка / файл"))}
                     {sortTh("f", t("Файлов"), "w-20 text-right")}
                     {sortTh("s", t("Размер"), "w-24 text-right")}
-                    <Th className="w-28">{t("Доля")}</Th>
+                    <Th className="w-32">{t("Доля")}</Th>
                     <Th className="w-8" />
                   </tr>
                 </thead>
@@ -462,7 +466,14 @@ export function SpaceAnalyzerDialog({ disk, open, onOpenChange }: { disk: DiskDT
                         <td className="px-2 py-1.5 text-right font-mono text-[11px] text-muted-foreground tabular-nums">{row.f.toLocaleString(numberLocale)}</td>
                         <td className="px-2 py-1.5 text-right font-mono text-[11px] font-medium tabular-nums">{fmtBytes(row.s, 1)}</td>
                         <td className="px-3 py-1.5">
-                          <ProgressBar size="h-1" value={pct} fillClassName="bg-info/70" ariaLabel={`${row.name}: ${pct.toFixed(1)}%`} />
+                          <div className="flex items-center gap-2">
+                            <div className="flex w-16 shrink-0 items-center">
+                              <ProgressBar size="h-1.5" value={pct} fillClassName="bg-info/70" ariaLabel={`${row.name}: ${pct.toFixed(1)}%`} />
+                            </div>
+                            <span className="w-12 shrink-0 text-right text-[10px] font-medium text-muted-foreground tabular-nums">
+                              {pct > 0 && pct < 0.1 ? "<0,1 %" : `${pct.toLocaleString(numberLocale, { maximumFractionDigits: 1 })} %`}
+                            </span>
+                          </div>
                         </td>
                         <td />
                       </tr>

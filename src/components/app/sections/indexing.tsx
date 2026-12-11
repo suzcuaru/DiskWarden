@@ -9,7 +9,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
 import { fmtAgo, fmtBytes, fmtDurationSec } from "@/lib/format";
-import { fetchJson } from "@/lib/client-api";
+import { fetchJson, fetchJsonOk } from "@/lib/client-api";
 import { CustomSelect } from "../custom-select";
 import { useReadOnly } from "@/components/app/access";
 import { Badge, DataTable, Th, EmptyState, LoadingRows, PageHeader, Panel, Segmented, Spinner, StatTile, SwitchRow } from "../ui-kit";
@@ -65,7 +65,7 @@ export function IndexSection({ refresh }: IndexSectionProps) {
   const toggle = async (row: IndexDTO, patch: { enabled?: boolean; watchChanges?: boolean }) => {
     setTogglingId(row.diskId);
     try {
-      await fetch(`/api/index/${row.diskId}`, {
+      await fetchJson(`/api/index/${row.diskId}`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(patch),
@@ -265,12 +265,9 @@ function FileSearch({ rows }: { rows: IndexDTO[] | null }) {
   useEffect(() => {
     if (debounced.length < 2) return;
     let cancelled = false;
-    fetch(`/api/index/search?q=${encodeURIComponent(debounced)}${diskId ? `&diskId=${diskId}` : ""}`)
-      .then((r) => (r.ok ? r.json() : Promise.reject(new Error("bad status"))))
-      .then((d: IndexSearchDTO) => {
-        if (!cancelled) setData({ dto: d, disk: diskId });
-      })
-      .catch(() => {});
+    fetchJsonOk<IndexSearchDTO>(`/api/index/search?q=${encodeURIComponent(debounced)}${diskId ? `&diskId=${diskId}` : ""}`).then((d) => {
+      if (!cancelled && d) setData({ dto: d, disk: diskId });
+    });
     return () => {
       cancelled = true;
     };

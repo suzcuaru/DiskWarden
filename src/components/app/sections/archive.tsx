@@ -29,8 +29,12 @@ interface ArchiveDraft {
   scheduleDays: number[];
   /** «ЧЧ:ММ» или "" — по интервалу */
   scheduleTime: string;
-  /** способ запуска: интервал ИЛИ дни+время — взаимоисключающие */
+  /** способ запуска: интервал, дни+время или подключение устройства */
   scheduleMode: ScheduleMode;
+  /** disk.id устройства для запуска «при подключении»; пусто — любое съёмное */
+  deviceKey: string;
+  /** что делать с исходниками: переместить / оставить / удалить после копирования */
+  originalAction: "move" | "keep" | "delete";
   enabled: boolean;
 }
 
@@ -44,6 +48,8 @@ const emptyDraft: ArchiveDraft = {
   scheduleDays: [],
   scheduleTime: "",
   scheduleMode: "interval",
+  deviceKey: "",
+  originalAction: "move",
   enabled: true,
 };
 
@@ -72,6 +78,9 @@ export function ArchiveSection({ state, refresh }: ArchiveSectionProps) {
 
   const [runResult, setRunResult] = useState<{ ruleName: string; result: ArchiveRunResultDTO } | null>(null);
 
+  // флешки и MTP-устройства — кандидаты для триггера «при подключении»
+  const connectDevices = state.disks.filter((d) => d.kind === "portable" || d.driveType === "removable");
+
   const loadRules = useCallback(async () => {
     const data = await fetchJson<ArchiveRuleDTO[]>("/api/archive-rules");
     if (data) setRules(data);
@@ -98,15 +107,17 @@ export function ArchiveSection({ state, refresh }: ArchiveSectionProps) {
       intervalHours: String(r.intervalHours),
       scheduleDays: r.scheduleDays ?? [],
       scheduleTime: r.scheduleTime ?? "",
-      scheduleMode: (r.scheduleTime ?? "") !== "" ? "time" : "interval",
+      scheduleMode: r.triggerType === "onconnect" ? "onconnect" : (r.scheduleTime ?? "") !== "" ? "time" : "interval",
+      deviceKey: r.deviceKey ?? "",
+      originalAction: r.originalAction ?? "move",
       enabled: r.enabled,
     });
     setDialogOpen(true);
   };
 
   const save = async () => {
-    if (!draft.name.trim() || !draft.sourcePath.trim() || !draft.targetPath.trim()) {
-      toast({ title: t("Заполните название, источник и приёмник"), variant: "destructive" });
+    if (!draft.name.trim() || !draft.targetPath.trim() || (draft.scheduleMode !== "onconnect" && !draft.sourcePath.trim())) {
+      toast({ title: t("Заполните название, приёмник и источник (кроме запуска при подключении)"), variant: "destructive" });
       return;
     }
     setSaving(true);
@@ -120,6 +131,9 @@ export function ArchiveSection({ state, refresh }: ArchiveSectionProps) {
         intervalHours: Number(draft.intervalHours) || 24,
         scheduleDays: draft.scheduleMode === "time" ? draft.scheduleDays : [],
         scheduleTime: draft.scheduleMode === "time" ? draft.scheduleTime : "",
+        triggerType: draft.scheduleMode === "onconnect" ? "onconnect" : "schedule",
+        deviceKey: draft.scheduleMode === "onconnect" ? draft.deviceKey : "",
+        originalAction: draft.originalAction,
         enabled: draft.enabled,
       };
       const res = await fetchJson<{ ok?: boolean; error?: string }>(editing ? `/api/archive-rules/${editing.id}` : "/api/archive-rules", {
@@ -155,7 +169,7 @@ export function ArchiveSection({ state, refresh }: ArchiveSectionProps) {
   };
 
   const toggleRule = async (r: ArchiveRuleDTO) => {
-    await fetch(`/api/archive-rules/${r.id}`, {
+    await fetchJson(`/api/archive-rules/${r.id}`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ enabled: !r.enabled }),
@@ -165,7 +179,7 @@ export function ArchiveSection({ state, refresh }: ArchiveSectionProps) {
 
   const doDelete = async () => {
     if (!deleteTarget) return;
-    await fetch(`/api/archive-rules/${deleteTarget.id}`, { method: "DELETE" });
+    await fetchJson(`/api/archive-rules/${deleteTarget.id}`, { method: "DELETE" });
     setDeleteTarget(null);
     toast({ title: t("Правило архивации удалено"), description: `«${deleteTarget.name}»` });
     await loadRules();
@@ -257,9 +271,14 @@ export function ArchiveSection({ state, refresh }: ArchiveSectionProps) {
                     {t("по")}{" "}{r.dateSource === "created" ? t("дате создания") : t("дате перемещения")}
                   </Badge>
                   <Badge variant="neutral">
-                    {(r.scheduleTime ?? "") !== ""
-                      ? [t("ежедневно в {v1}", { v1: (r.scheduleTime ?? "") }), daysLabel(r.scheduleDays)].filter(Boolean).join(" · ")
-                      : t("каждые {v1} ч", { v1: (r.intervalHours) })}
+                    {r.triggerType === "onconnect"
+                      ? t("при подключении {v1}", { v1: (r.deviceKey ? connectDevices.find((d) => d.id === r.deviceKey)?.name ?? r.deviceKey : t("устройства")) })
+                      : (r.scheduleTime ?? "") !== ""
+                        ? [t("ежедневно в {v1}", { v1: (r.scheduleTime ?? "") }), daysLabel(r.scheduleDays)].filter(Boolean).join(" · ")
+                        : t("каждые {v1} ч", { v1: (r.intervalHours) })}
+                  </Badge>
+                  <Badge variant="neutral">
+                    {r.originalAction === "keep" ? t("копировать, оставить оригинал") : r.originalAction === "delete" ? t("копировать, удалить оригинал") : t("перемещать")}
                   </Badge>
                 </div>
                 <div className="text-[11px] text-muted-foreground" id={`archive-status-${r.id}`}>
@@ -473,7 +492,7 @@ export function ArchiveSection({ state, refresh }: ArchiveSectionProps) {
         testId="archive-dialog"
         closeId="btn-archive-dialog-close"
         title={editing ? t("Редактирование правила архивации") : t("Новое правило архивации")}
-        description={t("Файлы перемещаются (не копируются) и раскладываются по датам")}
+        description={draft.originalAction === "keep" ? t("Файлы копируются в архив и раскладываются по датам; оригиналы остаются") : t("Файлы раскладываются в архиве по датам; оригинал может быть перемещён или удалён")}
         size="md"
         busy={saving}
         footer={
@@ -490,10 +509,10 @@ export function ArchiveSection({ state, refresh }: ArchiveSectionProps) {
           <FormField label={t("Название")} hint={t("Как будет называться правило в списке")} hintId="archive-name-hint" htmlFor="archive-name-input">
             <Input id="archive-name-input" value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} placeholder={t("Архив загрузок → NAS")} />
           </FormField>
-          <FormField label={t("Источник")} hint={t("Папка, из которой перемещаются файлы")} hintId="archive-source-hint" htmlFor="archive-source-input">
+          <FormField label={t("Источник")} hint={draft.scheduleMode === "onconnect" ? t("Папка на устройстве; пусто — вся память телефона или корень флешки") : t("Папка, из которой перемещаются файлы")} hintId="archive-source-hint" htmlFor="archive-source-input">
             <div className="flex items-center gap-2">
-              <Input id="archive-source-input" value={draft.sourcePath} onChange={(e) => setDraft({ ...draft, sourcePath: e.target.value })} placeholder="\\NAS-HOME\Media\Downloads" className="font-mono text-xs" />
-              <Button id="archive-source-browse" variant="outline" size="icon" disabled={pickingField !== null} title={t("Выбрать папку в проводнике")} aria-label={t("Выбрать папку")} onClick={async () => { setPickingField("source"); try { const picked = await pickFolder(); if (picked) setDraft((d) => ({ ...d, sourcePath: picked })); } finally { setPickingField(null); } }}>
+              <Input id="archive-source-input" value={draft.sourcePath} onChange={(e) => setDraft({ ...draft, sourcePath: e.target.value })} placeholder={draft.scheduleMode === "onconnect" ? t("DCIM/Camera") : "\\NAS-HOME\\Media\\Downloads"} className="font-mono text-xs" />
+              <Button id="archive-source-browse" variant="outline" size="icon" disabled={pickingField !== null || draft.scheduleMode === "onconnect"} title={t("Выбрать папку в проводнике")} aria-label={t("Выбрать папку")} onClick={async () => { setPickingField("source"); try { const picked = await pickFolder(); if (picked) setDraft((d) => ({ ...d, sourcePath: picked })); } finally { setPickingField(null); } }}>
                 {pickingField === "source" ? <Spinner className="h-4 w-4" /> : <FolderOpen className="h-4 w-4" />}
               </Button>
             </div>
@@ -521,13 +540,41 @@ export function ArchiveSection({ state, refresh }: ArchiveSectionProps) {
               ariaLabel={t("Основание даты")}
             />
           </FormField>
+          <FormField label={t("Что делать с оригиналами")} hint={t("После копирования файла в архив") } hintId="archive-original-hint">
+            <CustomSelect
+              id="archive-original-select"
+              value={draft.originalAction}
+              onChange={(v) => setDraft({ ...draft, originalAction: v as "move" | "keep" | "delete" })}
+              options={[
+                { value: "move", label: t("Перемещать в архив"), hint: t("оригинал исчезает с источника") },
+                { value: "keep", label: t("Оставлять оригиналы"), hint: t("в архив копия, источник не трогается") },
+                { value: "delete", label: t("Удалять после копирования"), hint: t("сначала копия, потом удаление") },
+              ]}
+              ariaLabel={t("Действие с оригиналами")}
+            />
+          </FormField>
           <SchedulePicker
             idPrefix="archive"
             value={{ intervalHours: draft.intervalHours, scheduleDays: draft.scheduleDays, scheduleTime: draft.scheduleTime, mode: draft.scheduleMode }}
             onChange={(v) => setDraft({ ...draft, intervalHours: v.intervalHours, scheduleDays: v.scheduleDays, scheduleTime: v.scheduleTime, scheduleMode: v.mode })}
             intervalLabel={t("Интервал проверки, ч")}
             intervalHint={t("Как часто правило проверяет папку-источник")}
+            allowOnConnect
           />
+          {draft.scheduleMode === "onconnect" && (
+            <FormField label={t("Устройство")} hint={t("Подключите флешку или телефон — правило сработает само; пусто — любое съёмное устройство")} hintId="archive-device-hint" htmlFor="archive-device-select">
+              <CustomSelect
+                id="archive-device-select"
+                value={draft.deviceKey}
+                onChange={(v) => setDraft({ ...draft, deviceKey: v })}
+                options={[
+                  { value: "", label: t("Любое съёмное устройство") },
+                  ...connectDevices.map((d) => ({ value: d.id, label: d.name })),
+                ]}
+                ariaLabel={t("Устройство для запуска")}
+              />
+            </FormField>
+          )}
           <SwitchRow id="archive-enabled" mutedLabel label={t("Правило включено")} checked={draft.enabled} onChange={(v) => setDraft({ ...draft, enabled: v })} />
         </div>
       </Dialog>

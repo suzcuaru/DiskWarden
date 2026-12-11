@@ -1,6 +1,6 @@
 [package]
 name = "diskwarden"
-version = "2.6.0"
+version = "2.7.0"
 description = "DiskWarden — менеджер дисков: реальные тома, SMART, очистка, индексация"
 authors = ["DiskWarden"]
 edition = "2021"
@@ -14,6 +14,8 @@ gui = ["dep:tauri", "dep:tauri-plugin-autostart", "dep:tauri-plugin-single-insta
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
+serde_json = "1"
+serde = { version = "1", features = ["derive"] }
 
 [dependencies]
 tauri = { version = "2", features = ["tray-icon", "image-png"], optional = true }
@@ -22,6 +24,8 @@ tauri-plugin-single-instance = { version = "2", optional = true }
 tauri-plugin-notification = { version = "2", optional = true }
 
 axum = "0.8"
+# ServiceExt::oneshot — вызов API-роутера напрямую из пайпа (без TCP)
+tower = { version = "0.5", features = ["util"] }
 tokio = { version = "1", features = ["full"] }
 tower-http = { version = "0.6", features = ["fs"] }
 
@@ -48,6 +52,7 @@ windows = { version = "0.58", features = [
     "Win32_Security_Cryptography",
     "Win32_Foundation",
     "Win32_System_IO",
+    "Win32_System_Console",
     "Win32_System_Ioctl",
     "Win32_NetworkManagement_WNet",
     "Win32_System_Services",
@@ -59,6 +64,8 @@ windows = { version = "0.58", features = [
     "Win32_System_Registry",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Graphics_Gdi",
 ] }
 wmi = "0.17"
 
@@ -68,11 +75,7 @@ lto = false
 opt-level = "s"
 strip = true
 
-# Служба LocalSystem (SMART через пайп) и UI — два бинарника из одного крейта
+# Один exe: без аргументов — тонкий клиент (GUI), с --service — служба.
 [[bin]]
 name = "diskwarden"
 path = "src/main.rs"
-
-[[bin]]
-name = "dw-service"
-path = "src/service_main.rs"

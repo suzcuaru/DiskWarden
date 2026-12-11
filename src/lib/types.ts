@@ -1,6 +1,6 @@
 // ─────────────────────────── DTO-типы API ───────────────────────────
 
-export type DiskKind = "local" | "network";
+export type DiskKind = "local" | "network" | "portable";
 export type Health = "healthy" | "warning" | "critical" | "unknown";
 
 export interface HistoryPoint {
@@ -206,6 +206,12 @@ export interface ArchiveRuleDTO {
   scheduleDays: number[];
   /** «ЧЧ:ММ» или null — интервальный режим «каждые intervalHours часов» */
   scheduleTime: string | null;
+  /** "schedule" — по расписанию; "onconnect" — при подключении устройства */
+  triggerType: "schedule" | "onconnect";
+  /** disk.id устройства для triggerType="onconnect"; пусто — любое съёмное */
+  deviceKey: string;
+  /** "move" — переместить; "keep" — оставить оригинал; "delete" — удалить после копирования */
+  originalAction: "move" | "keep" | "delete";
 }
 
 export interface JunkItem {

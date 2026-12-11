@@ -70,7 +70,7 @@ export function RingProgress({ fraction = 1, running, size = 140, stroke = 10, c
           />
         )}
       </svg>
-      {!running && center && (
+      {center && (
         <div className="absolute inset-0 flex flex-col items-center justify-center text-center">{center}</div>
       )}
     </div>

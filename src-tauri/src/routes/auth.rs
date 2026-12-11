@@ -1,0 +1,117 @@
+// Доступ и вход: уровень доступа запроса, сеансы по паролю, ключ API,
+// полный сброс данных.
+
+use crate::db;
+use axum::extract::{ConnectInfo, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::{Extension, Json};
+use serde_json::{json, Value};
+
+use super::dto::settings_dto;
+use super::{Access, err, SharedState};
+
+fn session_token(headers: &HeaderMap) -> Option<String> {
+    if let Some(v) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+        return v.strip_prefix("Bearer ").map(|t| t.trim().to_string());
+    }
+    let cookies = headers.get(header::COOKIE)?.to_str().ok()?;
+    cookies
+        .split(';')
+        .filter_map(|c| c.trim().split_once('='))
+        .find(|(k, _)| *k == crate::webaccess::SESSION_COOKIE)
+        .map(|(_, v)| v.to_string())
+}
+
+pub(crate) fn is_authenticated(st: &SharedState, headers: &HeaderMap) -> bool {
+    session_token(headers).is_some_and(|t| st.sessions.is_valid(&t))
+}
+
+/// Что доступно из сети без пароля: только чтение.
+pub(crate) fn is_public_read(method: &axum::http::Method, path: &str) -> bool {
+    if method != axum::http::Method::GET {
+        return false;
+    }
+    const EXACT: [&str; 10] = [
+        "/api/state", "/api/settings", "/api/rules", "/api/archive-rules", "/api/index", "/api/logs",
+        "/api/locales", "/api/access", "/api/index/search", "/api/junk/categories",
+    ];
+    let slashes = path.matches('/').count();
+    EXACT.contains(&path)
+        || (path.starts_with("/api/disks/") && slashes == 3 && !path.ends_with('/'))
+        || (path.starts_with("/api/locales/") && slashes == 3 && !path.ends_with('/'))
+}
+pub(crate) async fn api_access(
+    State(st): State<SharedState>,
+    Extension(access): Extension<Access>,
+    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
+) -> Response {
+    let s = settings_dto(&st, access == Access::Full);
+    Json(json!({
+        "access": if access == Access::Full { "full" } else { "readonly" },
+        "local": peer.ip().is_loopback(),
+        "lanUrls": s.lanUrls,
+        "port": s.webPortActual,
+        "lanAccess": s.lanAccess,
+    }))
+    .into_response()
+}
+
+/// Создать новый ключ API (старый перестаёт действовать).
+pub(crate) async fn api_access_apikey(State(st): State<SharedState>, Extension(access): Extension<Access>) -> Response {
+    if access != Access::Full {
+        return err("только просмотр", StatusCode::FORBIDDEN);
+    }
+    let key = crate::webaccess::new_api_key();
+    {
+        let conn = st.db.0.lock().unwrap_or_else(|p| p.into_inner());
+        db::set_setting(&conn, "apiKey", &key);
+    }
+    Json(json!({ "apiKey": key })).into_response()
+}
+/// Вход по паролю: сеанс сохраняется в cookie.
+pub(crate) async fn api_auth_login(State(st): State<SharedState>, body: Option<Json<Value>>) -> Response {
+    let Json(body) = body.unwrap_or(Json(json!({})));
+    let password = body.get("password").and_then(|v| v.as_str()).unwrap_or("");
+    let stored = {
+        let conn = st.db.0.lock().unwrap_or_else(|p| p.into_inner());
+        db::get_setting(&conn, "webPasswordHash").unwrap_or_default()
+    };
+    if stored.is_empty() {
+        return err("Пароль не задан — задайте его в настройках", StatusCode::FORBIDDEN);
+    }
+    if !crate::webaccess::verify_password(&stored, password) {
+        // пауза против подбора
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        return err("Неверный пароль", StatusCode::UNAUTHORIZED);
+    }
+    let token = crate::webaccess::random_hex(32);
+    st.sessions.insert(token.clone());
+    let cookie = format!("{}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000", crate::webaccess::SESSION_COOKIE);
+    let mut resp = StatusCode::NO_CONTENT.into_response();
+    if let Ok(v) = header::HeaderValue::from_str(&cookie) {
+        resp.headers_mut().insert(header::SET_COOKIE, v);
+    }
+    resp
+}
+
+/// Завершить сеанс полного доступа.
+pub(crate) async fn api_auth_logout(State(st): State<SharedState>, headers: HeaderMap) -> Response {
+    if let Some(t) = session_token(&headers) {
+        st.sessions.remove(&t);
+    }
+    let mut resp = StatusCode::NO_CONTENT.into_response();
+    if let Ok(v) = header::HeaderValue::from_str(&format!("{}=; Path=/; Max-Age=0", crate::webaccess::SESSION_COOKIE)) {
+        resp.headers_mut().insert(header::SET_COOKIE, v);
+    }
+    resp
+}
+pub(crate) async fn api_admin_reset(State(st): State<SharedState>) -> Response {
+    let mut conn = st.db.0.lock().unwrap_or_else(|p| p.into_inner());
+    for t in ["DiskHistory", "DiskIndex", "IndexedFile", "CleanupRule", "ArchiveRule", "EventLog", "AppSetting"] {
+        let _ = conn.execute(&format!("DELETE FROM {t}"), []);
+    }
+    db::set_setting(&conn, "engineStartedAt", &db::now_ms().to_string());
+    db::log_event(&conn, "system", "info", "Данные приложения сброшены — диски определяются заново с системы", None);
+    Json(json!({ "ok": true })).into_response()
+}

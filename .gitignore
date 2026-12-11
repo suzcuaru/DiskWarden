@@ -67,3 +67,9 @@ suzucaru.pfx
 /wmi-probe.txt
 /next-build.log
 /release-build.log
+/backup/
+/build-run.log
+# Языки установщика генерируются build.rs из src/locales/languages.json
+/src-tauri/nsis-languages/
+# личные скилы агента (перенесены из ZCode, в публичный репозиторий не идут)
+/.opencode/skills/

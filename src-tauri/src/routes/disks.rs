@@ -1,0 +1,153 @@
+// Состояние приложения (/api/state), детали диска, текущая активность тома.
+
+use crate::db;
+use crate::dto::*;
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use rusqlite::params;
+use serde_json::json;
+use std::collections::HashMap;
+
+use super::dto::{db_size_bytes, disk_dto, find_disk, hist_row, letter_of, sparkline_for};
+use super::{not_found, SharedState, VERSION};
+
+pub(crate) async fn api_state(State(st): State<SharedState>) -> Response {
+    let conn = st.db.0.lock().unwrap_or_else(|p| p.into_inner());
+    let disks = crate::disks::enumerate();
+
+    // фактический порт сервера (db хранит только желаемый)
+    let mut settings = db::get_settings(&conn);
+    settings.webPortActual = st.port.load(std::sync::atomic::Ordering::SeqCst) as i64;
+    let now = db::now_ms();
+
+    let dtos: Vec<DiskDTO> = disks.iter().map(|d| disk_dto(&conn, d, sparkline_for(&conn, &d.id))).collect();
+
+    let active_rules: i64 = conn
+        .query_row("SELECT COUNT(*) FROM CleanupRule WHERE enabled=1", [], |r| r.get(0))
+        .unwrap_or(0);
+    let today_start = {
+        let lt = chrono::Local::now();
+        lt.date_naive()
+            .and_hms_opt(0, 0, 0)
+            .map(|dt| dt.and_local_timezone(chrono::Local).unwrap().timestamp_millis())
+            .unwrap_or(now - 86_400_000)
+    };
+    let logs_today: i64 = conn
+        .query_row("SELECT COUNT(*) FROM EventLog WHERE createdAt>=?1", params![today_start], |r| r.get(0))
+        .unwrap_or(0);
+
+    // ближайший запуск по расписанию (с учётом дней недели и времени)
+    let mut next_run_at: Option<i64> = None;
+    let rules: Vec<(Option<i64>, Option<i64>, Option<String>, Option<String>)> = conn
+        .prepare("SELECT intervalHours, lastRunAt, scheduleDays, scheduleTime FROM CleanupRule WHERE enabled=1 AND triggerType='schedule'")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .flatten()
+        .collect();
+    for (interval, last, days_json, time_s) in rules {
+        let days: Vec<i64> = serde_json::from_str(&days_json.unwrap_or_default()).unwrap_or_default();
+        let t = match crate::engine::parse_hm(&time_s.unwrap_or_default()) {
+            Some((h, m)) => crate::engine::next_occurrence(now, h, m, &days),
+            None => interval
+                .map(|h| last.unwrap_or(0) + h * 3_600_000)
+                .map(|t| crate::engine::advance_to_allowed_day(t.max(now), &days)),
+        };
+        if let Some(t) = t {
+            next_run_at = Some(match next_run_at {
+                None => t,
+                Some(cur) => cur.min(t),
+            });
+        }
+    }
+
+    let indexed_files: i64 = conn
+        .query_row("SELECT COALESCE(SUM(filesCount),0) FROM DiskIndex WHERE enabled=1", [], |r| r.get(0))
+        .unwrap_or(0);
+    let engine_started_at: i64 = db::get_setting(&conn, "engineStartedAt")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(st.started_at);
+
+    let state = StateDTO {
+        version: VERSION.to_string(),
+        disks: dtos,
+        settings,
+        stats: EngineStats {
+            disks: disks.len() as i64,
+            localDisks: disks.iter().filter(|d| d.kind == "local").count() as i64,
+            networkDisks: disks.iter().filter(|d| d.kind == "network").count() as i64,
+            totalBytes: disks.iter().map(|d| d.total_bytes).sum(),
+            freeBytes: disks.iter().map(|d| d.free_bytes).sum(),
+            activeRules: active_rules,
+            logsToday: logs_today,
+            engineStartedAt: engine_started_at,
+            nextRunAt: next_run_at,
+            indexedFiles: indexed_files,
+            dbSizeBytes: db_size_bytes(),
+        },
+    };
+    Json(state).into_response()
+}
+// ───────────────────────── /api/disks/:id ─────────────────────────
+
+pub(crate) async fn api_disk_details(State(st): State<SharedState>, Path(id): Path<String>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let conn = st.db.0.lock().unwrap_or_else(|p| p.into_inner());
+    let disks = crate::disks::enumerate();
+    let Some(d) = find_disk(&disks, &id) else {
+        return not_found("Диск не найден");
+    };
+    let range = q.get("range").map(|s| s.as_str()).unwrap_or("day");
+    let range_ms: i64 = match range {
+        "week" => 7 * 24 * 3_600_000,
+        "month" => 30 * 24 * 3_600_000,
+        _ => 24 * 3_600_000,
+    };
+    let max_points: usize = if range == "day" { 288 } else { 400 };
+    let now = db::now_ms();
+    let hist: Vec<HistoryPoint> = conn
+        .prepare("SELECT recordedAt, usedBytes, tempC, lifeP, powerOnH, realloc, pending, uncorrect, tbw FROM DiskHistory WHERE diskId=?1 AND recordedAt>=?2 ORDER BY recordedAt ASC")
+        .unwrap()
+        .query_map(params![d.id, now - range_ms], hist_row)
+        .unwrap()
+        .flatten()
+        .collect();
+    let mut history: Vec<HistoryPoint> = Vec::new();
+    if hist.len() > max_points {
+        let step = (hist.len() + max_points - 1) / max_points;
+        let mut i = 0;
+        while i < hist.len() {
+            history.push(hist[i].clone());
+            i += step;
+        }
+        if let Some(last) = hist.last() {
+            if history.last().map(|p| p.t) != Some(last.t) {
+                history.push(last.clone());
+            }
+        }
+    } else {
+        history = hist;
+    }
+
+    let details = DiskDetailsDTO {
+        disk: disk_dto(&conn, d, sparkline_for(&conn, &d.id)),
+        smart: letter_of(&d.target)
+            .map(|l| crate::smart::smart_for(&l).attrs)
+            .unwrap_or_default(),
+        history,
+    };
+    Json(details).into_response()
+}
+/// Текущая скорость чтения/записи тома (живой график во вкладке диска).
+pub(crate) async fn api_disk_activity(Path(id): Path<String>) -> Response {
+    let d = crate::disks::enumerate().into_iter().find(|d| d.id == id);
+    let Some(d) = d else {
+        return not_found("Диск не найден");
+    };
+    if d.kind != "local" {
+        return (StatusCode::OK, Json(json!({ "points": [] }))).into_response();
+    }
+    let points = crate::activity::points_for(&d.code.to_uppercase());
+    (StatusCode::OK, Json(json!({ "points": points }))).into_response()
+}

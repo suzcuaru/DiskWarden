@@ -1,6 +1,6 @@
 "use client";
 
-import { t, numberLocale , lazy } from "@/lib/i18n";
+import { t, plural, numberLocale , lazy } from "@/lib/i18n";
 
 import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
 import { Braces, ChevronDown, FileDown, RefreshCw, ScrollText, Search, Trash2 } from "lucide-react";
@@ -11,11 +11,20 @@ import { cn } from "@/lib/utils";
 import { fmtBytes, fmtTime } from "@/lib/format";
 import { fetchJson } from "@/lib/client-api";
 import { CustomSelect, Segmented } from "../custom-select";
-import { CAT_META, CatBadge, ConfirmOverlay, DataTable, EmptyState, PageHeader, Panel, SevBadge, Spinner, Th } from "../ui-kit";
+import { CAT_META, ConfirmOverlay, DataTable, EmptyState, PageHeader, Panel, Spinner, Th } from "../ui-kit";
 import type { SelectOption } from "../custom-select";
 import type { LogDTO, StateDTO } from "@/lib/types";
 
 type LogRange = "today" | "week" | "month" | "all";
+
+/** Уровень показываем полоской слева у строки, а не отдельным столбцом —
+ *  таблица уже и не «прыгает» при смене периода. */
+const SEV_STRIPE: Record<string, string> = {
+  success: "var(--success)",
+  info: "var(--muted-foreground)",
+  warning: "var(--warning)",
+  error: "var(--destructive)",
+};
 
 // ─────────────── Подробности записи: JSON → человеческие строки ───────────────
 
@@ -42,13 +51,48 @@ interface DetailRow {
 
 function humanRow(key: string, v: unknown): DetailRow {
   switch (key) {
-    case "disks":
-      return { label: t("Диски"), value: Array.isArray(v) ? v.map((x) => `${String(x).toUpperCase()}:`).join(", ") : String(v) };
-    case "categories":
-      return {
-        label: t("Категории"),
-        value: Array.isArray(v) ? v.map((c) => JUNK_LABELS[String(c)] ?? String(c)).join(", ") : String(v),
-      };
+    case "disks": {
+      if (!Array.isArray(v)) return { label: t("Диски"), value: String(v) };
+      // новый формат разбивки: [{code, files, bytes, failed}]; старый: ["c","d"]
+      const objs = v.filter((x) => x && typeof x === "object");
+      if (objs.length) {
+        return {
+          label: t("Диски"),
+          value: objs
+            .map((o) => {
+              const d = o as { code?: string; files?: number; bytes?: number; failed?: number };
+              const parts = [fmtBytes(Number(d.bytes) || 0)];
+              const n = Number(d.files) || 0;
+              if (n > 0) parts.push(`${n.toLocaleString(numberLocale)} ${plural(n, "файл", "файла", "файлов")}`);
+              if (Number(d.failed) > 0) parts.push(t("не удалено {v1}", { v1: (Number(d.failed) || 0).toLocaleString(numberLocale) }));
+              return `${String(d.code ?? "?").toUpperCase()}: ${parts.join(" · ")}`;
+            })
+            .join(", "),
+        };
+      }
+      return { label: t("Диски"), value: v.map((x) => `${String(x).toUpperCase()}:`).join(", ") };
+    }
+    case "categories": {
+      if (Array.isArray(v)) {
+        const objs = v.filter((x) => x && typeof x === "object");
+        if (objs.length) {
+          return {
+            label: t("Категории"),
+            value: objs
+              .map((o) => {
+                const c = o as { id?: string; label?: string; bytes?: number };
+                const name = typeof c.label === "string" && c.label ? c.label : (JUNK_LABELS[String(c.id)] ?? String(c.id));
+                return `${name} — ${fmtBytes(Number(c.bytes) || 0)}`;
+              })
+              .join(", "),
+          };
+        }
+        return { label: t("Категории"), value: v.map((c) => JUNK_LABELS[String(c)] ?? String(c)).join(", ") };
+      }
+      return { label: t("Категории"), value: String(v) };
+    }
+    case "samples":
+      return { label: t("Примеры файлов"), value: Array.isArray(v) ? v.map(String).join(", ") : String(v) };
     case "freedBytes":
       return { label: t("Освобождено"), value: fmtBytes(Number(v) || 0) };
     case "movedBytes":
@@ -291,7 +335,6 @@ export function LogsSection({ state, refresh }: LogsSectionProps) {
               <tr>
                 <Th className="w-16">{t("Время")}</Th>
                 <Th className="w-28">{t("Категория")}</Th>
-                <Th className="w-24">{t("Уровень")}</Th>
                 <Th>{t("Событие")}</Th>
                 <Th className="w-8" />
               </tr>
@@ -307,14 +350,15 @@ export function LogsSection({ state, refresh }: LogsSectionProps) {
                       aria-expanded={expanded === log.id}
                       className={cn("cursor-pointer border-b border-border transition-colors hover:bg-accent/40", expanded === log.id && "bg-accent/30")}
                     >
-                      <td className="whitespace-nowrap px-3 py-2 font-mono text-[11px] text-muted-foreground tabular-nums">{fmtTime(log.createdAt)}</td>
-                      <td className="px-2 py-2">
-                        <span className="hidden sm:block">
-                          <CatBadge category={log.category} />
-                        </span>
+                      <td
+                        className="whitespace-nowrap px-3 py-2 pl-4 font-mono text-[11px] text-muted-foreground tabular-nums"
+                        style={{ boxShadow: `inset 3px 0 0 ${SEV_STRIPE[log.severity] ?? "var(--muted)"}` }}
+                        title={log.severity}
+                      >
+                        {fmtTime(log.createdAt)}
                       </td>
-                      <td className="px-2 py-2">
-                        <SevBadge severity={log.severity} />
+                      <td className="truncate px-2 py-2 text-xs text-muted-foreground" title={CAT_META[log.category]?.label ?? log.category}>
+                        {CAT_META[log.category]?.label ?? log.category}
                       </td>
                       <td className="w-full max-w-0 px-3 py-2 text-xs">
                         <span className="block truncate">{log.message}</span>
@@ -325,7 +369,7 @@ export function LogsSection({ state, refresh }: LogsSectionProps) {
                     </tr>
                     {expanded === log.id && (
                       <tr id={`log-details-${log.id}`}>
-                        <td colSpan={5} className="border-b border-border bg-muted/20 px-4 py-3">
+                        <td colSpan={4} className="border-b border-border bg-muted/20 px-4 py-3">
                           {log.details ? (
                             <LogDetails details={log.details} />
                           ) : (

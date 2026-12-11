@@ -73,7 +73,7 @@ fn tick(app: &tauri::AppHandle) {
                     .body(format!(
                         "Занято {:.0} % — свободно {}. Диск: {}",
                         usage,
-                        crate::fmt_gb(d.free_bytes),
+                        crate::ops::gb_label(d.free_bytes),
                         ident
                     ))
                     .show();

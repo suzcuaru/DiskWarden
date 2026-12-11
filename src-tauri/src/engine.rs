@@ -25,6 +25,10 @@ pub fn tick(db: &Db) {
         .unwrap_or(0);
     if now - last_hist >= interval_min * 60_000 {
         for d in crate::disks::enumerate() {
+            // у MTP-устройств нет надёжного замера занятости и SMART
+            if d.kind == "portable" {
+                continue;
+            }
             let used = d.total_bytes - d.free_bytes;
             let life = d.drive_life.as_ref().and_then(|l| l.lifeLeftPercent);
             // SMART-счётчики для истории: наработка/запись из drive_life,
@@ -137,14 +141,19 @@ pub fn tick(db: &Db) {
 
         // 2б) правила архивации: тот же принцип расписания, что у очистки
         // (scheduleTime есть — запуск в HH:MM разрешённого дня; нет — каждые intervalHours часов)
-        let archives: Vec<(String, String, i64, Option<i64>, Option<String>, Option<String>)> = conn
-            .prepare("SELECT id, name, intervalHours, lastRunAt, scheduleDays, scheduleTime FROM ArchiveRule WHERE enabled=1")
+        let archives: Vec<(String, String, i64, Option<i64>, Option<String>, Option<String>, Option<String>)> = conn
+            .prepare("SELECT id, name, intervalHours, lastRunAt, scheduleDays, scheduleTime, triggerType FROM ArchiveRule WHERE enabled=1")
             .unwrap()
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))
             .unwrap()
             .flatten()
             .collect();
-        for (id, _name, interval_h, last_run, days_json, time_s) in archives {
+        for (id, _name, interval_h, last_run, days_json, time_s, trigger) in archives {
+            // правила «при подключении» запускает клиент в пользовательской сессии
+            // (он видит MTP-устройства и получает событие подключения)
+            if trigger.as_deref() == Some("onconnect") {
+                continue;
+            }
             let sched_days: Vec<i64> = serde_json::from_str(&days_json.unwrap_or_default()).unwrap_or_default();
             let due = match parse_hm(&time_s.unwrap_or_default()) {
                 Some((h, m)) => next_occurrence(last_run.unwrap_or(0), h, m, &sched_days).is_some_and(|n| now >= n),

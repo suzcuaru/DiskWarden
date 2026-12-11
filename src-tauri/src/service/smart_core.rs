@@ -13,7 +13,7 @@
 //   [0] id  [1..3] служебные  [3] value  [4] worst  [5..11] raw (6 байт, LE)
 #![allow(dead_code)]
 
-use crate::service::dto_reexport::{DriveLifeDTO, SmartDTO};
+use crate::dto::{DriveLifeDTO, SmartDTO};
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Instant;
@@ -28,9 +28,9 @@ use windows::Win32::Storage::FileSystem::{CreateFileW, OPEN_EXISTING, FILE_SHARE
 use windows::Win32::System::IO::DeviceIoControl;
 #[cfg(windows)]
 use windows::Win32::System::Ioctl::{
-    NVMeDataTypeIdentify, NVMeDataTypeLogPage, PropertyStandardQuery, ProtocolTypeNvme,
-    STORAGE_PREDICT_FAILURE, STORAGE_PROPERTY_QUERY, STORAGE_PROTOCOL_DATA_DESCRIPTOR,
-    STORAGE_PROTOCOL_SPECIFIC_DATA,
+    IOCTL_STORAGE_PREDICT_FAILURE, NVMeDataTypeIdentify, NVMeDataTypeLogPage, PropertyStandardQuery,
+    ProtocolTypeNvme, STORAGE_PREDICT_FAILURE, STORAGE_PROPERTY_QUERY,
+    STORAGE_PROTOCOL_DATA_DESCRIPTOR, STORAGE_PROTOCOL_SPECIFIC_DATA,
 };
 
 const FILE_READ_ATTRIBUTES: u32 = 0x80;
@@ -425,7 +425,7 @@ fn smart_attrs_predict_failure(h: HANDLE) -> Option<Vec<Attr>> {
         let mut ret = 0u32;
         let ok = DeviceIoControl(
             h,
-            0x74080, // IOCTL_STORAGE_PREDICT_FAILURE
+            IOCTL_STORAGE_PREDICT_FAILURE,
             None,
             0,
             Some(&mut pred as *mut STORAGE_PREDICT_FAILURE as *mut core::ffi::c_void),

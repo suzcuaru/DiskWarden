@@ -1,0 +1,129 @@
+# AGENTS.md — DiskWarden
+
+Инструкция для ИИ-агентов (ZCode, Claude Code, Copilot и др.), работающих с этим репозиторием.
+Читать до любых изменений. Отвечать пользователю на русском.
+
+## Что это
+
+DiskWarden — менеджер дисков для Windows (и Linux в headless/GUI): мониторинг, SMART, очистка мусора, правила, архивация, поиск.
+Стек: ядро на **Rust** (`src-tauri/`, Tauri 2 + встроенный axum-сервер `/api/*`, SQLite через rusqlite), интерфейс на **Next.js** (`src/`, static export в `out/`, Tailwind v4, recharts).
+Репозиторий публичный: https://github.com/suzcuaru/DiskWarden (Apache-2.0).
+
+## Два главных батника — использовать их, а не ручные команды
+
+Оба файла лежат в корне репозитория. Формат обязателен: **cp866 + CRLF** (cmd не читает UTF-8 с кириллицей).
+Править их только побайтово/построчно (python `read_bytes().decode('cp866')`), не через текстовые якоря с бэкслешами — heredoc их искажает.
+
+### `build-release.bat` — сборка релиза
+
+```bat
+build-release.bat            :: полная сборка в dst\
+build-release.bat /nosign    :: без подписи
+build-release.bat /clean     :: чистая пересборка Rust (удаляет target\release)
+```
+
+Что делает по шагам:
+1. Читает версию из `src-tauri/tauri.conf.json` (единственный источник — вручную ничего не менять).
+2. Проверяет окружение (cargo, node, `npm install` при отсутствии `node_modules`).
+3. Интерфейс: `tsc`, `scripts/i18n-check.cjs`, `npx next build --webpack`.
+4. Ядро: `npx @tauri-apps/cli@2 build` → установщик NSIS `src-tauri/target/release/bundle/nsis/`.
+5. Кладёт в `dst/`: `DiskWarden-Setup-<версия>.exe` и `DiskWarden-Portable-<версия>.zip` (exe + `ui/`).
+6. Подпись Authenticode: сертификат `CN=SuzucaRU` из хранилища `CurrentUser\My` (signtool ищется по всем версиям Windows SDK). Пароль сертификата **в файле не хранится**.
+
+Когда запускать: после «ок» пользователя на готовые изменения — перед публикацией/релизом. Не запускать без запроса (долго, ~5–10 минут).
+
+**После сборки подпись проверять только так** (не верить строкам лога):
+```powershell
+Get-AuthenticodeSignature dst\DiskWarden-Setup-<версия>.exe
+# и у exe из Portable-zip, развёрнутого через Expand-Archive во %TEMP%
+```
+Ожидаемый результат: `Status = Valid`, `Subject = CN=SuzucaRU`.
+
+Ловушки:
+- Запущенный `DiskWarden.exe` блокирует линковку (`os error 5`). Свои отладочные экземпляры закрывать перед сборкой. **Чужой** (повышенный) экземпляр пользователя не трогать — попросить закрыть.
+- `tasklist` в батнике только предупреждает, никого не убивает.
+
+### `backup-source.bat` — резервная копия исходного кода
+
+```bat
+backup-source.bat            :: backup\DiskWarden-src-<версия>-<дата>-<время>.zip
+backup-source.bat /git       :: дополнительно git-архив HEAD (без незакоммиченных правок)
+backup-source.bat /keep N    :: хранить N последних архивов (по умолчанию 30)
+```
+
+Что попадает: `src/`, `src-tauri/` (без `target/`), `dw-monitor/`, `docs/`, `scripts/`, `public/`, конфиги, иконки, сами батники, этот файл.
+Что **не** попадает: `node_modules`, `target`, `out`, `.next`, `dst`, `backup`, логи, `*.pfx`/`*.p12` и любые секреты (~1 МБ итог).
+Архивы именуются с версией и временем — не затирают друг друга; старые удаляются ротацией.
+
+Когда запускать: **перед** `build-release.bat`, перед крупным рефакторингом и по явной просьбе пользователя («сделай бэкап»). Это дешёвая (~10 с) страховка — лишней не бывает.
+
+## Правила работы в репозитории
+
+- **Коммиты и пуш — только по явной просьбе пользователя.** Идентичность в git уже настроена (`suzcuaru <suzcuaru@users.noreply.github.com>`) — глобальную `user.name/email` НЕ настраивать и не менять.
+- **Публичный репозиторий**: никогда не коммитить `suzucaru.pfx`, ключи, пароли, `dst/`, `target/`, `node_modules/`, `backup/` (всё в `.gitignore` — проверять `git status` перед коммитом).
+- **Версия** (2.6.0 на момент написания) указана в 4 местах: `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`, `README.md`, `src-tauri/src/routes/mod.rs` (`pub const VERSION`). Поднимать все вместе.
+- `package.json` → `version` (1.4.2) — версия **фронтенд-пакета**, не приложения; её не трогать.
+
+## Проверка перед отчётом (минимум)
+
+```bat
+cd src-tauri && cargo check && cargo check --no-default-features && cd ..
+npx tsc --noEmit            :: ошибки из dw-monitor\ — соседний проект, игнорировать; считать только src\
+node scripts\i18n-check.cjs :: не переведено: 0
+npx next build --webpack
+```
+После добавления новых Tailwind arbitrary-классов: `rmdir .next` и полная пересборка, иначе CSS закэшируется.
+
+## Отладка без прав администратора
+
+Манифест по умолчанию `requireAdministrator` (для SMART). Для отладочного запуска:
+```bat
+cd src-tauri
+set DW_NO_ADMIN=1 && set DW_PORT=5177 && set DW_HEADLESS=1
+cargo run --bin diskwarden -- --headless
+```
+Интерфейс — http://127.0.0.1:5177/ . Это **реальная база данных пользователя** (`%ProgramData%\DiskWarden\data.db`) — ничего не удалять/не сбрасывать без просьбы. `cargo run` без `--bin` падает: в проекте 4 бинарника.
+
+## Структура кода (после рефакторинга 29.11.2026)
+
+```
+src-tauri/src/
+  main.rs        вход + init_core + main_gui
+  headless.rs    режим без окна
+  autostart.rs   автозапуск через планировщик
+  tray.rs        трей и окно
+  routes/        mod.rs = AppState, gate, router() — ВСЕ маршруты в одном месте
+                 auth/ disks/ system/ mon/ cleanup/ archive/ index/ space/ logs/ dto
+  ops/           mod.rs = константы, форматтеры, категории; cleanup/ dups/ space/ index/ archive
+src/components/app/
+  sections/      по вкладке на каталог: overview, disk/, rules/, settings/, cleanup/, archive, indexing, logs, space-analyzer
+  ui-kit.tsx     единая точка импорта примитивов (Panel, PageHeader, Badge, ProgressBar, …)
+src/lib/
+  client-api.ts  fetchJson / fetchJsonOk — ВСЕ запросы к /api только через них
+  i18n.tsx       t(), plural(), lazy()
+```
+
+## Частые ловушки (из практики)
+
+- **serde DTO**: любое `#[derive(Serialize)]`, уходящее на фронт, — с `#[serde(rename_all = "camelCase")]`, иначе фронт читает `undefined` (дважды ловили: SpaceScan, DiskJunk).
+- **Миграции SQLite**: новые колонки — только в цикл optional-ALTER в `db.rs` (`let _ = conn.execute(...)`). `ALTER` в обязательном `execute_batch` паникует при втором старте.
+- **`lazy()` в i18n**: функция-значение на верхнем уровне карты вызывается при чтении. Вложенные объекты — тоже. Плоские карты функций работают.
+- **RingProgress** скрывает `center` в режиме `running` — текст в кольцо передавать только в долевом режиме.
+- **Браузерная проверка (IAB)**: клики надёжнее через `evaluate(() => document.getElementById(id).click())`; скриншот сразу после переключения вкладки часто отдаёт старый кадр — верить замерам `getBoundingClientRect`, повторный снимок через 2 с.
+- **Батники**: `:sign`-подпрограммы объявлять после `exit /b`, иначе выполнение проваливается в них второй раз с пустыми переменными. Круглые скобки в тексте внутри `if (...)` ломают разбор.
+- **Tauri CLI** не установлен локально — вызывать `npx @tauri-apps/cli@2 build` (не `npx tauri`: «could not determine executable to run»).
+- **signtool**: в SDK есть `arm\signtool.exe` — на x64 Windows он не запускается. Искать только в `\x64\`-подкаталогах версий SDK (в батнике так и сделано).
+- Внутри `.bat` утилиты cmd писать с явным путём: `%SystemRoot%\System32\find.exe` — иначе `find` резолвится в unix-`find` из Git Bash.
+- Внутри скобочного блока `else ( … )` команда `call :sub || exit /b 1` **не выходит** из скрипта — батник вернёт 0 при ошибке. Критичные шаги писать линейно: `call :sub` → `if errorlevel 1 goto fail`, а метку `:fail` ставить в конце файла после `exit /b 0` (если поставить посередине — выполнение провалится в неё).
+- Подпись по хранилищу: `signtool sign /fd SHA256 /n "SuzucaRU" /tr http://timestamp.digicert.com /td SHA256 <file>` — работает без пароля. Вызывать из `.bat`/`cmd`: из Git Bash аргументы `/fd`, `/n` MSYS превращает в пути, и signtool пишет ложное «No file digest algorithm specified».
+- Релизный exe собран с `requireAdministrator` — из обычного shell не запускается (это не дефект). Проверять содержимое сборки по строкам в бинаре (`grep -a -c "маршрут" …exe`) и по маркерам в `out/_next/static`.
+- При правке `.bat` через python-heredoc бэкслеши искажаются (`\f` → form-feed перед `find.exe`, `\D` и т.п.). Пути собирать конкатенацией с `chr(92)`, якоря брать ASCII, после правки проверять `"\x0c" not in raw`.
+- `npx tsc --noEmit` без `-p` включает `dw-monitor/` (gitignored, в репо отсутствует) — его ошибки не считать.
+- **Уровни ОС — `os_support.rs`.** Modern (Windows 10/11, Server 2016+ — с окном); Legacy (Windows 8/8.1, Server 2012/2012 R2 — **без окна**, веб-интерфейс: WebView2 там не новее 109, а интерфейс на Tailwind v4 требует Chromium 111+); Unsupported (Windows 7 и старше — exe не грузится: std импортирует `WaitOnAddress`, `ProcessPrng`, WinRT). Отказ даёт секция `-DiskWardenOSCheck` в `installer.nsh`; на Legacy она снимает секцию WebView2 (`DW_SKIP_WEBVIEW2`: окно там не используется, а бутстраппер может оборвать установку), а `DW_ENSURE_VC_RUNTIME` доустанавливает Visual C++ Runtime. Доступ из сети без окна — `DiskWarden.exe --lan on` (от администратора); в трее — меню «Открыть в браузере» / «Выход» (`legacy_tray.rs`, чистый Win32, без WebView2). Отладить ветку на современной системе: `DW_FORCE_TIER=legacy`. Фон — `docs/WINDOWS-COMPAT.md` (там же разбор PawnIO).
+- **Языки:** манифест `src/locales/languages.json` — единственный источник для списка языков программы и установщика. `build.rs` генерирует `src-tauri/nsis-languages/*.nsh` (gitignored) с переводами служебных сообщений; `tauri.conf.json` → `nsis.languages` + `displayLanguageSelector: true`, поэтому установщик выбирает язык системы. Новый язык — запись в манифест (`code`, `name`, `nsis` — точное имя языка NSIS); для языков без перевода служебные сообщения остаются английскими, страницы MUI переводит NSIS. Сгенерированные `.nsh` не править руками.
+- **Сетевые диски:** служба (LocalSystem, сессия 0) не видит `net use` пользователя — клиент перечисляет свои сетевые тома и шлёт их по пайпу на внутренний путь `/api/internal/client-disks` (только IPC, в HTTP-роутере его нет); `disks::set_client_disks()` мержит их в `enumerate()`. Недоступный том не выбрасывается: при ошибке `GetDiskFreeSpaceEx` показывается с нулевыми размерами, `health=unknown` и пометкой «недоступен». `RealDisk` обязан сохранять `Serialize + Deserialize` — без них сломается IPC.
+- **Автозапуск:** в GUI задачу синхронизирует `sync_task()` (настройка из службы), в режиме без окна и в сборке без GUI — `sync_task_from_db()` (настройка из локальной БД). `DW_FORCE_TIER` подавляет синхронизацию, чтобы отладка не трогала задачу пользователя.
+- **Импорты exe не должны быть новее Windows 8**, иначе программа перестанет грузиться на Server 2012/2012 R2. После добавления Win32-вызовов или обновления Tauri проверять `dumpbin /imports` (есть в VS Build Tools): Windows-10-only функции должны отсутствовать.
+- **IOCTL-коды — только именованные константы из крейта `windows`.** `0x74080` — это `SMART_GET_VERSION` (только версия, без таблицы атрибутов), а не `IOCTL_STORAGE_PREDICT_FAILURE` (`0x2D1100`): с такой «магией» путь ATA молча не работал, всё падало в WMI.
+- `installer.nsh` — UTF-8 **с BOM** (кодировка определяется по BOM на любой версии NSIS 3; без BOM чтение UTF-8 зависит от версии makensis — 3.13 читает правильно). `LangString` в хуках недоступен (языки шаблона объявляются позже хуков). Хуки вызываются внутри `Section Install`, поэтому проверка, которая должна сработать раньше `Section WebView2`, оформляется отдельной скрытой секцией в `installer.nsh`.
+- Скилы агента лежат в `.opencode/skills/` (gitignored, личные), MCP — в `opencode.jsonc`.

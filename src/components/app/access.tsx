@@ -4,6 +4,7 @@
 // разрешён только просмотр: элементы управления отключаются, а ядро отклоняет
 // изменяющие запросы (403). Вход по паролю даёт полный доступ.
 import { createContext, useCallback, useContext, useEffect, useState } from "react";
+import { fetchJsonOk } from "@/lib/client-api";
 
 export interface AccessInfo {
   access: "full" | "readonly";
@@ -26,15 +27,9 @@ export function AccessProvider({ children }: { children: React.ReactNode }) {
   const [info, setInfo] = useState<AccessInfo | null>(null);
 
   const refresh = useCallback(async () => {
-    try {
-      const r = await fetch("/api/access");
-      if (!r.ok) return null;
-      const d: AccessInfo = await r.json();
-      setInfo(d);
-      return d;
-    } catch {
-      return null;
-    }
+    const d = await fetchJsonOk<AccessInfo>("/api/access");
+    if (d) setInfo(d);
+    return d;
   }, []);
 
   useEffect(() => {
@@ -43,8 +38,8 @@ export function AccessProvider({ children }: { children: React.ReactNode }) {
 
   const login = useCallback(
     async (password: string) => {
-      const r = await fetch("/api/auth/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ password }) });
-      if (!r.ok) return false;
+      const r = await fetchJsonOk("/api/auth/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ password }) });
+      if (r === null) return false;
       await refresh();
       return true;
     },
@@ -52,7 +47,7 @@ export function AccessProvider({ children }: { children: React.ReactNode }) {
   );
 
   const logout = useCallback(async () => {
-    await fetch("/api/auth/logout", { method: "POST" }).catch(() => {});
+    await fetchJsonOk("/api/auth/logout", { method: "POST" });
     await refresh();
   }, [refresh]);
 

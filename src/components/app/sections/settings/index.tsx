@@ -1,22 +1,25 @@
 "use client";
 
+// Секция «Настройки»: пять подразделов (общие, сеть, мониторинг, данные,
+// о программе), изменения сохраняются сразу.
+
 import { useI18n, t } from "@/lib/i18n";
 
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useState } from "react";
 import { Download, Github, HardDrive, Minus, Monitor, Plus, RefreshCw, Star, Type, Wrench } from "lucide-react";
 import { useTheme } from "next-themes";
 import { toast } from "@/hooks/use-toast";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Switch } from "@/components/ui/switch";
-import { cn } from "@/lib/utils";
-import { CustomSelect, Segmented } from "../custom-select";
-import { Badge, PageHeader, Panel, SettingSwitch, Spinner } from "../ui-kit";
-import { InfoHint } from "../custom-tooltip";
-import { fetchJson, openUrl } from "@/lib/client-api";
-import { ConfirmOverlay } from "../ui-kit";
+import { CustomSelect, Segmented } from "../../custom-select";
+import { Badge, PageHeader, SettingSwitch, Spinner } from "../../ui-kit";
+import { InfoHint } from "../../custom-tooltip";
+import { fetchJson, fetchJsonOk, openUrl } from "@/lib/client-api";
+import { ConfirmOverlay } from "../../ui-kit";
+import { PathChip, Section } from "./bits";
+import type { UpdState } from "./bits";
+import { MonitorsPanel } from "./monitors-panel";
 import type { SettingsDTO, StateDTO } from "@/lib/types";
-
 interface SettingsSectionProps {
   state: StateDTO;
   refresh: () => Promise<void>;
@@ -24,40 +27,7 @@ interface SettingsSectionProps {
 
 /** Подразделы настроек: переключатель в шапке вкладки. */
 type SettingsView = "general" | "network" | "monitoring" | "data" | "about";
-
 const GH_REPO_URL = "https://github.com/suzcuaru/DiskWarden";
-
-/** Сравнение версий «2.6.0»: >0 — a новее b. */
-function compareVer(a: string, b: string): number {
-  const pa = a.split(".").map((x) => parseInt(x, 10) || 0);
-  const pb = b.split(".").map((x) => parseInt(x, 10) || 0);
-  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
-    const d = (pa[i] ?? 0) - (pb[i] ?? 0);
-    if (d !== 0) return d;
-  }
-  return 0;
-}
-
-/** Результат проверки обновлений (последний релиз GitHub). */
-type UpdState =
-  | { state: "checking" }
-  | { state: "latest" }
-  | { state: "available"; tag: string; url: string }
-  | { state: "error"; err: string };
-
-/**
- * Лёгкая группа настроек: заголовок-ярлык и строки без панели-картона.
- * Панели оставлены только там, где списки/боксы действительно помогают восприятию.
- */
-function Section({ id, title, children }: { id: string; title: string; children: ReactNode }) {
-  return (
-    <section className="space-y-3" id={id}>
-      <h2 className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">{title}</h2>
-      <div className="space-y-3.5">{children}</div>
-    </section>
-  );
-}
-
 export function SettingsSection({ state, refresh }: SettingsSectionProps) {
   const [local, setLocal] = useState<SettingsDTO>(state.settings);
   const [savingKey, setSavingKey] = useState<string | null>(null);
@@ -83,22 +53,22 @@ export function SettingsSection({ state, refresh }: SettingsSectionProps) {
     }
   };
 
-  /** Последний релиз GitHub сравнивается с текущей версией ядра. */
+  /** Проверка через бэкенд (зеркала GitHub + кэш): последний релиз против версии ядра. */
   const checkUpdate = async () => {
     setUpd({ state: "checking" });
     try {
-      const r = await fetch("https://api.github.com/repos/suzcuaru/DiskWarden/releases/latest", { headers: { Accept: "application/vnd.github+json" } });
-      if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      const j = (await r.json()) as { tag_name?: string; html_url?: string };
-      const tag = String(j.tag_name ?? "").trim();
-      if (!tag) throw new Error("нет тега релиза");
-      const url = String(j.html_url || `${GH_REPO_URL}/releases/latest`);
-      if (compareVer(tag.replace(/^v/i, ""), state.version) > 0) setUpd({ state: "available", tag, url });
+      const r = await fetchJson<{ available: boolean; tag: string; url: string }>("/api/update/check");
+      if (r?.available) setUpd({ state: "available", tag: r.tag, url: r.url });
       else setUpd({ state: "latest" });
     } catch (e) {
       setUpd({ state: "error", err: e instanceof Error ? e.message : t("нет соединения") });
     }
   };
+  // авто-режим: проверка при переходе на вкладку «О программе»
+  useEffect(() => {
+    if (view === "about") void checkUpdate();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [view]);
 
   const patch = async (key: string, value: Record<string, unknown>) => {
     setSavingKey(key);
@@ -163,8 +133,8 @@ export function SettingsSection({ state, refresh }: SettingsSectionProps) {
     setPw("");
   };
   const regenKey = async () => {
-    const r = await fetch("/api/access/apikey", { method: "POST" });
-    if (r.ok) await refresh();
+    const r = await fetchJsonOk<{ apiKey: string }>("/api/access/apikey", { method: "POST" });
+    if (r?.apiKey) await refresh();
   };
 
   const s = local;
@@ -688,125 +658,5 @@ export function SettingsSection({ state, refresh }: SettingsSectionProps) {
         />
       )}
     </div>
-  );
-}
-
-function PathChip({ id, label, value }: { id: string; label: string; value: string }) {
-  return (
-    <div id={id} className="flex items-center justify-between gap-2 rounded-xl border border-border bg-muted/25 px-3 py-2">
-      <span className="shrink-0 text-xs text-muted-foreground">{label}</span>
-      <code className={cn("truncate font-mono text-[11px] text-foreground/80")} title={value}>{value}</code>
-    </div>
-  );
-}
-
-interface MonitorsData {
-  monitors: { id: string; name: string; fingerprint: string; createdAt: number; lastSeenAt: number | null }[];
-  pending: { id: string; name: string; fingerprint: string; createdAt: number }[];
-  host: string;
-  publicKey: string;
-  fingerprint: string;
-}
-
-function MonitorsPanel() {
-  const [data, setData] = useState<MonitorsData | null>(null);
-  const [busy, setBusy] = useState(false);
-
-  const load = async () => {
-    try {
-      const d = await fetchJson<MonitorsData>("/api/monitors");
-      if (d) setData(d);
-    } catch {
-      /* нет полного доступа — панель просто пустая */
-    }
-  };
-  useEffect(() => {
-    void load();
-    const iv = setInterval(() => void load(), 5000); // новые заявки подтягиваются сами
-    return () => clearInterval(iv);
-  }, []);
-
-  const approve = async (id: string, name: string) => {
-    setBusy(true);
-    try {
-      const ok = await fetchJson(`/api/monitors/${id}/approve`, { method: "POST" });
-      if (ok) {
-        toast({ title: t("Монитор сопряжён"), description: t("Теперь {name} может читать данные и управлять правилами по подписанным запросам.", { name }) });
-        await load();
-      }
-    } finally {
-      setBusy(false);
-    }
-  };
-  const revoke = async (id: string, name: string) => {
-    setBusy(true);
-    try {
-      const ok = await fetchJson(`/api/monitors/${id}`, { method: "DELETE" });
-      if (ok) {
-        toast({ title: t("Доступ отозван"), description: name });
-        await load();
-      }
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  if (!data) return null;
-  return (
-    <Panel
-      id="settings-monitors"
-      className="flex min-h-0 flex-col overflow-hidden"
-      bodyClassName="min-h-0 flex-1 space-y-3.5 overflow-y-auto app-scroll"
-      icon={<Monitor className="h-4 w-4 text-info" />}
-      title={t("Мониторы")}
-    >
-      <p className="text-[11px] leading-relaxed text-muted-foreground">
-        {t("Подключение DiskWardenMonitor с других компьютеров. Отпечаток этого ПК:")}
-        <code className="ml-1 rounded bg-muted px-1 font-mono text-[10px]">{data.fingerprint}</code>
-      </p>
-      {data.pending.length > 0 && (
-        <div className="space-y-2 border-t border-border pt-3">
-          <div className="text-xs font-medium text-warning">{t("Ожидают подтверждения")}</div>
-          {data.pending.map((p) => (
-            <div key={p.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warning/40 bg-warning/5 px-3 py-2">
-              <div className="min-w-0">
-                <div className="truncate text-xs font-medium">{p.name}</div>
-                <div className="font-mono text-[10px] text-muted-foreground">{p.fingerprint}</div>
-              </div>
-              <div className="flex gap-2">
-                <Button id={`btn-mon-approve-${p.id.slice(0, 6)}`} size="sm" disabled={busy} onClick={() => void approve(p.id, p.name)}>
-                  {t("Разрешить")}
-                </Button>
-                <Button id={`btn-mon-reject-${p.id.slice(0, 6)}`} size="sm" variant="outline" disabled={busy} onClick={() => void revoke(p.id, p.name)}>
-                  {t("Отклонить")}
-                </Button>
-              </div>
-            </div>
-          ))}
-        </div>
-      )}
-      {data.monitors.length > 0 && (
-        <div className="space-y-2 border-t border-border pt-3">
-          <div className="text-xs font-medium">{t("Сопряжённые мониторы")}</div>
-          {data.monitors.map((m) => (
-            <div key={m.id} className="flex items-center justify-between gap-2 rounded-lg border border-border bg-muted/30 px-3 py-2">
-              <div className="min-w-0">
-                <div className="truncate text-xs font-medium">{m.name}</div>
-                <div className="font-mono text-[10px] text-muted-foreground">
-                  {m.fingerprint}
-                  {m.lastSeenAt ? ` · ${t("был на связи недавно")}` : ""}
-                </div>
-              </div>
-              <Button id={`btn-mon-revoke-${m.id.slice(0, 6)}`} size="sm" variant="outline" disabled={busy} onClick={() => void revoke(m.id, m.name)}>
-                {t("Отозвать")}
-              </Button>
-            </div>
-          ))}
-        </div>
-      )}
-      {data.pending.length === 0 && data.monitors.length === 0 && (
-        <p className="text-[11px] text-muted-foreground">{t("Пока нет мониторов — запустите DWM на другом компьютере, он запросит доступ здесь.")}</p>
-      )}
-    </Panel>
   );
 }

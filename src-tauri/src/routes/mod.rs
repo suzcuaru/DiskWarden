@@ -1,0 +1,316 @@
+// Все HTTP-роуты — контракт 1:1 с прежним Next.js API (src/app/api/**),
+// но данные реальные: диски перечисляются с системы, операции выполняются.
+//
+// Разбивка по доменам: dto (мапперы БД/дисков в DTO), auth (доступ, вход),
+// disks (состояние и карточки дисков), cleanup (мусор и правила очистки),
+// archive (архивация и дубликаты), index (индексация), space (анализ места),
+// logs (журнал), mon (внешний API v1 + мониторы DWM), system (настройки,
+// локали, окно, утилиты). Все маршруты перечислены в router() ниже.
+
+mod archive;
+mod auth;
+mod cleanup;
+mod disks;
+mod dto;
+mod index;
+mod logs;
+mod mon;
+mod space;
+mod system;
+
+use archive::{api_archive_delete, api_archive_get, api_archive_post, api_archive_preview, api_archive_put, api_archive_run, api_dup_delete, api_dup_ignore, api_dup_ignored, api_dup_scan, api_dup_unignore};
+use auth::{api_access, api_access_apikey, api_admin_reset, api_auth_login, api_auth_logout, is_authenticated, is_public_read};
+use cleanup::{api_cleanup_progress, api_cleanup_quick, api_cleanup_run, api_cleanup_scan, api_junk_categories, api_rule_delete, api_rule_put, api_rule_run, api_rules_get, api_rules_post};
+use disks::{api_disk_activity, api_disk_details, api_state};
+use dto::settings_dto;
+pub use dto::settings_dto as settings_dto_pub;
+use index::{api_index_get, api_index_put, api_index_reveal, api_index_scan, api_index_search};
+use logs::{api_logs_delete, api_logs_export, api_logs_get};
+use mon::{api_monitor_approve, api_monitor_delete, api_monitors, api_v1_disk, api_v1_disks, api_v1_logs, api_v1_overview, api_v1_pair, api_v1_ping};
+use space::{api_space_cancel, api_space_delete, api_space_list, api_space_progress, api_space_scan};
+use system::{api_app_exit, api_app_open, api_app_window, api_locales, api_locale_dict, api_open_url, api_pick_folder, api_root, api_settings_get, api_settings_put, api_tray_hide, api_update_check, api_update_install};
+
+use crate::db::Db;
+use axum::extract::{ConnectInfo, State};
+use axum::http::{header, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post, put};
+use axum::{Json, Router};
+use serde_json::json;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tower_http::services::{ServeDir, ServeFile};
+
+/// Дескриптор GUI-приложения. В сборке без интерфейса — заглушка `()`:
+/// сервер работает, все оконные API отвечают «приложение недоступно».
+#[cfg(feature = "gui")]
+pub type GuiApp = tauri::AppHandle;
+#[cfg(not(feature = "gui"))]
+pub type GuiApp = ();
+
+pub struct AppState {
+    pub db: Db,
+    pub ui_dir: PathBuf,
+    pub started_at: i64,
+    /// дескриптор приложения (окна, выход); None — headless/тесты
+    pub app: Option<GuiApp>,
+    /// сеансы полного доступа из сети
+    pub sessions: crate::webaccess::Sessions,
+    /// заявки мониторов на сопряжение (ожидание подтверждения пользователем)
+    pub pending: crate::monauth::PendingPairs,
+    /// использованные nonce подписанных запросов (анти-replay)
+    pub nonces: crate::monauth::NonceCache,
+    /// фактический порт веб-сервера
+    pub port: std::sync::Arc<std::sync::atomic::AtomicU16>,
+}
+
+pub const VERSION: &str = "2.7.0";
+
+/// Уровень доступа запроса: полный или только просмотр (сеть без пароля).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Access {
+    Full,
+    ReadOnly,
+}
+fn with_cors(mut resp: Response) -> Response {
+    let h = resp.headers_mut();
+    h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, header::HeaderValue::from_static("*"));
+    h.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        header::HeaderValue::from_static("Content-Type, X-DiskWarden-Key, Authorization, X-DW-Monitor-Id, X-DW-Timestamp, X-DW-Nonce, X-DW-Signature"),
+    );
+    h.insert(header::ACCESS_CONTROL_ALLOW_METHODS, header::HeaderValue::from_static("GET, POST, OPTIONS"));
+    resp
+}
+
+/// Проверка доступа ко всем запросам:
+///  - /api/v1/* — только с верным ключом и включённым режимом API;
+///  - с этого компьютера — полный доступ;
+///  - из сети после входа по паролю — полный доступ;
+///  - из сети без пароля — только чтение.
+pub async fn gate(
+    State(st): State<SharedState>,
+    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
+    mut req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let path = req.uri().path().to_string();
+    let method = req.method().clone();
+
+    if path == "/api/v1" || path.starts_with("/api/v1/") {
+        if method == axum::http::Method::OPTIONS {
+            return with_cors(StatusCode::NO_CONTENT.into_response());
+        }
+        // публичные: опрос сервера монитором и запрос на сопряжение
+        if path == "/api/v1/ping" || path == "/api/v1/pair" {
+            return with_cors(next.run(req).await);
+        }
+        // подписанный запрос монитора: буферизуем тело для проверки подписи
+        if req.headers().contains_key("x-dw-monitor-id") {
+            let (parts, body) = req.into_parts();
+            let bytes = match axum::body::to_bytes(body, 64 * 1024 * 1024).await {
+                Ok(b) => b,
+                Err(_) => {
+                    return with_cors((StatusCode::BAD_REQUEST, Json(json!({ "error": "не удалось прочитать тело запроса" }))).into_response());
+                }
+            };
+            let path_q = parts
+                .uri
+                .path_and_query()
+                .map(|pq| pq.as_str().to_string())
+                .unwrap_or_else(|| parts.uri.path().to_string());
+            let outcome = {
+                let conn = st.db.0.lock().unwrap_or_else(|p| p.into_inner());
+                crate::monauth::verify_request(&conn, &st.nonces, parts.method.as_str(), &path_q, &parts.headers, &bytes)
+            };
+            match outcome {
+                crate::monauth::MonAuth::Ok(_) => {
+                    let req = axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes));
+                    return with_cors(next.run(req).await);
+                }
+                crate::monauth::MonAuth::Bad(msg) => {
+                    return with_cors((StatusCode::FORBIDDEN, Json(json!({ "error": msg }))).into_response());
+                }
+            }
+        }
+        let s = settings_dto(&st, true);
+        let key = req.headers().get("x-diskwarden-key").and_then(|v| v.to_str().ok()).unwrap_or("").trim();
+        if !s.apiEnabled || s.apiKey.is_empty() || key != s.apiKey {
+            return with_cors(
+                (StatusCode::FORBIDDEN, Json(json!({ "error": "нужен действующий ключ API (заголовок X-DiskWarden-Key)" }))).into_response(),
+            );
+        }
+        return with_cors(next.run(req).await);
+    }
+
+    let full = peer.ip().is_loopback() || is_authenticated(&st, req.headers());
+    req.extensions_mut().insert(if full { Access::Full } else { Access::ReadOnly });
+    if !full && path.starts_with("/api/") && path != "/api/auth/login" && !is_public_read(&method, &path) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": "только просмотр: введите пароль для полного доступа" }))).into_response();
+    }
+    let mut resp = next.run(req).await;
+    resp.headers_mut()
+        .insert("x-diskwarden-access", header::HeaderValue::from_static(if full { "full" } else { "readonly" }));
+    resp
+}
+
+pub type SharedState = Arc<AppState>;
+
+pub(crate) fn err(msg: &str, status: StatusCode) -> Response {
+    (status, Json(json!({ "error": msg }))).into_response()
+}
+
+pub(crate) fn bad(msg: &str) -> Response {
+    err(msg, StatusCode::BAD_REQUEST)
+}
+
+pub(crate) fn not_found(msg: &str) -> Response {
+    err(msg, StatusCode::NOT_FOUND)
+}
+// ───────────────────────── маршрутизатор + статика ─────────────────────────
+
+/// Только API-маршруты, без gate и статики. Такую часть использует служба:
+/// доступ ограничен дескриптором безопасности пайпа, ConnectInfo не нужен.
+pub fn api_router(state: SharedState) -> Router {
+    Router::new()
+        .nest("/api", api_routes())
+        .with_state(state)
+}
+
+/// Сетевой роутер: API + статика UI + проверка доступа (loopback/пароль/ключ).
+pub fn router(state: SharedState) -> Router {
+    let api = api_routes();
+
+    // статика UI (Next.js export) с fallback на index.html
+    let serve = ServeDir::new(&state.ui_dir)
+        .not_found_service(ServeFile::new(state.ui_dir.join("index.html")));
+    Router::new()
+        .nest("/api", api)
+        .fallback_service(serve)
+        .layer(axum::middleware::from_fn_with_state(state.clone(), gate))
+        .with_state(state)
+}
+
+/// Выполнить один API-запрос напрямую (служба: пайп IPC → сюда, без TCP).
+/// Возвращает (статус, тело). Клиентский доступ считается полным: пайп
+/// доступен только интерактивным пользователям и SYSTEM.
+pub async fn dispatch_api(state: &SharedState, method: &str, path_with_query: &str, body: Vec<u8>) -> (u16, Vec<u8>) {
+    use tower::ServiceExt;
+    let app = api_router(state.clone());
+    let uri: axum::http::Uri = match format!("http://localhost{path_with_query}").parse() {
+        Ok(u) => u,
+        Err(_) => return (400, serde_json::json!({ "error": "неверный путь" }).to_string().into_bytes()),
+    };
+    let method: axum::http::Method = match method.parse() {
+        Ok(m) => m,
+        Err(_) => return (400, serde_json::json!({ "error": "неверный метод" }).to_string().into_bytes()),
+    };
+    let req = axum::extract::Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(body))
+        .unwrap();
+    // локальный клиент — полный доступ (эквивалент loopback в gate)
+    let mut req = req;
+    req.extensions_mut().insert(Access::Full);
+    match app.oneshot(req).await {
+        Ok(resp) => {
+            let status = resp.status().as_u16();
+            let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024 * 1024).await.unwrap_or_default();
+            (status, bytes.to_vec())
+        }
+        Err(_) => (500, serde_json::json!({ "error": "внутренняя ошибка службы" }).to_string().into_bytes()),
+    }
+}
+
+fn api_routes() -> Router<SharedState> {
+    let api = Router::new()
+        .route("/", get(api_root))
+        .route("/state", get(api_state))
+        .route("/disks/{id}", get(api_disk_details))
+        .route("/disks/{id}/activity", get(api_disk_activity))
+        .route("/settings", get(api_settings_get).put(api_settings_put))
+        .route("/junk/categories", get(api_junk_categories))
+        .route("/cleanup/scan", post(api_cleanup_scan))
+        .route("/cleanup/run", post(api_cleanup_run))
+        .route("/cleanup/quick", post(api_cleanup_quick))
+        .route("/cleanup/progress", get(api_cleanup_progress))
+        .route("/rules", get(api_rules_get).post(api_rules_post))
+        .route("/rules/{id}", put(api_rule_put).delete(api_rule_delete))
+        .route("/rules/{id}/run", post(api_rule_run))
+        .route("/archive-rules", get(api_archive_get).post(api_archive_post))
+        .route("/archive-rules/{id}", put(api_archive_put).delete(api_archive_delete))
+        .route("/archive-rules/{id}/preview", get(api_archive_preview))
+        .route("/archive-rules/{id}/run", post(api_archive_run))
+        .route("/duplicates/scan", post(api_dup_scan))
+        .route("/duplicates/delete", post(api_dup_delete))
+        .route("/duplicates/ignored", get(api_dup_ignored))
+        .route("/duplicates/ignore", post(api_dup_ignore))
+        .route("/duplicates/unignore", post(api_dup_unignore))
+        .route("/index", get(api_index_get))
+        .route("/index/search", get(api_index_search))
+        .route("/index/reveal", post(api_index_reveal))
+        .route("/pick-folder", post(api_pick_folder))
+        .route("/open-url", post(api_open_url))
+        .route("/update/check", get(api_update_check))
+        .route("/update/install", post(api_update_install))
+        .route("/space/scan", post(api_space_scan))
+        .route("/space/progress", get(api_space_progress))
+        .route("/space/cancel", post(api_space_cancel))
+        .route("/space/list", get(api_space_list))
+        .route("/space/delete", post(api_space_delete))
+        .route("/index/{disk_id}", put(api_index_put))
+        .route("/index/{disk_id}/scan", post(api_index_scan))
+        .route("/logs", get(api_logs_get).delete(api_logs_delete))
+        .route("/logs/export", get(api_logs_export))
+        .route("/admin/reset", post(api_admin_reset))
+        .route("/app/open", post(api_app_open))
+        .route("/app/exit", post(api_app_exit))
+        .route("/app/window", post(api_app_window))
+        .route("/tray/hide", post(api_tray_hide))
+        .route("/access", get(api_access))
+        .route("/access/apikey", post(api_access_apikey))
+        .route("/auth/login", post(api_auth_login))
+        .route("/auth/logout", post(api_auth_logout))
+        .route("/locales", get(api_locales))
+        .route("/locales/{code}", get(api_locale_dict))
+        .route("/v1/overview", get(api_v1_overview))
+        .route("/v1/ping", get(api_v1_ping))
+        .route("/v1/pair", post(api_v1_pair))
+        .route("/monitors", get(api_monitors))
+        .route("/monitors/{id}/approve", post(api_monitor_approve))
+        .route("/monitors/{id}", delete(api_monitor_delete))
+        .route("/v1/disks", get(api_v1_disks))
+        .route("/v1/disks/{id}", get(api_v1_disk))
+        .route("/v1/logs", get(api_v1_logs));
+    api
+}
+
+/// Запуск сервера, возвращает фактический порт.
+/// DW_PORT/DW_HTTP_PORT в окружении фиксирует порт (для тестов).
+pub async fn serve(state: SharedState) -> std::io::Result<u16> {
+    let s = settings_dto(&state, true);
+    // настроенный порт; при доступе из сети слушаем все интерфейсы
+    let host = if s.lanAccess { "0.0.0.0" } else { "127.0.0.1" };
+    let want = std::env::var("DW_PORT")
+        .or_else(|_| std::env::var("DW_HTTP_PORT"))
+        .ok()
+        .map(|p| p.parse::<u16>().ok().filter(|p| *p > 0).unwrap_or(0))
+        .unwrap_or(s.webPort as u16);
+    let listener = match tokio::net::TcpListener::bind((host, want)).await {
+        Ok(l) => l,
+        // порт занят — берём любой свободный
+        Err(_) => tokio::net::TcpListener::bind((host, 0)).await?,
+    };
+    let port = listener.local_addr()?.port();
+    state.port.store(port, std::sync::atomic::Ordering::SeqCst);
+    let app = router(state);
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await;
+    });
+    tokio::spawn(async move {
+        let _ = handle.await;
+    });
+    Ok(port)
+}

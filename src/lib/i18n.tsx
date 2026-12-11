@@ -6,7 +6,9 @@
 // JSON-файлы в папке locales (ядро отдаёт их через /api/locales).
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import { setFormatLang } from "@/lib/format";
+import { fetchJson, fetchJsonOk } from "@/lib/client-api";
 import en from "@/locales/en.json";
+import languageDefs from "@/locales/languages.json";
 
 export type LocaleInfo = { code: string; name: string; builtIn: boolean };
 type Dict = Record<string, string>;
@@ -23,10 +25,7 @@ export interface I18nState {
 }
 
 const SYSTEM = "system";
-const BUILTIN: LocaleInfo[] = [
-  { code: "ru", name: "Русский", builtIn: true },
-  { code: "en", name: "English", builtIn: true },
-];
+const BUILTIN: LocaleInfo[] = languageDefs.map((l) => ({ code: l.code, name: l.name, builtIn: true }));
 const BUILTIN_DICTS: Record<string, Dict> = { en: en as Dict };
 const FALLBACK = "ru";
 
@@ -75,7 +74,13 @@ export function lazy<T>(value: unknown): T {
   };
   return new Proxy(value as object, {
     get(target, prop, receiver) {
-      return resolve(Reflect.get(target, prop, receiver));
+      let v = Reflect.get(target, prop, receiver);
+      // функция-значение на верхнем уровне («ленивая строка») — вычисляем при чтении;
+      // проверка own-свойства не даёт вызвать унаследованные методы массивов (map и пр.)
+      if (typeof v === "function" && typeof prop === "string" && Object.prototype.hasOwnProperty.call(target, prop) && !REACT_KEYS.has(prop)) {
+        v = (v as () => unknown)();
+      }
+      return resolve(v);
     },
   }) as unknown as T;
 }
@@ -108,9 +113,8 @@ export function I18nProvider({ children }: { children: React.ReactNode }) {
     let alive = true;
     (async () => {
       try {
-        const r = await fetch("/api/locales");
-        if (r.ok) {
-          const d = await r.json();
+        const d = await fetchJsonOk<{ locales?: typeof BUILTIN; language?: string }>("/api/locales");
+        if (d) {
           if (!alive) return;
           setLocales(d.locales ?? BUILTIN);
           setSetting(d.language ?? SYSTEM);
@@ -136,8 +140,7 @@ export function I18nProvider({ children }: { children: React.ReactNode }) {
         next = BUILTIN_DICTS[lang] ?? {};
         if (!BUILTIN_DICTS[lang]) {
           try {
-            const r = await fetch(`/api/locales/${encodeURIComponent(lang)}`);
-            if (r.ok) next = await r.json();
+            next = (await fetchJsonOk<Dict>(`/api/locales/${encodeURIComponent(lang)}`)) ?? {};
           } catch {
             /* файл недоступен — остаётся исходный текст */
           }
@@ -156,7 +159,7 @@ export function I18nProvider({ children }: { children: React.ReactNode }) {
   }, [lang]);
 
   const setLanguage = useCallback(async (code: string) => {
-    await fetch("/api/settings", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ language: code }) });
+    await fetchJson("/api/settings", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ language: code }) });
     setSetting(code);
   }, []);
 

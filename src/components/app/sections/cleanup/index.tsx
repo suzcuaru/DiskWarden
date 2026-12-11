@@ -1,86 +1,30 @@
 "use client";
 
+// Секция «Очистка»: выбор дисков, умный поиск мусора, дубликаты,
+// окно результата с подтверждениями.
+
 import { t, plural, numberLocale } from "@/lib/i18n";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { ChevronDown, Copy, HardDriveDownload, Network, Search, Sparkles, Trash2 } from "lucide-react";
+import { ChevronDown, Copy, EyeOff, HardDriveDownload, Network, RotateCcw, Search, Sparkles, Trash2 } from "lucide-react";
 import { toast } from "@/hooks/use-toast";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Slider } from "@/components/ui/slider";
+import { Switch } from "@/components/ui/switch";
 import { cn } from "@/lib/utils";
 import { fmtBytes, fmtDateTime } from "@/lib/format";
-import { fetchJson } from "@/lib/client-api";
-import { Dialog, Badge, PageHeader, ProgressBar, Spinner, ConfirmOverlay, DiskPicker, RingProgress, SwitchRow } from "../ui-kit";
-import { Switch } from "@/components/ui/switch";
-import type { DuplicateGroup, DiskDTO, JunkCategoryResult, StateDTO } from "@/lib/types";
-
-interface ScanResponse {
-  diskId: string;
-  diskKind: string;
-  scannedAt: number;
-  durationMs: number;
-  latencyMs: number;
-  categories: JunkCategoryResult[];
-}
-
-interface JunkFileDTO {
-  p: string;
-  s: number;
-  m: number;
-}
-
-interface DiskJunkDTO {
-  diskId: string;
-  code: string;
-  target: string;
-  big: JunkFileDTO[];
-  bigBytes: number;
-  old: JunkFileDTO[];
-  oldBytes: number;
-  known: JunkFileDTO[];
-  knownBytes: number;
-}
-
-interface JunkScanResponse {
-  scope: "disks";
-  junk: DiskJunkDTO[];
-  categories: JunkCategoryResult[];
-  diskIds: string[];
-  durationMs: number;
-}
-
-interface DupScanResponse {
-  diskId: string;
-  diskKind: string;
-  scannedFiles: number;
-  durationMs: number;
-  groups: DuplicateGroup[];
-  totalWasted: number;
-  note?: string;
-}
-
+import { fetchJson, fetchJsonOk } from "@/lib/client-api";
+import { Badge, ConfirmOverlay, Dialog, ErrorState, PageHeader, ProgressBar, Spinner, SwitchRow } from "../../ui-kit";
+import { CleanRing } from "./clean-ring";
+import type { CleanupCatResult, DiskJunkDTO, DupScanResponse, JunkFileDTO, JunkScanResponse, Phase, ScanResponse } from "./types";
+import type { JunkCategoryResult } from "@/lib/types";
+import type { StateDTO } from "@/lib/types";
 interface CleanupSectionProps {
   state: StateDTO;
   refresh: () => Promise<void>;
   selectedDiskId: string | null;
 }
-
-type Phase = "list" | "cleaning" | "cleaned" | "dupdeleting" | "dupdeleted";
-
-/** Итог по одной категории из ответа /api/cleanup/run — для разбивки на экране результата. */
-interface CleanupCatResult {
-  label: string;
-  bytes: number;
-  files: number;
-  filesFailed: number;
-}
-
-/**
- * Очистка: корневая панель — список дисков с кнопкой «Проверить» у каждого.
- * Результат открывается отдельным окном по центру экрана; очистка показывает
- * круговой график, после «Готово» окно сворачивается обратно в корневую панель.
- */
 export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectionProps) {
   const [disks, setDisks] = useState<string[]>([]);
   // дубликаты — дополнительная опция, по умолчанию выключены
@@ -95,18 +39,35 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
   const [checked, setChecked] = useState<Record<string, boolean>>({});
   const [dup, setDup] = useState<DupScanResponse | null>(null);
   const [dupChecked, setDupChecked] = useState<Record<string, boolean>>({});
+  const [ignoredPaths, setIgnoredPaths] = useState<string[]>([]);
 
   const [scanning, setScanning] = useState(false);
   const [dupSearching, setDupSearching] = useState(false);
   const [phase, setPhase] = useState<Phase>("list");
   const [result, setResult] = useState<{ bytes: number; files: number; failed: number; target: number; cats: CleanupCatResult[] } | null>(null);
-  const [confirm, setConfirm] = useState<"junk" | "junk-del" | "dup" | null>(null);
+  const [confirm, setConfirm] = useState<"junk" | "junk-del" | "junk-del-permanent" | "dup" | null>(null);
   // умный поиск мусора на дисках: три корзины на диск
   const [junk, setJunk] = useState<DiskJunkDTO[] | null>(null);
   const [netCats, setNetCats] = useState<JunkCategoryResult[]>([]);
   const [bucketSel, setBucketSel] = useState<Set<string>>(new Set());
+  const [fileSel, setFileSel] = useState<Set<string>>(new Set());
   const [openBuckets, setOpenBuckets] = useState<Set<string>>(new Set());
   const [deleting, setDeleting] = useState(false);
+  // живой процент проверки/очистки — в центре кольца (опрос /api/cleanup/progress)
+  const [scanError, setScanError] = useState<string | null>(null);
+  const [progress, setProgress] = useState<{ percent: number; label: string; files: number } | null>(null);
+
+  /** Опрос прогресса задачи; scale — доля пути, которую занимает этот этап (дубликаты ищутся параллельно). */
+  const pollProgress = (jobId: string, scale = 1) => {
+    const poll = async () => {
+      const p = await fetchJsonOk<{ step?: number; total?: number; files?: number; bytes?: number; label?: string }>(`/api/cleanup/progress?id=${jobId}`);
+      if (p && typeof p.step === "number" && typeof p.total === "number" && p.total > 0) {
+        setProgress({ percent: Math.min(99, Math.round((p.step / p.total) * 100 * scale)), label: p.label ?? "", files: p.files ?? 0 });
+      }
+    };
+    void poll();
+    return setInterval(poll, 400);
+  };
 
   // по умолчанию выбран только системный диск
   useEffect(() => {
@@ -119,12 +80,14 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
 
   const resetModal = () => {
     setScan(null);
+    setScanError(null);
     setChecked({});
     setDup(null);
     setDupChecked({});
     setJunk(null);
     setNetCats([]);
     setBucketSel(new Set());
+    setFileSel(new Set());
     setOpenBuckets(new Set());
     setPhase("list");
     setResult(null);
@@ -136,6 +99,49 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
     resetModal();
   };
 
+  /** Файлы, помеченные «не удалять и не показывать в следующих сканах». */
+  const loadIgnored = useCallback(async () => {
+    const r = await fetchJsonOk<{ paths?: string[] }>("/api/duplicates/ignored");
+    setIgnoredPaths(r?.paths ?? []);
+  }, []);
+
+  const ignoreDuplicate = async (path: string) => {
+    const r = await fetchJson<{ ok?: boolean }>("/api/duplicates/ignore", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ paths: [path] }),
+    });
+    if (!r) return;
+    setIgnoredPaths((prev) => [...prev, path]);
+    setDupChecked((prev) => {
+      const next = { ...prev };
+      delete next[path];
+      return next;
+    });
+    setDup((prev) => {
+      if (!prev) return prev;
+      const groups = prev.groups
+        .map((g) => {
+          const files = g.files.filter((f) => f.path !== path);
+          const wasted = Math.max(0, files.reduce((a, f) => a + f.size, 0) - Math.max(0, ...files.map((f) => f.size)));
+          return { ...g, files, wastedBytes: wasted };
+        })
+        .filter((g) => g.files.length >= 2);
+      return { ...prev, groups, totalWasted: groups.reduce((a, g) => a + g.wastedBytes, 0) };
+    });
+    toast({ title: t("Файл исключён из сканирования") });
+  };
+
+  const unignoreDuplicate = async (path: string) => {
+    const r = await fetchJson<{ ok?: boolean }>("/api/duplicates/unignore", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ paths: [path] }),
+    });
+    if (!r) return;
+    setIgnoredPaths((prev) => prev.filter((p) => p !== path));
+  };
+
   /** Проверка выбранных дисков: умный поиск мусора на томах + дубликаты по желанию. */
   const proceedDisks = useCallback(
     async (ids?: string[]) => {
@@ -143,12 +149,17 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
       if (target.length === 0) return;
       resetModal();
       setScanning(true);
+      setProgress({ percent: 0, label: "", files: 0 });
       if (withDup) setDupSearching(true);
+      let iv: ReturnType<typeof setInterval> | undefined;
       try {
+        const jobId = crypto.randomUUID();
+        // при включённых дубликатах поиск мусора — примерно 70% общего пути
+        iv = pollProgress(jobId, withDup ? 0.7 : 1);
         const junkJob = fetchJson<JunkScanResponse>("/api/cleanup/scan", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ diskIds: target, scope: "disks" }),
+          body: JSON.stringify({ diskIds: target, scope: "disks", jobId }),
         });
         const dupJob = withDup
           ? fetchJson<DupScanResponse>("/api/duplicates/scan", {
@@ -175,29 +186,47 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
           }
           setDupChecked(initial);
         }
+        void loadIgnored();
       } finally {
+        if (iv) clearInterval(iv);
+        setProgress(null);
         setScanning(false);
         setDupSearching(false);
       }
     },
-    [disks, withDup, dupMinMb],
+    [disks, withDup, dupMinMb, loadIgnored],
   );
 
   /** Системный мусор: отдельная проверка, диски не участвуют. */
   const proceedSystem = useCallback(async () => {
     resetModal();
+    const started = Date.now();
     setScanning(true);
+    setProgress({ percent: 0, label: "", files: 0 });
+    let iv: ReturnType<typeof setInterval> | undefined;
     try {
-      const j = await fetchJson<ScanResponse>("/api/cleanup/scan", {
+      const jobId = crypto.randomUUID();
+      iv = pollProgress(jobId);
+      const j = await fetchJson<ScanResponse & { error?: string }>("/api/cleanup/scan", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ scope: "system" }),
+        body: JSON.stringify({ scope: "system", jobId }),
       });
-      if (j && j.categories) {
+      if (j?.error) {
+        setScanError(j.error);
+      } else if (j && Array.isArray(j.categories)) {
         setScan(j);
         setChecked(Object.fromEntries(j.categories.filter((c) => c.bytes > 0 && c.available).map((c) => [c.categoryId, true])));
+      } else {
+        setScanError(t("Движок не ответил — попробуйте ещё раз"));
       }
+    } catch {
+      setScanError(t("Движок не ответил — попробуйте ещё раз"));
     } finally {
+      // модалка не должна мигать: держим прогресс хотя бы 700 мс
+      await new Promise((r) => setTimeout(r, Math.max(0, 700 - (Date.now() - started))));
+      if (iv) clearInterval(iv);
+      setProgress(null);
       setScanning(false);
     }
   }, []);
@@ -222,30 +251,48 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
 
   /** Выбранные корзины мусора: пути по дискам и объём. */
   const junkSelection = useMemo(() => {
-    const paths: string[] = [];
     const byDisk = new Map<string, string[]>();
+    const seen = new Set<string>();
     let count = 0;
     let bytes = 0;
+    const add = (diskId: string, f: JunkFileDTO) => {
+      if (seen.has(f.p)) return;
+      seen.add(f.p);
+      const list = byDisk.get(diskId) ?? [];
+      list.push(f.p);
+      byDisk.set(diskId, list);
+      count += 1;
+      bytes += f.s;
+    };
     for (const j of junk ?? []) {
       const buckets: [string, JunkFileDTO[]][] = [
         ...(junkBig ? [["big", j.big] as [string, JunkFileDTO[]]] : []),
         ...(junkOld ? [["old", j.old] as [string, JunkFileDTO[]]] : []),
         ...(junkKnown ? [["known", j.known] as [string, JunkFileDTO[]]] : []),
       ];
-      const diskPaths: string[] = [];
       for (const [bucket, files] of buckets) {
-        if (!bucketSel.has(`${j.diskId}:${bucket}`)) continue;
-        for (const f of files) {
-          paths.push(f.p);
-          diskPaths.push(f.p);
-          count += 1;
-          bytes += f.s;
+        const key = `${j.diskId}:${bucket}`;
+        if (bucketSel.has(key)) {
+          files.forEach((f) => add(j.diskId, f));
+        } else {
+          // группа не отмечена целиком — можно выбрать отдельные файлы
+          files.forEach((f) => { if (fileSel.has(f.p)) add(j.diskId, f); });
         }
       }
-      if (diskPaths.length) byDisk.set(j.diskId, diskPaths);
     }
-    return { paths, byDisk, count, bytes };
-  }, [junk, bucketSel]);
+    return { paths: [...seen], byDisk, count, bytes };
+  }, [junk, bucketSel, fileSel, junkBig, junkOld, junkKnown]);
+
+  /** Все корзины умного поиска — для «выбрать все группы» и раскрытия. */
+  const allBucketKeys = useMemo(() => {
+    const keys: string[] = [];
+    for (const j of junk ?? []) {
+      if (junkBig && j.big.length) keys.push(`${j.diskId}:big`);
+      if (junkOld && j.old.length) keys.push(`${j.diskId}:old`);
+      if (junkKnown && j.known.length) keys.push(`${j.diskId}:known`);
+    }
+    return keys;
+  }, [junk, junkBig, junkOld, junkKnown]);
 
   const netCatSel = useMemo(() => {
     const on = netCats.filter((c) => checked[c.categoryId]);
@@ -253,20 +300,25 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
   }, [netCats, checked]);
 
   /** Удалить выбранный мусор с дисков: всегда в корзину — восстановимо. */
-  const deleteJunk = async () => {
+  const deleteJunk = async (permanent = false) => {
     setConfirm(null);
     setDeleting(true);
     try {
       let deleted = 0;
       let freed = 0;
+      // удаление идёт по дискам на клиенте — процент считаем локально
+      const totalSteps = junkSelection.byDisk.size + (netCatSel.ids.length ? 1 : 0);
+      let step = 0;
       for (const [diskId, paths] of junkSelection.byDisk) {
         const res = await fetchJson<{ deleted?: number; freedBytes?: number }>("/api/space/delete", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ diskId, paths, mode: "recycle" }),
+          body: JSON.stringify({ diskId, paths, mode: permanent ? "permanent" : "recycle" }),
         });
         deleted += res?.deleted ?? 0;
         freed += res?.freedBytes ?? 0;
+        step += 1;
+        setProgress({ percent: Math.min(99, Math.round((step / totalSteps) * 100)), label: state.disks.find((d) => d.id === diskId)?.code?.toUpperCase() ?? "", files: 0 });
       }
       if (netCatSel.ids.length) {
         const netDiskIds = state.disks.filter((d) => d.kind === "network").map((d) => d.id);
@@ -277,11 +329,14 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
         });
         deleted += res?.filesTotal ?? 0;
         freed += res?.freedBytes ?? 0;
+        step += 1;
+        setProgress({ percent: Math.min(99, Math.round((step / totalSteps) * 100)), label: t("Сетевые ресурсы"), files: 0 });
       }
-      toast({ title: t("Удалено {v1} ({v2})", { v1: deleted.toLocaleString(numberLocale), v2: fmtBytes(freed) }), description: t("Файлы можно восстановить из корзины") });
+      toast({ title: t("Удалено {v1} ({v2})", { v1: deleted.toLocaleString(numberLocale), v2: fmtBytes(freed) }), description: permanent ? t("Файлы удалены безвозвратно") : t("Файлы можно восстановить из корзины") });
       resetModal();
       await refresh();
     } finally {
+      setProgress(null);
       setDeleting(false);
     }
   };
@@ -291,7 +346,11 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
     if (cats.length === 0) return;
     setConfirm(null);
     setPhase("cleaning");
+    setProgress({ percent: 0, label: "", files: 0 });
+    let iv: ReturnType<typeof setInterval> | undefined;
     try {
+      const jobId = crypto.randomUUID();
+      iv = pollProgress(jobId);
       const data = await fetchJson<{
         freedBytes: number;
         filesTotal: number;
@@ -300,7 +359,7 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
       }>("/api/cleanup/run", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ diskIds: disks, categories: cats }),
+        body: JSON.stringify({ diskIds: disks, categories: cats, jobId }),
       });
       if (data) {
         setResult({
@@ -317,17 +376,24 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
       }
     } catch {
       setPhase("list");
+    } finally {
+      if (iv) clearInterval(iv);
+      setProgress(null);
     }
   };
 
   const deleteDuplicates = async () => {
     setConfirm(null);
     setPhase("dupdeleting");
+    setProgress({ percent: 0, label: "", files: 0 });
+    let iv: ReturnType<typeof setInterval> | undefined;
     try {
+      const jobId = crypto.randomUUID();
+      iv = pollProgress(jobId);
       const data = await fetchJson<{ freedBytes: number; deleted: number }>("/api/duplicates/delete", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ diskIds: disks, paths: dupSelected.paths, bytes: dupSelected.bytes }),
+        body: JSON.stringify({ diskIds: disks, paths: dupSelected.paths, bytes: dupSelected.bytes, jobId }),
       });
       if (data) {
         setResult({ bytes: data.freedBytes, files: data.deleted, failed: 0, target: dupSelected.bytes, cats: [] });
@@ -338,6 +404,9 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
       }
     } catch {
       setPhase("list");
+    } finally {
+      if (iv) clearInterval(iv);
+      setProgress(null);
     }
   };
 
@@ -346,7 +415,7 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
     if (scan) setScan(null);
   };
 
-  const modalOpen = scan !== null || junk !== null || scanning || dup !== null;
+  const modalOpen = scan !== null || junk !== null || scanError !== null || scanning || dup !== null;
   const busy = phase === "cleaning" || phase === "dupdeleting" || deleting;
   return (
     <div className="space-y-4" data-testid="section-cleanup">
@@ -510,6 +579,16 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
                   <Trash2 className="h-4 w-4" />
                   {t("Удалить в корзину")}
                 </Button>
+                <Button
+                  id="btn-junk-delete-permanent"
+                  variant="destructive"
+                  size="sm"
+                  disabled={deleting || (junkSelection.count === 0 && netCatSel.ids.length === 0)}
+                  onClick={() => setConfirm("junk-del-permanent")}
+                >
+                  <Trash2 className="h-4 w-4" />
+                  {t("Удалить навсегда")}
+                </Button>
               </div>
             </div>
           ) : phase === "list" && scan ? (
@@ -545,7 +624,7 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
       >
               {phase === "cleaning" || phase === "dupdeleting" ? (
                 <div className="flex flex-col items-center gap-3 py-6" data-testid="clean-progress">
-                  <CleanRing running />
+                  <CleanRing running percent={progress?.percent} progressLabel={progress?.label} progressFiles={progress?.files} />
                   <div className="text-sm font-medium">{phase === "cleaning" ? t("Идёт очистка…") : t("Удаляем дубликаты…")}</div>
                   <div className="text-[11px] text-muted-foreground">{t("Файлы удаляются безвозвратно, мимо корзины")}</div>
                 </div>
@@ -586,9 +665,18 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
                 </div>
               ) : (
                 <div className="space-y-4">
-                  {!scan && !dup && (scanning || dupSearching) && (
+                  {scanError && (
+                    <ErrorState
+                      id="junk-scan-error"
+                      title={t("Не удалось проверить")}
+                      description={scanError}
+                      onRetry={() => void proceedSystem()}
+                      retryId="btn-junk-scan-retry"
+                    />
+                  )}
+                  {!scan && !dup && !scanError && (scanning || dupSearching) && (
                     <div className="flex flex-col items-center gap-3 py-8" data-testid="scan-progress">
-                      <CleanRing running />
+                      <CleanRing running percent={progress?.percent} progressLabel={progress?.label} progressFiles={progress?.files} />
                       <div className="text-sm font-medium">{dupSearching ? t("Проверяем диски…") : t("Ищем мусор…")}</div>
                     </div>
                   )}
@@ -639,6 +727,24 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
                   {/* умный мусор на выбранных дисках: корзины по томам */}
                   {junk && (
                     <div className="space-y-4" id="junk-disk-list" data-testid="junk-disk-list">
+                      <div className="flex items-center justify-between px-1" id="junk-disk-summary">
+                        <label className="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
+                          <Checkbox
+                            id="junk-buckets-select-all"
+                            checked={allBucketKeys.length > 0 && allBucketKeys.every((k) => bucketSel.has(k))}
+                            onCheckedChange={(v) => setBucketSel(v === true ? new Set(allBucketKeys) : new Set())}
+                          />
+                          {t("Выбрать все группы")}
+                        </label>
+                        <button
+                          id="btn-buckets-expand"
+                          type="button"
+                          className="text-[11px] font-medium text-foreground underline-offset-2 hover:underline"
+                          onClick={() => setOpenBuckets(allBucketKeys.length > 0 && allBucketKeys.every((k) => openBuckets.has(k)) ? new Set() : new Set(allBucketKeys))}
+                        >
+                          {allBucketKeys.length > 0 && allBucketKeys.every((k) => openBuckets.has(k)) ? t("Свернуть все") : t("Раскрыть все")}
+                        </button>
+                      </div>
                       {netCats.filter((c) => c.bytes > 0 || c.available).length > 0 && (
                         <div className="space-y-1.5">
                           <div className="px-1 text-xs font-semibold uppercase tracking-wide text-muted-foreground">{t("Сетевые ресурсы")}</div>
@@ -710,7 +816,8 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
                                     />
                                     <button
                                       type="button"
-                                      className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                                      className="shrink-0 rounded p-0.5"
+                                      aria-label={open ? t("Свернуть") : t("Раскрыть")}
                                       onClick={() =>
                                         setOpenBuckets((prev) => {
                                           const next = new Set(prev);
@@ -721,6 +828,19 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
                                       }
                                     >
                                       <ChevronDown className={cn("h-3.5 w-3.5 shrink-0 text-muted-foreground transition-transform", !open && "-rotate-90")} />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="flex min-w-0 flex-1 items-center text-left"
+                                      onClick={() =>
+                                        setBucketSel((prev) => {
+                                          const next = new Set(prev);
+                                          if (next.has(bkey)) next.delete(bkey);
+                                          else next.add(bkey);
+                                          return next;
+                                        })
+                                      }
+                                    >
                                       <span className="min-w-0">
                                         <span className="block truncate text-sm font-medium">{b.title}</span>
                                         <span className="block truncate text-[11px] text-muted-foreground">{b.hint}</span>
@@ -733,13 +853,23 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
                                   </div>
                                   {open && (
                                     <div className="app-scroll mt-2 max-h-44 space-y-0.5 overflow-auto rounded-md bg-muted/30 p-2">
-                                      {b.files.map((f) => (
-                                        <div key={f.p} className="flex items-center justify-between gap-2 font-mono text-[11px]">
-                                          <span className="min-w-0 truncate text-foreground/70" title={f.p}>
-                                            {f.p}
-                                          </span>
+                                      {b.files.map((f, fi) => (
+                                        <label key={f.p} className="flex cursor-pointer items-center gap-2 font-mono text-[11px] hover:bg-accent/40">
+                                          <Checkbox
+                                            id={`junk-file-check-${fi}`}
+                                            checked={bucketSel.has(bkey) || fileSel.has(f.p)}
+                                            onCheckedChange={(v) =>
+                                              setFileSel((prev) => {
+                                                const next = new Set(prev);
+                                                if (v === true) next.add(f.p);
+                                                else next.delete(f.p);
+                                                return next;
+                                              })
+                                            }
+                                          />
+                                          <span className="min-w-0 truncate text-foreground/70" title={f.p}>{f.p}</span>
                                           <span className="shrink-0 text-muted-foreground tabular-nums">{fmtBytes(f.s)}</span>
-                                        </div>
+                                        </label>
                                       ))}
                                     </div>
                                   )}
@@ -785,6 +915,16 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
                               {g.files.map((f, fi) => (
                                 <label key={`${g.id}-${fi}`} className="flex cursor-pointer items-center gap-2 rounded-md px-1 py-1 text-xs hover:bg-accent/40">
                                   <Checkbox id={`dup-check-${g.id}-${fi}`} checked={dupChecked[f.path] ?? false} onCheckedChange={(v) => setDupChecked((prev) => ({ ...prev, [f.path]: v === true }))} />
+                                  <button
+                                    type="button"
+                                    id={`dup-ignore-${g.id}-${fi}`}
+                                    title={t("Не удалять и пропускать при следующем скане")}
+                                    aria-label={t("Не удалять и пропускать при следующем скане")}
+                                    className="shrink-0 rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
+                                    onClick={() => void ignoreDuplicate(f.path)}
+                                  >
+                                    <EyeOff className="h-3.5 w-3.5" />
+                                  </button>
                                   <span className="min-w-0 flex-1 truncate font-mono" title={f.path}>{f.path}</span>
                                   <span className="hidden shrink-0 text-muted-foreground/70 sm:inline">{fmtDateTime(f.modifiedAt)}</span>
                                   <span className="shrink-0 font-mono text-muted-foreground tabular-nums">{fmtBytes(f.size)}</span>
@@ -795,6 +935,24 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
                           </div>
                         );
                       })}
+                      {ignoredPaths.length > 0 && (
+                        <div className="space-y-1 rounded-lg border border-dashed border-border px-3 py-2" id="dup-ignored-list">
+                          <div className="text-xs font-medium text-muted-foreground">{t("Игнорируемые файлы ({v1})", { v1: ignoredPaths.length })}</div>
+                          {ignoredPaths.map((p) => (
+                            <div key={p} className="flex items-center gap-2 text-[11px]">
+                              <span className="min-w-0 flex-1 truncate font-mono text-muted-foreground/70" title={p}>{p}</span>
+                              <button
+                                type="button"
+                                id={`dup-unignore-${ignoredPaths.indexOf(p)}`}
+                                className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
+                                onClick={() => void unignoreDuplicate(p)}
+                              >
+                                <RotateCcw className="h-3 w-3" />{t("Вернуть")}
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
@@ -811,6 +969,26 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
           onConfirm={runCleanup}
         />
       )}
+      {confirm === "junk-del" && (
+        <ConfirmOverlay
+          id="confirm-junk-del-dialog"
+          title={t("Переместить в корзину?")}
+          body={t("Выбранные файлы ({v1}) будут перемещены в корзину — их можно восстановить.", { v1: junkSelection.count })}
+          confirmLabel={t("Удалить в корзину")}
+          onCancel={() => setConfirm(null)}
+          onConfirm={() => void deleteJunk(false)}
+        />
+      )}
+      {confirm === "junk-del-permanent" && (
+        <ConfirmOverlay
+          id="confirm-junk-del-permanent-dialog"
+          title={t("Удалить навсегда?")}
+          body={t("Файлы будут удалены безвозвратно, минуя корзину. Восстановить их нельзя.")}
+          confirmLabel={t("Удалить навсегда")}
+          onCancel={() => setConfirm(null)}
+          onConfirm={() => void deleteJunk(true)}
+        />
+      )}
       {confirm === "dup" && (
         <ConfirmOverlay
           id="confirm-dup-dialog"
@@ -824,24 +1002,3 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
     </div>
   );
 }
-
-/** Круговой график: при очистке — вращающийся индикатор, после — доля освобождённого (RingProgress дизайн-системы). */
-function CleanRing({ fraction, label, sub, running }: { fraction?: number; label?: string; sub?: string; running?: boolean }) {
-  return (
-    <RingProgress
-      running={running}
-      fraction={fraction}
-      testId="clean-ring"
-      center={
-        !running && (
-          <>
-            <div className="text-xl font-bold tabular-nums">{label}</div>
-            {sub && <div className="mt-0.5 text-[11px] text-muted-foreground">{sub}</div>}
-          </>
-        )
-      }
-    />
-  );
-}
-
-/** Отметка нескольких дисков: по умолчанию выбран только системный. */
