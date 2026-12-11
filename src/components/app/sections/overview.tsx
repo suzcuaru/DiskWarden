@@ -2,14 +2,13 @@
 
 import { t, plural, numberLocale } from "@/lib/i18n";
 
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { AlertTriangle, Database, HardDrive, Signal } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { fmtBytes } from "@/lib/format";
-import { Badge, DataTable, Th, DiskIcon, ProgressBar, EmptyState, HealthBadge, PageHeader, Segmented, Sparkline, StatTile, TemperatureBadge, diskAlertLevel, alertOutline, usageLevel, lifeLevel, toneText, toneFill } from "../ui-kit";
+import { Badge, DataTable, Th, DiskIcon, OsIcon, detectOs, ProgressBar, EmptyState, HealthBadge, PageHeader, Segmented, Sparkline, StatTile, TemperatureBadge, diskAlertLevel, alertOutline, usageLevel, lifeLevel, toneText, toneFill } from "../ui-kit";
 import { CustomTooltip } from "../custom-tooltip";
 import { driveTypeLabel } from "./disk/life";
-import { Button } from "@/components/ui/button";
 import type { DiskDTO, StateDTO } from "@/lib/types";
 
 interface OverviewProps {
@@ -46,6 +45,12 @@ const iconTone = (alert: ReturnType<typeof diskAlertLevel>) =>
  */
 export function OverviewSection({ state, onOpenDisk }: OverviewProps) {
   const stats = state.stats;
+  // линейный график общего объёма: занятость всех дисков, суммированная по моментам опроса
+  const totalSpark = useMemo(() => {
+    const byT = new Map<number, number>();
+    for (const d of state.disks) for (const p of d.sparkline) byT.set(p.t, (byT.get(p.t) ?? 0) + p.used);
+    return [...byT.entries()].sort((a, b) => a[0] - b[0]).map(([t, used]) => ({ t, used }));
+  }, [state.disks]);
   // сводка предупреждений: сколько дисков с проблемами и есть ли критичные
   const alertLevels = state.disks.map(diskAlertLevel);
   const alerts = alertLevels.filter(Boolean).length;
@@ -91,13 +96,14 @@ export function OverviewSection({ state, onOpenDisk }: OverviewProps) {
       />
 
       {/* сводка */}
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4" id="overview-stats">
+      {/* на широком окне — один ряд из четырёх плиток, на узком — 2×2 */}
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4" id="overview-stats">
         <StatTile
           id="stat-disks"
           testId="stat-disks"
           label={t("Диски")}
           value={String(stats.disks)}
-          sub={`${stats.localDisks} ${plural(stats.localDisks, "локальный", "локальных", "локальных")} · ${stats.networkDisks} ${plural(stats.networkDisks, "сетевой", "сетевых", "сетевых")}`}
+          sub={`${stats.localDisks} ${t("лок.")} · ${stats.networkDisks} ${t("сет.")}`}
           icon={<HardDrive className="h-3.5 w-3.5 text-success" />}
         />
         <StatTile
@@ -107,6 +113,7 @@ export function OverviewSection({ state, onOpenDisk }: OverviewProps) {
           value={fmtBytes(stats.totalBytes, 0)}
           sub={stats.networkDisks > 0 ? t("включая сетевые тома") : t("локальные тома")}
           icon={<Database className="h-3.5 w-3.5 text-teal-500" />}
+          sparkline={totalSpark}
         />
         <StatTile
           id="stat-free"
@@ -204,26 +211,19 @@ function CardView({ disk, onOpen }: { disk: DiskDTO; onOpen: () => void }) {
           <CustomTooltip id={`ov-name-${disk.code}`} className="min-w-0" content={<span className="break-all font-semibold">{disk.name}</span>}>
             <div className="min-w-0 truncate text-sm font-semibold">{disk.name}</div>
           </CustomTooltip>
-          <button
-            type="button"
-            id={`btn-disk-open-${disk.code}`}
-            onClick={(e) => {
-              e.stopPropagation();
-              onOpen();
-            }}
-            className="ml-auto inline-flex shrink-0 items-center rounded-lg border border-border bg-muted/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground transition-colors hover:border-success/40 hover:bg-success/10 hover:text-success"
-            aria-label={t("Открыть вкладку диска {v1}", { v1: (disk.name) })}
-          >
-            {t("Открыть")}
-          </button>
+          {/* système-диск: значок ОС сразу после названия */}
+          {disk.isSystem && (
+            <span className="inline-flex shrink-0 items-center text-muted-foreground" title={t("Системный")}>
+              <OsIcon os={detectOs()} className="h-4 w-4" />
+            </span>
+          )}
         </div>
 
-        {/* бейджи и модель: тип подключения, «Системный», тип носителя, серийный номер */}
+        {/* бейджи и модель: тип подключения, тип носителя, серийный номер */}
         <div className="flex min-w-0 items-center gap-2 text-[10px] text-muted-foreground">
           <Badge variant={disk.kind === "network" ? "teal" : disk.kind === "portable" ? "accent" : "neutral"} testId={`kind-badge-${disk.kind}`}>
             {disk.kind === "network" ? t("Сеть · {v1}", { v1: (disk.protocol ?? "SMB") }) : disk.kind === "portable" ? t("Устройство · MTP") : t("Локальный")}
           </Badge>
-          {disk.isSystem && <span className="shrink-0 whitespace-nowrap font-medium">{t("Системный")}</span>}
           <span className="shrink-0 whitespace-nowrap">{driveTypeLabel(disk.driveType)}</span>
           {/* модель приоритетнее: серийный номер — вторая строка тултипа и разряд модели в 11px */}
           <CustomTooltip
@@ -240,17 +240,18 @@ function CardView({ disk, onOpen }: { disk: DiskDTO; onOpen: () => void }) {
           </CustomTooltip>
         </div>
 
-        {/* занятость: процент, бар, занято/свободно справа */}
+        {/* занятость: процент сверху, гигабайты снизу, бар справа */}
         <div className="flex items-center gap-3">
-          <div className={cn("shrink-0 text-2xl font-bold leading-none tabular-nums", usageTone)}>
-            {disk.kind === "portable" ? "—" : disk.usagePercent.toFixed(0)}
-            <span className="ml-0.5 text-sm font-semibold text-muted-foreground"> %</span>
+          <div className="shrink-0">
+            <div className={cn("text-2xl font-bold leading-none tabular-nums", usageTone)}>
+              {disk.kind === "portable" ? "—" : disk.usagePercent.toFixed(0)}
+              <span className="ml-0.5 text-sm font-semibold text-muted-foreground"> %</span>
+            </div>
+            <div className="mt-1 text-[10px] leading-tight text-muted-foreground tabular-nums">
+              {fmtBytes(disk.usedBytes, 1)} / {fmtBytes(disk.totalBytes, 0)} · {t("свободно")} {fmtBytes(disk.freeBytes, 1)}
+            </div>
           </div>
           <ProgressBar className="min-w-0 flex-1" value={disk.kind === "portable" ? 0 : disk.usagePercent} fillClassName={usageFill} ariaLabel={t("Занято {v1}%", { v1: (disk.usagePercent.toFixed(1)) })} />
-          <div className="shrink-0 text-right text-[10px] leading-tight text-muted-foreground tabular-nums">
-            <div>{t("занято")} {fmtBytes(disk.usedBytes, 1)} {t("из")} {fmtBytes(disk.totalBytes, 0)}</div>
-            <div className="font-medium text-foreground/80">{t("свободно")} {fmtBytes(disk.freeBytes, 1)}</div>
-          </div>
         </div>
 
         {/* мета: температура · ресурс · здоровье · дельта за сутки */}
@@ -270,7 +271,6 @@ function CardView({ disk, onOpen }: { disk: DiskDTO; onOpen: () => void }) {
               className="inline-flex items-center gap-1.5 tabular-nums"
               title={t("Остаток ресурса носителя{v1}", { v1: life?.powerOnHours != null ? ` · ${t("наработка {v1} ч", { v1: life.powerOnHours.toLocaleString(numberLocale) })}` : "" })}
             >
-              {t("ресурс")}
               <ProgressBar className="w-20" size="h-1" value={lifePct} fillClassName={toneFill[lifeLevel(lifePct)]} ariaLabel={t("Остаток ресурса")} />
               <span className={cn("font-semibold", lifeTone)}>{lifePct} %</span>
             </span>
@@ -312,9 +312,10 @@ function ListRow({ disk, onOpen }: { disk: DiskDTO; onOpen: () => void }) {
         "group cursor-pointer rounded-xl border border-border bg-card px-3.5 py-2 shadow-card",
         cardHover(alert),
         alertOutline(alert),
-        // сетка: иконка | имя/модель | бар занятости | % | температура | ресурс | Здоров | тип + S/N | Открыть
+        // сетка: иконка | имя/модель | занятость (% сверху, ГБ снизу) | температура | ресурс | Здоров | тип + S/N
         "flex flex-col gap-y-2 sm:grid sm:items-center sm:gap-x-3",
-        "sm:grid-cols-[1.25rem_minmax(9rem,13rem)_minmax(9rem,13rem)_3.25rem_2.75rem_8.5rem_3.5rem_minmax(6rem,1fr)_auto]",
+        // занятости — самая широкая колонка: «393 ГБ / 476 ГБ · своб. 83.1 ГБ» должно помещаться целиком
+        "sm:grid-cols-[1.25rem_minmax(7rem,10rem)_minmax(12rem,1fr)_minmax(3rem,auto)_minmax(5.5rem,auto)_minmax(3.5rem,auto)_minmax(0,0.9fr)]",
       )}
       onClick={onOpen}
     >
@@ -326,25 +327,26 @@ function ListRow({ disk, onOpen }: { disk: DiskDTO; onOpen: () => void }) {
           <CustomTooltip id={`ov-lname-${disk.code}`} className="min-w-0" content={<span className="break-all font-semibold">{disk.name}</span>}>
             <span className="min-w-0 truncate text-sm font-semibold">{disk.name}</span>
           </CustomTooltip>
-          {disk.isSystem && <span className="shrink-0 whitespace-nowrap text-[10px] font-medium text-muted-foreground">{t("Системный")}</span>}
+          {disk.isSystem && (
+            <span className="inline-flex shrink-0 items-center text-muted-foreground" title={t("Системный")}>
+              <OsIcon os={detectOs()} className="h-3.5 w-3.5" />
+            </span>
+          )}
         </div>
         <CustomTooltip id={`ov-lmodel-${disk.code}`} className="min-w-0" content={<span className="break-all">{disk.model}</span>}>
           <div className="min-w-0 truncate text-[10px] text-muted-foreground">{disk.model}</div>
         </CustomTooltip>
       </div>
 
-      {/* занятость: бар, под ним одна строка «занято X из Y · свободно Z» */}
+      {/* занятость: процент сверху, гигабайты снизу. Бара нет — в узкой строке
+          не хватает места, остаются только числа */}
       <div className="min-w-0">
-        <ProgressBar value={disk.usagePercent} fillClassName={usageFill} ariaLabel={t("Занято {v1}%", { v1: (disk.usagePercent.toFixed(1)) })} />
-        <div className="mt-0.5 truncate text-[10px] leading-tight text-muted-foreground tabular-nums">
-          {t("Занято")} {fmtBytes(disk.usedBytes, 1)} {t("из")} {fmtBytes(disk.totalBytes, 0)} · {t("своб.")} {fmtBytes(disk.freeBytes, 1)}
+        <div className={cn("text-lg font-bold leading-none tabular-nums", usageTone)}>
+          {disk.usagePercent.toFixed(0)}<span className="ml-0.5 text-xs font-semibold text-muted-foreground">%</span>
         </div>
-      </div>
-
-      {/* крупный процент: цифры в фиксированной коробке, % частью числа */}
-      <div className={cn("flex shrink-0 items-center justify-end", usageTone)}>
-        <span className="w-8 text-right text-xl font-bold leading-none tabular-nums">{disk.usagePercent.toFixed(0)}</span>
-        <span className="ml-0.5 text-sm font-bold leading-none tabular-nums">%</span>
+        <div className="mt-0.5 truncate text-[10px] leading-tight text-muted-foreground tabular-nums">
+          {fmtBytes(disk.usedBytes, 1)} / {fmtBytes(disk.totalBytes, 0)} · {t("своб.")} {fmtBytes(disk.freeBytes, 1)}
+        </div>
       </div>
 
       {/* температура; нет данных — прочерк вместо пунктирного кружка */}
@@ -388,21 +390,6 @@ function ListRow({ disk, onOpen }: { disk: DiskDTO; onOpen: () => void }) {
           </CustomTooltip>
         )}
       </div>
-
-      <Button
-        type="button"
-        id={`btn-disk-open-${disk.code}`}
-        onClick={(e) => {
-          e.stopPropagation();
-          onOpen();
-        }}
-        variant="outline"
-        size="sm"
-        className="shrink-0 rounded-lg px-2 text-xs font-medium text-muted-foreground hover:border-success/40 hover:bg-success/10 hover:text-success sm:ml-auto"
-        aria-label={t("Открыть вкладку диска {v1}", { v1: (disk.name) })}
-      >
-        {t("Открыть")}
-      </Button>
     </div>
   );
 }
@@ -416,19 +403,17 @@ function DiskTable({ disks, onOpenDisk }: { disks: DiskDTO[]; onOpenDisk: (diskI
         <tr>
           <Th>{t("Диск")}</Th>
           <Th className="hidden sm:table-cell">{t("Модель")}</Th>
-          <Th className="w-56">{t("Занято")}</Th>
+          <Th className="w-32">{t("Занято")}</Th>
           <Th className="text-right">{t("Свободно")}</Th>
           <Th className="text-right">{t("Температура")}</Th>
           <Th className="text-right">{t("Ресурс")}</Th>
           <Th className="text-center">{t("Состояние")}</Th>
-          <Th />
         </tr>
       }
       rows={
         <>
           {disks.map((d) => {
             const usageTone = toneText[usageLevel(d.usagePercent)];
-            const usageFill = toneFill[usageLevel(d.usagePercent)];
             const lifePct = d.driveLife?.lifeLeftPercent ?? null;
             return (
               <tr
@@ -445,7 +430,11 @@ function DiskTable({ disks, onOpenDisk }: { disks: DiskDTO[]; onOpenDisk: (diskI
                     <CustomTooltip id={`ov-tname-${d.code}`} className="min-w-0" content={<span className="break-all font-semibold">{d.name}</span>}>
                       <span className="min-w-0 truncate font-medium">{d.name}</span>
                     </CustomTooltip>
-                    {d.isSystem && <span className="shrink-0 whitespace-nowrap text-sm font-medium text-muted-foreground">{t("Системный")}</span>}
+                    {d.isSystem && (
+                      <span className="inline-flex shrink-0 items-center text-muted-foreground" title={t("Системный")}>
+                        <OsIcon os={detectOs()} className="h-4 w-4" />
+                      </span>
+                    )}
                   </span>
                 </td>
                 <td className="hidden px-3 py-2 sm:table-cell">
@@ -453,31 +442,17 @@ function DiskTable({ disks, onOpenDisk }: { disks: DiskDTO[]; onOpenDisk: (diskI
                     <span className="block w-full truncate text-xs text-muted-foreground">{d.model}</span>
                   </CustomTooltip>
                 </td>
+                {/* в таблице места мало: только числа — процент сверху, гигабайты снизу */}
                 <td className="px-3 py-2">
-                  <ProgressBar value={d.usagePercent} fillClassName={usageFill} ariaLabel={t("Занято {v1}%", { v1: (d.usagePercent.toFixed(1)) })} />
-                  <div className="mt-1 flex justify-between text-[11px] text-muted-foreground tabular-nums">
-                    <span>{fmtBytes(d.usedBytes, 1)}</span>
-                    <span className={cn("font-semibold", usageTone)}>{d.usagePercent.toFixed(0)} %</span>
+                  <div className={cn("text-sm font-bold leading-none tabular-nums", usageTone)}>{d.usagePercent.toFixed(0)} %</div>
+                  <div className="mt-1 text-[11px] leading-tight text-muted-foreground tabular-nums">
+                    {fmtBytes(d.usedBytes, 1)} / {fmtBytes(d.totalBytes, 0)}
                   </div>
                 </td>
                 <td className="px-3 py-2 text-right font-mono text-xs tabular-nums">{fmtBytes(d.freeBytes, 1)}</td>
                 <td className="px-3 py-2 text-right tabular-nums">{d.temperatureC !== null ? <TemperatureBadge tempC={d.temperatureC} /> : <span className="text-muted-foreground">—</span>}</td>
                 <td className="px-3 py-2 text-right tabular-nums">{lifePct !== null ? <span className={cn("font-semibold", toneText[lifeLevel(lifePct)])}>{lifePct} %</span> : <span className="text-muted-foreground">—</span>}</td>
                 <td className="px-3 py-2 text-center"><HealthBadge health={d.health} /></td>
-                <td className="px-3 py-2 text-right">
-                  <button
-                    type="button"
-                    id={`btn-disk-open-${d.code}`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onOpenDisk(d.id);
-                    }}
-                    className="inline-flex items-center gap-1 rounded-lg border border-border bg-muted/40 px-2.5 py-1 text-[11px] font-medium text-muted-foreground transition-colors hover:border-success/40 hover:bg-success/10 hover:text-success"
-                    aria-label={t("Открыть вкладку диска {v1}", { v1: (d.name) })}
-                  >
-                    {t("Открыть")}
-                  </button>
-                </td>
               </tr>
             );
           })}

@@ -15,20 +15,24 @@ mod dto;
 mod index;
 mod logs;
 mod mon;
+mod maint;
 mod space;
 mod system;
 
 use archive::{api_archive_delete, api_archive_get, api_archive_post, api_archive_preview, api_archive_put, api_archive_run, api_dup_delete, api_dup_ignore, api_dup_ignored, api_dup_scan, api_dup_unignore};
 use auth::{api_access, api_access_apikey, api_admin_reset, api_auth_login, api_auth_logout, is_authenticated, is_public_read};
 use cleanup::{api_cleanup_progress, api_cleanup_quick, api_cleanup_run, api_cleanup_scan, api_junk_categories, api_rule_delete, api_rule_put, api_rule_run, api_rules_get, api_rules_post};
-use disks::{api_disk_activity, api_disk_details, api_state};
+use disks::{api_disk_activity, api_disk_analytics, api_disk_details, api_state};
 use dto::settings_dto;
 pub use dto::settings_dto as settings_dto_pub;
+
+pub(crate) use dto::db_size_bytes;
 use index::{api_index_get, api_index_put, api_index_reveal, api_index_scan, api_index_search};
 use logs::{api_logs_delete, api_logs_export, api_logs_get};
+use maint::{api_maintenance_backup, api_maintenance_backup_delete, api_maintenance_backup_restore, api_maintenance_compact, api_maintenance_get, api_maintenance_summarize};
 use mon::{api_monitor_approve, api_monitor_delete, api_monitors, api_v1_disk, api_v1_disks, api_v1_logs, api_v1_overview, api_v1_pair, api_v1_ping};
-use space::{api_space_cancel, api_space_delete, api_space_list, api_space_progress, api_space_scan};
-use system::{api_app_exit, api_app_open, api_app_window, api_locales, api_locale_dict, api_open_url, api_pick_folder, api_root, api_settings_get, api_settings_put, api_tray_hide, api_update_check, api_update_install};
+use space::{api_space_cancel, api_space_compress, api_space_delete, api_space_list, api_space_move, api_space_open, api_space_progress, api_space_scan};
+use system::{api_app_exit, api_app_open, api_app_window, api_locales, api_locale_dict, api_open_url, api_pick_folder, api_root, api_settings_get, api_settings_put, api_tray_hide, api_update_check, api_update_install, api_update_status};
 
 use crate::db::Db;
 use axum::extract::{ConnectInfo, State};
@@ -64,7 +68,7 @@ pub struct AppState {
     pub port: std::sync::Arc<std::sync::atomic::AtomicU16>,
 }
 
-pub const VERSION: &str = "2.7.0";
+pub const VERSION: &str = "2.7.1";
 
 /// Уровень доступа запроса: полный или только просмотр (сеть без пароля).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -230,6 +234,7 @@ fn api_routes() -> Router<SharedState> {
         .route("/state", get(api_state))
         .route("/disks/{id}", get(api_disk_details))
         .route("/disks/{id}/activity", get(api_disk_activity))
+        .route("/disks/{id}/analytics", get(api_disk_analytics))
         .route("/settings", get(api_settings_get).put(api_settings_put))
         .route("/junk/categories", get(api_junk_categories))
         .route("/cleanup/scan", post(api_cleanup_scan))
@@ -255,11 +260,21 @@ fn api_routes() -> Router<SharedState> {
         .route("/open-url", post(api_open_url))
         .route("/update/check", get(api_update_check))
         .route("/update/install", post(api_update_install))
+        .route("/update/status", get(api_update_status))
         .route("/space/scan", post(api_space_scan))
         .route("/space/progress", get(api_space_progress))
         .route("/space/cancel", post(api_space_cancel))
         .route("/space/list", get(api_space_list))
         .route("/space/delete", post(api_space_delete))
+        .route("/space/open", post(api_space_open))
+        .route("/space/move", post(api_space_move))
+        .route("/space/compress", post(api_space_compress))
+        .route("/maintenance", get(api_maintenance_get))
+        .route("/maintenance/backup", post(api_maintenance_backup))
+        .route("/maintenance/backup/delete", post(api_maintenance_backup_delete))
+        .route("/maintenance/backup/restore", post(api_maintenance_backup_restore))
+        .route("/maintenance/compact", post(api_maintenance_compact))
+        .route("/maintenance/summarize", post(api_maintenance_summarize))
         .route("/index/{disk_id}", put(api_index_put))
         .route("/index/{disk_id}/scan", post(api_index_scan))
         .route("/logs", get(api_logs_get).delete(api_logs_delete))

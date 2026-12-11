@@ -6,7 +6,7 @@
 import { t, plural, numberLocale } from "@/lib/i18n";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { ChevronDown, Copy, EyeOff, HardDriveDownload, Network, RotateCcw, Search, Sparkles, Trash2 } from "lucide-react";
+import { ChevronDown, Copy, EyeOff, HardDriveDownload, Network, RotateCcw, Search, SlidersHorizontal, Sparkles, Trash2 } from "lucide-react";
 import { toast } from "@/hooks/use-toast";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -34,6 +34,8 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
   const [junkOld, setJunkOld] = useState(true);
   const [junkKnown, setJunkKnown] = useState(true);
   const [dupMinMb, setDupMinMb] = useState(50);
+  // панель параметров поиска: по умолчанию свёрнута, раскрывается по кнопке в шапке
+  const [optsOpen, setOptsOpen] = useState(false);
 
   const [scan, setScan] = useState<ScanResponse | null>(null);
   const [checked, setChecked] = useState<Record<string, boolean>>({});
@@ -449,40 +451,77 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
 
       {/* панель-обёртка убрана по просьбе пользователя; кнопка сканирования переехала в статус-бар */}
       <div className="space-y-3">
-          {/* опции: дубликаты по умолчанию выключены */}
-          <div className="flex flex-col gap-3 rounded-lg border border-border bg-muted/30 px-3 py-2.5" id="dup-options">
-            <SwitchRow
-              id="dup-toggle"
-              label={t("Также искать дубликаты")}
-              hint={t("Одинаковые по содержимому файлы на выбранных дисках. Самая свежая копия остаётся. Занимает заметно больше времени, чем поиск мусора.")}
-              checked={withDup}
-              onChange={setWithDup}
-            />
-            {withDup && (
-              <div className="flex flex-wrap items-center gap-3" id="dup-minsize-block">
-                <span className="text-[11px] text-muted-foreground">{t("Мин. размер файла")}</span>
-                <Slider id="dup-minsize-slider" value={[dupMinMb]} min={1} max={500} step={1} onValueChange={(v) => setDupMinMb(v[0] ?? 50)} className="w-48" aria-label={t("Минимальный размер файла")} />
-                <span className="w-20 font-mono text-xs font-medium text-foreground tabular-nums">{dupMinMb} {t("МБ")}</span>
+          {/* параметры поиска: сворачиваемая панель, по умолчанию закрыта.
+              В шапке — краткая сводка того, что включено, чтобы не раскрывать лишний раз */}
+          <div className="overflow-hidden rounded-lg border border-border bg-card/50" id="dup-options">
+            <button
+              type="button"
+              id="dup-options-toggle"
+              aria-expanded={optsOpen}
+              onClick={() => setOptsOpen((v) => !v)}
+              className="flex w-full items-center gap-3 px-3 py-2.5 text-left transition-colors hover:bg-accent/40"
+            >
+              <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-info/10">
+                <SlidersHorizontal className="h-4 w-4 text-info" />
+              </span>
+              <span className="min-w-0 flex-1">
+                <span className="block text-sm font-medium">{t("Параметры поиска")}</span>
+                <span className="block truncate text-[11px] text-muted-foreground" id="dup-options-summary">
+                  {[junkBig && t("Большие файлы"), junkOld && t("Старые файлы"), junkKnown && t("Известный мусор")].filter(Boolean).join(" · ") || t("Только дубликаты")}
+                  {withDup ? ` · ${t("Дубликаты")} ≥ ${dupMinMb} ${t("МБ")}` : ""}
+                </span>
+              </span>
+              <ChevronDown className={cn("h-4 w-4 shrink-0 text-muted-foreground transition-transform duration-150", optsOpen && "rotate-180")} />
+            </button>
+
+            {optsOpen && (
+              <div className="space-y-3 border-t border-border px-3 py-3">
+                {/* дубликаты */}
+                <div className="space-y-2.5" id="dup-block">
+                  <SwitchRow
+                    id="dup-toggle"
+                    label={t("Также искать дубликаты")}
+                    hint={t("Одинаковые по содержимому файлы на выбранных дисках. Самая свежая копия остаётся. Занимает заметно больше времени, чем поиск мусора.")}
+                    checked={withDup}
+                    onChange={setWithDup}
+                  />
+                  {withDup && (
+                    <div className="flex flex-wrap items-center gap-3 pl-1" id="dup-minsize-block">
+                      <span className="text-[11px] text-muted-foreground">{t("Мин. размер файла")}</span>
+                      <Slider id="dup-minsize-slider" value={[dupMinMb]} min={1} max={500} step={1} onValueChange={(v) => setDupMinMb(v[0] ?? 50)} className="w-48" aria-label={t("Минимальный размер файла")} />
+                      <span className="w-20 font-mono text-xs font-medium text-foreground tabular-nums">{dupMinMb} {t("МБ")}</span>
+                    </div>
+                  )}
+                </div>
+
+                {/* алгоритмы поиска мусора */}
+                <div className="space-y-2" id="junk-algos">
+                  <span className="block text-[11px] font-medium uppercase tracking-wide text-muted-foreground">{t("Алгоритмы поиска мусора")}</span>
+                  <div className="grid gap-2 sm:grid-cols-3">
+                    {[
+                      { id: "big", label: t("Большие файлы"), note: t("от 100 МБ"), on: junkBig, set: setJunkBig },
+                      { id: "old", label: t("Старые файлы"), note: t("180+ дней, от 10 МБ"), on: junkOld, set: setJunkOld },
+                      { id: "known", label: t("Известный мусор"), note: t("tmp/dmp/old, кэш-папки, логи 30+ дней"), on: junkKnown, set: setJunkKnown },
+                    ].map((a) => (
+                      <label
+                        key={a.id}
+                        id={`junk-algo-${a.id}-label`}
+                        className={cn(
+                          "flex cursor-pointer items-start gap-2.5 rounded-lg border px-2.5 py-2 text-xs transition-colors",
+                          a.on ? "border-info/30 bg-info/10" : "border-border bg-muted/20 hover:bg-accent/40",
+                        )}
+                      >
+                        <Switch id={`junk-algo-${a.id}`} checked={a.on} onCheckedChange={a.set} aria-label={a.label} className="mt-0.5" />
+                        <span className="min-w-0">
+                          <span className="block font-medium">{a.label}</span>
+                          <span className="block text-[11px] text-muted-foreground">{a.note}</span>
+                        </span>
+                      </label>
+                    ))}
+                  </div>
+                </div>
               </div>
             )}
-            <div className="flex flex-wrap items-center gap-x-6 gap-y-2 border-t border-border pt-2.5" id="junk-algos">
-              <span className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">{t("Алгоритмы поиска мусора")}</span>
-              <label className="flex cursor-pointer items-center gap-2 text-xs" id="junk-algo-big-label">
-                <Switch id="junk-algo-big" checked={junkBig} onCheckedChange={setJunkBig} aria-label={t("Большие файлы")} />
-                {t("Большие файлы")}
-                <span className="text-[11px] text-muted-foreground/70">{t("от 100 МБ")}</span>
-              </label>
-              <label className="flex cursor-pointer items-center gap-2 text-xs" id="junk-algo-old-label">
-                <Switch id="junk-algo-old" checked={junkOld} onCheckedChange={setJunkOld} aria-label={t("Старые файлы")} />
-                {t("Старые файлы")}
-                <span className="text-[11px] text-muted-foreground/70">{t("180+ дней, от 10 МБ")}</span>
-              </label>
-              <label className="flex cursor-pointer items-center gap-2 text-xs" id="junk-algo-known-label">
-                <Switch id="junk-algo-known" checked={junkKnown} onCheckedChange={setJunkKnown} aria-label={t("Известный мусор")} />
-                {t("Известный мусор")}
-                <span className="text-[11px] text-muted-foreground/70">{t("tmp/dmp/old, кэш-папки, логи 30+ дней")}</span>
-              </label>
-            </div>
           </div>
 
           {/* список дисков: строка на диск с собственной кнопкой «Проверить» */}

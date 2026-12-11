@@ -2,11 +2,27 @@
 // правил по расписанию/триггерам, удержание журнала и истории.
 use crate::db::{get_setting, log_event, new_id, now_ms, Db};
 use rusqlite::params;
+use std::sync::Arc;
 
 pub fn spawn(db: std::sync::Arc<Db>) {
+    let db_clone = Arc::clone(&db);
     std::thread::spawn(move || loop {
-        tick(&db);
+        tick(&db_clone);
         std::thread::sleep(std::time::Duration::from_secs(30));
+    });
+    // авто-проверка обновлений (настройка autoUpdateCheck, по умолчанию вкл.):
+    // опрашиваем настройку раз в 10 минут, сама проверка кэшируется на час
+    let db_clone2 = Arc::clone(&db);
+    std::thread::spawn(move || loop {
+        let on = db_clone2
+            .0
+            .lock()
+            .map(|c| crate::db::get_setting(&c, "autoUpdateCheck").map(|v| v != "false").unwrap_or(true))
+            .unwrap_or(true);
+        if on {
+            let _ = crate::update::check_latest(false);
+        }
+        std::thread::sleep(std::time::Duration::from_secs(600));
     });
 }
 
@@ -169,28 +185,65 @@ pub fn tick(db: &Db) {
         }
     }
 
-    // 3) удержание журнала
-    let retention: i64 = get_setting(&conn, "logRetentionDays")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(30);
+    // 3) удержание журнала и 4) суммаризация истории — раз в час: сырые замеры
+    //    старше historyDays сворачиваются в дневные строки (аналитика за год
+    //    остаётся, база не растёт), события журнала — в дневные счётчики
     let last_ret: i64 = get_setting(&conn, "_lastRetention")
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
-    if now - last_ret > 600_000 {
-        let _ = conn.execute(
-            "DELETE FROM EventLog WHERE createdAt < ?1",
-            params![now - retention * 86_400_000],
-        );
+    if now - last_ret > 3_600_000 {
+        let _ = crate::maintenance::summarize(&conn, now);
         crate::db::set_setting(&conn, "_lastRetention", &now.to_string());
     }
 
-    // 4) обрезка истории старше 35 дней
-    let last_trim: i64 = get_setting(&conn, "_lastHistoryTrim")
+    // 5) автосжатие: база доросла до порога — свернуть историю и перестроить файл
+    //    (не чаще раза в 6 часов: VACUUM на большой базе занимает время)
+    let last_compact: i64 = get_setting(&conn, "_lastAutoCompact")
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
-    if now - last_trim > 3_600_000 {
-        let _ = conn.execute("DELETE FROM DiskHistory WHERE recordedAt < ?1", params![now - 35 * 86_400_000]);
-        crate::db::set_setting(&conn, "_lastHistoryTrim", &now.to_string());
+    if get_setting(&conn, "dbCompactAuto").map(|v| v != "false").unwrap_or(true) && now - last_compact > 6 * 3_600_000 {
+        let limit: i64 = get_setting(&conn, "dbCompactMb")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(200)
+            .clamp(10, 1_000_000);
+        if crate::db_size_bytes() >= limit * 1_048_576 {
+            let (before, after, h, l) = crate::maintenance::compact(&mut conn, now).unwrap_or((0, 0, 0, 0));
+            crate::db::set_setting(&conn, "_lastAutoCompact", &now.to_string());
+            drop(conn);
+            let conn = db.0.lock().unwrap();
+            log_event(
+                &conn,
+                "system",
+                "success",
+                &format!(
+                    "База сжата автоматически: {} → {} (свёрнуто замеров: {h}, событий: {l})",
+                    crate::ops::gb_label(before),
+                    crate::ops::gb_label(after)
+                ),
+                None,
+            );
+            return;
+        }
+    }
+
+    // 6) резервная копия по расписанию (ежедневно или в выбранный день недели)
+    if get_setting(&conn, "backupAuto").map(|v| v != "false").unwrap_or(true) {
+        let (h, m) = parse_hm(&get_setting(&conn, "backupTime").unwrap_or_else(|| "03:00".into())).unwrap_or((3, 0));
+        let day: i64 = get_setting(&conn, "backupDay").and_then(|v| v.parse().ok()).unwrap_or(6);
+        let weekly = get_setting(&conn, "backupFreq").map(|v| v == "weekly").unwrap_or(false);
+        let days: Vec<i64> = if weekly { vec![day.clamp(0, 6)] } else { Vec::new() };
+        let last: i64 = crate::maintenance::last_backup_at().or_else(|| get_setting(&conn, "_lastBackupAt").and_then(|v| v.parse().ok())).unwrap_or(0);
+        let due = next_occurrence(last, h, m, &days).is_some_and(|n| now >= n);
+        if due {
+            let keep: usize = get_setting(&conn, "backupKeep").and_then(|v| v.parse().ok()).unwrap_or(7).clamp(1, 60) as usize;
+            match crate::maintenance::create_backup(&conn, keep) {
+                Ok(b) => {
+                    crate::db::set_setting(&conn, "_lastBackupAt", &now.to_string());
+                    log_event(&conn, "system", "success", &format!("Резервная копия создана автоматически: {}", b.name), None);
+                }
+                Err(e) => log_event(&conn, "system", "warning", &format!("Не удалось создать резервную копию: {e}"), None),
+            }
+        }
     }
 }
 

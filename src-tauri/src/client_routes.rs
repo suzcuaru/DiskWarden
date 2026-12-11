@@ -4,7 +4,7 @@
 
 use std::sync::Mutex;
 use tauri::http::{Request, Response};
-use tauri::Manager;
+use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 
 /// Дескриптор приложения для обработчика протокола (ставится в setup).
 static APP: Mutex<Option<tauri::AppHandle>> = Mutex::new(None);
@@ -44,6 +44,7 @@ pub fn handle_local(path: &str, req: &Request<Vec<u8>>) -> Option<Response<Vec<u
         "/api/app/exit" => Some(api_app_exit()),
         "/api/tray/hide" => Some(api_tray_hide()),
         "/api/pick-folder" => Some(api_pick_folder()),
+        "/api/app/space" => Some(api_app_space(req.body())),
         "/api/open-url" => Some(api_open_url(req.body())),
         _ => None,
     }
@@ -71,7 +72,9 @@ fn api_app_window(body: &[u8]) -> Response<Vec<u8>> {
     let v = body_json(body);
     let action = v.get("action").and_then(|x| x.as_str()).unwrap_or("");
     let Some(app) = app() else { return err(503, "приложение недоступно") };
-    let Some(w) = app.get_webview_window("main") else { return err(404, "окно недоступно") };
+    // необязательное поле «window» — имя окна (по умолчанию главное)
+    let name = v.get("window").and_then(|x| x.as_str()).unwrap_or("main").to_string();
+    let Some(w) = app.get_webview_window(name.as_str()) else { return err(404, "окно недоступно") };
     let r = match action {
         "minimize" => w.minimize(),
         "maximize" => {
@@ -89,6 +92,39 @@ fn api_app_window(body: &[u8]) -> Response<Vec<u8>> {
         Ok(()) => no_content(),
         Err(e) => err(500, &e.to_string()),
     }
+}
+
+/// Открыть (или вывести на передний план) отдельное окно «Анализ места».
+/// Повторное нажатие не создаёт вторую копию — существующее окно получает фокус.
+fn api_app_space(body: &[u8]) -> Response<Vec<u8>> {
+    let v = body_json(body);
+    let disk = v.get("diskCode").and_then(|x| x.as_str()).unwrap_or("");
+    let Some(app) = app() else { return err(503, "приложение недоступно") };
+    let label = "space";
+    if let Some(w) = app.get_webview_window(label) {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+        return no_content();
+    }
+    let base = crate::client_shell::base_url();
+    let url: tauri::Url = format!("{base}/space.html?disk={}", urlencoding(disk)).parse().unwrap_or_else(|_| "http://127.0.0.1/".parse().unwrap());
+    match WebviewWindowBuilder::new(&app, label, WebviewUrl::External(url))
+        .title("DiskWarden — Анализ места")
+        .inner_size(1120.0, 760.0)
+        .min_inner_size(820.0, 560.0)
+        .resizable(true)
+        .center()
+        .build()
+    {
+        Ok(_) => no_content(),
+        Err(e) => err(500, &e.to_string()),
+    }
+}
+
+/// Минимальная кодировка query-параметра (буква диска/код — только безопасные символы).
+fn urlencoding(s: &str) -> String {
+    s.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(16).collect()
 }
 
 /// Завершить работу КЛИЕНТА (служба продолжает работать).

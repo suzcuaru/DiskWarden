@@ -223,6 +223,9 @@ export function RulesSection({ state, refresh, createDiskId, onConsumedCreate }:
             {state.settings.rulesPaused && (
               <Badge variant="warning" dot>{t("Движок на паузе")}</Badge>
             )}
+            <Button id="btn-rule-create" onClick={openCreate}>
+              <Plus className="h-4 w-4" />
+              {t("Создать правило")}</Button>
             <Segmented<RulesView>
               id="rules-viewmode"
               ariaLabel={t("Профиль отображения")}
@@ -234,9 +237,6 @@ export function RulesSection({ state, refresh, createDiskId, onConsumedCreate }:
                 { value: "table", label: t("Таблица") },
               ]}
             />
-            <Button id="btn-rule-create" onClick={openCreate}>
-              <Plus className="h-4 w-4" />
-              {t("Создать правило")}</Button>
           </>
         }
       />

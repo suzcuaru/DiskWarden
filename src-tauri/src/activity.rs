@@ -28,7 +28,6 @@ struct PrevSample {
     at: Instant,
 }
 
-const POINTS_KEEP: usize = 90; // 90 точек: окно ≈ интервал × 90 (при 10 с ≈ 15 минут)
 const SAMPLE_EVERY_SEC_DEFAULT: u64 = 10;
 
 /// Период сэмплирования, с — задаётся из настроек (pollActivitySec) на старте и при изменении.
@@ -135,7 +134,7 @@ fn sample() {
 
         let pts = hist.entry(letter.clone()).or_default();
         pts.push(ActivityPoint { t: now, r: r_bps, w: w_bps, u: busy_pct });
-        if pts.len() > POINTS_KEEP {
+        if pts.len() > 2 && pts[0].t < now - 3_600_000 {
             pts.remove(0);
         }
     }

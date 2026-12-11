@@ -6,7 +6,7 @@ import { t, plural, lazy } from "@/lib/i18n";
 
 import { AlertTriangle } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { InfoHint } from "../../custom-tooltip";
+import { CustomTooltip, InfoHint } from "../../custom-tooltip";
 import { DataTable, Panel, Th, toneText } from "../../ui-kit";
 import type { DiskDetailsDTO } from "@/lib/types";
 // ─────────────── SMART-таблица: все атрибуты сразу, прокрутка внутри блока ───────────────
@@ -15,6 +15,30 @@ const SMART_STATUS: Record<string, { label: string; variant: "success" | "warnin
   ok: { label: () => t("Норма"), variant: "success" },
   caution: { label: () => t("Внимание"), variant: "warning" },
   critical: { label: () => t("Критично"), variant: "danger" },
+});
+
+/** Что означает атрибут — показываем при наведении на его название. */
+const SMART_ATTR_INFO: Record<number, string> = lazy({
+  0: () => t("Служебный атрибут SMART: смысл зависит от производителя диска."),
+  5: () => t("Переназначенные секторы: диск заменил повреждённые участки из резерва. Рост означает износ поверхности."),
+  9: () => t("Наработка: суммарное время работы диска в часах."),
+  12: () => t("Циклы включения: сколько раз диск включался."),
+  170: () => t("Доступный резерв SSD в процентах: чем меньше, тем меньше места для замены изношенных ячеек."),
+  174: () => t("Аварийные отключения: питание пропало без корректного завершения работы — риск потери данных."),
+  176: () => t("Ошибки носителя NVMe: число неисправленных или неисправимых ошибок чтения/записи."),
+  177: () => t("Сбои NVMe: количество отключений из-за ошибок контроллера."),
+  187: () => t("Нестабильные секторы: операции завершались с задержкой или таймаутом — возможны повреждения."),
+  194: () => t("Температура носителя по SMART. Высокие значения ускоряют износ."),
+  197: () => t("Переназначенные секторы (C5): повреждённые секторы ожидают замены. Рост — сигнал деградации."),
+  198: () => t("Неисправимые секторы (C6): прочитать данные не удалось — часть информации уже потеряна."),
+  199: () => t("Ошибки коррекции: число ошибок, исправленных аппаратной коррекцией. Рост говорит о проблемах носителя."),
+  231: () => t("Остаток ресурса SSD в процентах: износ ячеек памяти."),
+  241: () => t("Всего записано данных за жизнь диска (TBW) — паспортный ресурс SSD."),
+});
+
+const SMART_STATUS_INFO: Record<string, string> = lazy({
+  caution: () => t("Внимание: значение близко к порогу или есть дефекты. Проверьте диск и сделайте резервную копию."),
+  critical: () => t("Критично: порог превышен или есть неисправимые дефекты. Высокая вероятность отказа — срочно замените диск и восстановите данные из копии."),
 });
 
 export function SmartTableBlock({ smart }: { smart: DiskDetailsDTO["smart"] }) {
@@ -37,9 +61,12 @@ export function SmartTableBlock({ smart }: { smart: DiskDetailsDTO["smart"] }) {
       bodyClassName="space-y-2"
     >
       <DataTable
+        // без минимальной ширины: таблица подстраивается под панель, а не уезжает за её край
+        minWidth="min-w-0"
+        className="[&_td:first-child]:pl-2.5 [&_td:last-child]:pr-2.5 [&_th:first-child]:pl-2.5 [&_th:last-child]:pr-2.5"
         head={
           <tr>
-            <Th> ID </Th>
+            <Th className="w-8"> ID </Th>
             <Th>{t("Атрибут")}</Th>
             <Th className="text-right">{t("Значение")}</Th>
             <Th className="text-right">{t("Худшее")}</Th>
@@ -64,12 +91,25 @@ export function SmartTableBlock({ smart }: { smart: DiskDetailsDTO["smart"] }) {
                   id={`smart-row-${s.attrId}`}
                   data-status={s.status}
                 >
-                  <td className="px-3 py-2 font-mono text-xs text-muted-foreground">{String(s.attrId).padStart(2, "0")}</td>
-                  <td className="px-3 py-2">{s.name}</td>
-                  <td className="px-2 py-2 text-right font-mono text-xs tabular-nums">{s.value}</td>
-                  <td className={cn("px-2 py-2 text-right font-mono text-xs tabular-nums", !tone && "text-muted-foreground")}>{s.worst}</td>
-                  <td className={cn("hidden px-2 py-2 text-right font-mono text-xs tabular-nums sm:table-cell", !tone && "text-muted-foreground")}>{s.threshold}</td>
-                  <td className={cn("hidden px-3 py-2 text-right font-mono text-xs tabular-nums md:table-cell", !tone && "text-muted-foreground")}>{s.raw}</td>
+                  <td className="whitespace-nowrap px-2 py-1.5 font-mono text-xs text-muted-foreground">{String(s.attrId).padStart(2, "0")}</td>
+                  <td className="px-2 py-1.5">
+                    <CustomTooltip
+                      id={`smart-tt-${s.attrId}`}
+                      content={
+                        <span className="block max-w-xs space-y-1">
+                          <b className="font-semibold">{s.name}</b>
+                          <span className="block">{SMART_ATTR_INFO[s.attrId] ?? SMART_ATTR_INFO[0]}</span>
+                          {SMART_STATUS_INFO[s.status] && <span className={cn("block font-medium", st.variant === "danger" ? "text-destructive" : "text-warning")}>{SMART_STATUS_INFO[s.status]}</span>}
+                        </span>
+                      }
+                    >
+                      <span className="cursor-help whitespace-normal break-words">{s.name}</span>
+                    </CustomTooltip>
+                  </td>
+                  <td className="whitespace-nowrap px-2 py-1.5 text-right font-mono text-xs tabular-nums">{s.value}</td>
+                  <td className={cn("whitespace-nowrap px-2 py-1.5 text-right font-mono text-xs tabular-nums", !tone && "text-muted-foreground")}>{s.worst}</td>
+                  <td className={cn("hidden whitespace-nowrap px-2 py-1.5 text-right font-mono text-xs tabular-nums sm:table-cell", !tone && "text-muted-foreground")}>{s.threshold}</td>
+                  <td className={cn("hidden whitespace-nowrap px-2 py-1.5 text-right font-mono text-xs tabular-nums sm:table-cell", !tone && "text-muted-foreground")}>{s.raw}</td>
                 </tr>
               );
             })}

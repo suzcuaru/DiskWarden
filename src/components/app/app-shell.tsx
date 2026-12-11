@@ -10,19 +10,19 @@ import { cn } from "@/lib/utils";
 import { fmtBytes } from "@/lib/format";
 import { fetchJson } from "@/lib/client-api";
 import { TrayMenu } from "./tray-menu";
-import { CustomTooltip } from "./custom-tooltip";
+import { UpdatePill } from "./update-pill";
 import { BarSep, ErrorState, Spinner } from "./ui-kit";
 import { type SectionId, OverviewSection, DiskSection, CleanupSection, RulesSection, ArchiveSection, IndexSection, LogsSection, SettingsSection } from "./sections";
 import type { StateDTO } from "@/lib/types";
 
 const NAV: { id: SectionId; label: string; desc: string; icon: React.ReactNode }[] = lazy([
-  { id: "overview", label: (() => t("Обзор")), desc: (() => t("Состояние всех дисков")), icon: <LayoutDashboard className="h-5 w-5" /> },
-  { id: "cleanup", label: (() => t("Очистка")), desc: (() => t("Мусор и дубликаты")), icon: <Brush className="h-5 w-5" /> },
-  { id: "rules", label: (() => t("Правила")), desc: (() => t("Автоочистка по условию")), icon: <Activity className="h-5 w-5" /> },
-  { id: "archive", label: (() => t("Архив")), desc: (() => t("Раскладка файлов по датам")), icon: <Archive className="h-5 w-5" /> },
-  { id: "index", label: (() => t("Индекс")), desc: (() => t("Мгновенный поиск файлов")), icon: <Database className="h-5 w-5" /> },
-  { id: "logs", label: (() => t("Журнал")), desc: (() => t("Что происходило")), icon: <ScrollText className="h-5 w-5" /> },
-  { id: "settings", label: (() => t("Настройки")), desc: (() => t("Поведение и оформление")), icon: <Settings className="h-5 w-5" /> },
+  { id: "overview", label: (() => t("Обзор")), desc: (() => t("Состояние всех дисков")), icon: <LayoutDashboard className="h-6 w-6 transition-transform duration-150 group-hover:scale-110" /> },
+  { id: "cleanup", label: (() => t("Очистка")), desc: (() => t("Мусор и дубликаты")), icon: <Brush className="h-6 w-6 transition-transform duration-150 group-hover:scale-110" /> },
+  { id: "rules", label: (() => t("Правила")), desc: (() => t("Автоочистка по условию")), icon: <Activity className="h-6 w-6 transition-transform duration-150 group-hover:scale-110" /> },
+  { id: "archive", label: (() => t("Архив")), desc: (() => t("Раскладка файлов по датам")), icon: <Archive className="h-6 w-6 transition-transform duration-150 group-hover:scale-110" /> },
+  { id: "index", label: (() => t("Индекс")), desc: (() => t("Мгновенный поиск файлов")), icon: <Database className="h-6 w-6 transition-transform duration-150 group-hover:scale-110" /> },
+  { id: "logs", label: (() => t("Журнал")), desc: (() => t("Что происходило")), icon: <ScrollText className="h-6 w-6 transition-transform duration-150 group-hover:scale-110" /> },
+  { id: "settings", label: (() => t("Настройки")), desc: (() => t("Поведение и оформление")), icon: <Settings className="h-6 w-6 transition-transform duration-150 group-hover:scale-110" /> },
 ]);
 
 /** Управление окном через ядро: рамки у окна нет, шапка — его строка заголовка. */
@@ -106,7 +106,7 @@ export function AppShell() {
         onClick={() => navigate(item.id)}
         aria-current={active ? "page" : undefined}
         className={cn(
-          "group relative flex items-center rounded-lg text-sm font-medium transition-colors",
+          "group relative flex items-center rounded-lg text-sm font-medium transition-all duration-150 hover:scale-[1.04] active:scale-95",
           // свёрнуто — квадрат 44×44 (крупная иконка); развёрнуто — строка с подписью
           rail ? "h-11 w-11 justify-center" : "w-full gap-3 px-3 py-2.5",
           // по просьбе пользователя: без фона и обводки — виден только текст,
@@ -125,15 +125,8 @@ export function AppShell() {
         )}
       </button>
     );
-    // подсказка — только в свёрнутой панели: в развёрнутой подписи и так видны целиком
-    if (!rail) {
-      return <Fragment key={item.id}>{btn}</Fragment>;
-    }
-    return (
-      <CustomTooltip key={item.id} id={`nav-tt-${item.id}`} side="right" content={<span className="whitespace-nowrap"><b className="font-semibold">{item.label}</b> — {item.desc}</span>}>
-        {btn}
-      </CustomTooltip>
-    );
+    // подсказки при наведении убраны по просьбе пользователя — подписи видны в панели
+    return <Fragment key={item.id}>{btn}</Fragment>;
   };
 
   const refresh = useCallback(async () => {
@@ -293,7 +286,8 @@ export function AppShell() {
       )}
       {/* шапка = строка заголовка окна: рамки у окна нет, здесь перетаскивание,
           логотип-меню, хлебные крошки, статус движка и кнопки окна */}
-      <header className="z-40 shrink-0 border-b border-border bg-background/85 backdrop-blur supports-[backdrop-filter]:bg-background/70" id="app-header">
+      {/* без фона и окантовок — панель только держит элементы управления окном */}
+      <header className="z-40 shrink-0" id="app-header">
         <div
           className="flex min-h-14 w-full select-none items-center gap-2 pl-2 pr-3 sm:gap-3 sm:pr-4"
           onMouseDown={(e) => {
@@ -308,7 +302,7 @@ export function AppShell() {
         >
           {/* навигация из трея/ядра идёт через window.__dwOpen (см. эффект выше) */}
 
-          {/* свободное поле шапки — за него тянется окно */}
+          {/* название приложения в шапке; свободное поле рядом — за него тянется окно */}
           <div
             id="bar-title"
             className="flex min-h-14 min-w-0 flex-1 items-center gap-3 px-2 py-1"
@@ -316,10 +310,12 @@ export function AppShell() {
               if (e.button === 0) postWindow("drag");
             }}
             onDoubleClick={() => postWindow("maximize")}
-          />
+          >
+            <span id="app-logo" className="truncate text-lg font-bold tracking-tight">DiskWarden</span>
+          </div>
           <div className="flex shrink-0 items-center gap-2">
             {/* пилюлю статуса движка в шапке убрали по просьбе пользователя — статус виден в статус-баре */}
-            <div className="ml-1 hidden items-center border-l border-border pl-2 sm:flex" id="window-controls">
+            <div className="ml-1 hidden items-center pl-2 sm:flex" id="window-controls">
               <button type="button" id="btn-win-min" aria-label={t("Свернуть окно")} className="flex h-8 w-10 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground" onClick={() => postWindow("minimize")}>
                 <Minus className="h-4 w-4" />
               </button>
@@ -341,7 +337,7 @@ export function AppShell() {
             не отделяются от панели. Подсказки — только в свёрнутом виде, кастомные. */}
         <aside
           className={cn(
-            "app-scroll flex shrink-0 flex-col overflow-y-auto overflow-x-hidden bg-sidebar/40 py-3 transition-[width] duration-200",
+            "app-scroll flex shrink-0 flex-col overflow-y-auto overflow-x-hidden bg-transparent py-3 transition-[width] duration-200",
             rail ? "w-16" : "w-44",
           )}
           id="app-sidebar"
@@ -362,7 +358,8 @@ export function AppShell() {
                 cleaning={cleaning}
                 onCollapse={() => postWindow("close")}
                 navWide={navWide}
-                onToggleNav={toggleNav}
+                // на узком окне панель всегда свёрнута — кнопка ничего не изменит, не показываем её
+                onToggleNav={isLg ? toggleNav : undefined}
               />
             )}
             {NAV.filter((i) => NAV_BOTTOM_IDS.has(i.id) && !(readonly && i.id === "settings")).map(navButton)}
@@ -422,7 +419,8 @@ export function AppShell() {
         </main>
 
         {/* статус-бар: упирается в боковую панель; сайдбар тянется до нижнего края экрана */}
-        <footer className="z-30 shrink-0 select-none border-t border-border bg-background/85 backdrop-blur" id="app-footer">
+        {/* без фона и окантовок — только выровненные элементы статус-бара */}
+        <footer className="z-30 shrink-0 select-none" id="app-footer">
         <div className="flex w-full items-center gap-1 px-3 py-1.5 text-[11px] text-muted-foreground">
           <div className="ml-auto flex items-center gap-1">
             {/* сюда вкладки порталы своих действий (например, «Проверить выбранные» очистки) */}
@@ -475,8 +473,11 @@ export function AppShell() {
                 </span>
               </>
             )}
-            {/* версия — в крайнем правом углу статус-бара */}
-            <span className="ml-auto flex items-center rounded border border-border bg-muted px-1 py-px font-mono text-[10px] font-normal text-muted-foreground">{state?.version ?? ""}</span>
+            {/* версия — в крайнем правом углу статус-бара; слева — значок обновления, если оно доступно */}
+            <div className="ml-auto flex items-center gap-2">
+              <UpdatePill />
+              <span className="flex items-center font-mono text-[10px] font-normal text-muted-foreground">{state?.version ?? ""}</span>
+            </div>
           </div>
         </div>
       </footer>

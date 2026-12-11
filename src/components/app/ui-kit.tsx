@@ -4,8 +4,8 @@ import { t, lazy } from "@/lib/i18n";
 
 import { createPortal } from "react-dom";
 import { useId, useMemo } from "react";
-import { Activity, Archive, Clock, Copy, Cog, Gauge, HardDrive, HardDriveDownload, MousePointerClick, Network, RefreshCw, Smartphone, Sparkles, Trash2, TriangleAlert } from "lucide-react";
-import { cn } from "@/lib/utils";
+import { Activity, Apple, Archive, Clock, Copy, Cog, Gauge, HardDrive, HardDriveDownload, Monitor, MousePointerClick, Network, RefreshCw, Smartphone, Sparkles, Trash2, TriangleAlert } from "lucide-react";
+import { cn, capFirst } from "@/lib/utils";
 import { CustomTooltip, InfoHint } from "./custom-tooltip";
 import type { DiskDTO, DiskKind, Health, HistoryPoint } from "@/lib/types";
 import { Badge } from "./ui/badge";
@@ -255,6 +255,8 @@ interface StatTileProps {
   /** Прогресс-полоска 0..100 под значением */
   barPercent?: number;
   barClassName?: string;
+  /** линейный график (история занятости) во всю ширину плитки */
+  sparkline?: HistoryPoint[];
   className?: string;
   testId?: string;
 }
@@ -262,7 +264,7 @@ interface StatTileProps {
 /**
  * Плитка с крупной цифрой и подписью — базовый элемент сводок и блоков ресурса.
  */
-export function StatTile({ id, label, value, sub, icon, tone = "default", barPercent, barClassName, className, testId }: StatTileProps) {
+export function StatTile({ id, label, value, sub, icon, tone = "default", barPercent, barClassName, sparkline, className, testId }: StatTileProps) {
   return (
     <div id={id} data-testid={testId} className={cn("min-w-0 rounded-xl border border-border bg-muted/25 px-3.5 py-3", className)}>
       <div className="flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
@@ -273,7 +275,8 @@ export function StatTile({ id, label, value, sub, icon, tone = "default", barPer
       {barPercent !== undefined && (
         <ProgressBar className="mt-2" value={barPercent} fillClassName={barClassName ?? TONE_BAR[tone]} ariaLabel={label} />
       )}
-      {sub && <div className="mt-1 truncate text-[11px] leading-snug text-muted-foreground">{sub}</div>}
+      {sub && <div className="mt-1 truncate text-[11px] leading-snug text-muted-foreground">{typeof sub === "string" ? capFirst(sub) : sub}</div>}
+      {sparkline && sparkline.length >= 2 && <Sparkline points={sparkline} width={220} height={22} className="mt-2 max-w-none text-muted-foreground" />}
     </div>
   );
 }
@@ -287,9 +290,43 @@ export function HeroTile({ id, label, value, sub, icon, tone = "default", classN
         <span className="truncate">{label}</span>
       </div>
       <div className={cn("mt-1 truncate text-4xl font-bold tracking-tight tabular-nums", TONE_VALUE[tone])}>{value}</div>
-      {sub && <div className="mt-1 truncate text-[11px] leading-snug text-muted-foreground">{sub}</div>}
+      {sub && <div className="mt-1 truncate text-[11px] leading-snug text-muted-foreground">{typeof sub === "string" ? capFirst(sub) : sub}</div>}
     </div>
   );
+}
+
+// ─────────────── Значок операционной системы ───────────────
+
+/** windows / linux / mac / other — компактный значок вместо слова «Системный». */
+export function OsIcon({ os, className }: { os: "windows" | "linux" | "mac" | "other"; className?: string }) {
+  const cls = cn("h-5 w-5 shrink-0", className);
+  if (os === "windows") {
+    return (
+      <svg viewBox="0 0 24 24" className={cls} aria-hidden="true" fill="currentColor">
+        <path d="M2.5 4.6 10.4 3.5v8.1H2.5V4.6Zm9.2-1.2L21.5 2v9.6h-9.8V3.4ZM2.5 12.8h7.9v8.1l-7.9-1.1v-7Zm9.2 0h9.8V22l-9.8-1.4v-7.8Z" />
+      </svg>
+    );
+  }
+  if (os === "mac") return <Apple className={cls} aria-hidden="true" />;
+  if (os === "linux") {
+    return (
+      <svg viewBox="0 0 24 24" className={cls} aria-hidden="true" fill="currentColor">
+        <path d="M12 2c-2.3 0-3.4 2.1-3.3 4.3-.8 1-1.8 2.6-2.2 4.5-.5 2.4-.2 3.7.6 4.8-.9.8-1.5 1.9-1.5 3.1 0 1.6 1.4 2.9 3.2 2.9 1 0 1.9-.4 2.5-1 .6.6 1.5 1 2.5 1 1.8 0 3.2-1.3 3.2-2.9 0-1.2-.6-2.3-1.5-3.1.8-1.1 1.1-2.4.6-4.8-.4-1.9-1.4-3.5-2.2-4.5C15.4 4.1 14.3 2 12 2Zm-1.1 5.1c.5 0 .9.5.9 1.1s-.4 1.1-.9 1.1-.9-.5-.9-1.1.4-1.1.9-1.1Zm2.2 0c.5 0 .9.5.9 1.1s-.4 1.1-.9 1.1-.9-.5-.9-1.1.4-1.1.9-1.1Z" />
+      </svg>
+    );
+  }
+  return <Monitor className={cls} aria-hidden="true" />;
+}
+
+/** ОС хоста для значкаSystem-тома: guarded на сервере (нет navigator). */
+export function detectOs(): "windows" | "linux" | "mac" | "other" {
+  if (typeof navigator === "undefined") return "other";
+  const p = (navigator as Navigator & { userAgentData?: { platform?: string } }).userAgentData?.platform ?? navigator.platform ?? navigator.userAgent;
+  const s = String(p).toLowerCase();
+  if (s.includes("win")) return "windows";
+  if (s.includes("mac") || s.includes("iphone") || s.includes("ipad")) return "mac";
+  if (s.includes("linux") || s.includes("android")) return "linux";
+  return "other";
 }
 
 // ─────────────── Пустое состояние ───────────────

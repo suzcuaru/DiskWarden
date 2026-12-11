@@ -126,6 +126,30 @@ export interface SettingsDTO {
   apiEnabled: boolean;
   /** пустой, если нет полного доступа */
   apiKey: string;
+  /** проверять обновления автоматически (раз в час) */
+  autoUpdateCheck: boolean;
+  /** резервные копии базы по расписанию */
+  backupAuto: boolean;
+  backupFreq: "daily" | "weekly";
+  /** день недели для еженедельной копии (0=Пн..6=Вс) */
+  backupDay: number;
+  /** время копии «ЧЧ:ММ» */
+  backupTime: string;
+  /** сколько копий хранить */
+  backupKeep: number;
+  /** сколько дней хранить детальную историю (старше — по дню) */
+  historyDays: number;
+  /** сжимать базу автоматически при достижении размера */
+  dbCompactAuto: boolean;
+  /** порог автоматического сжатия, МБ */
+  dbCompactMb: number;
+}
+
+export interface MaintenanceDTO {
+  dbSizeBytes: number;
+  backupDir: string;
+  lastBackupAt: number | null;
+  backups: { name: string; size: number; at: number }[];
 }
 
 export interface EngineStats {

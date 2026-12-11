@@ -6,7 +6,7 @@
 import { useI18n, t } from "@/lib/i18n";
 
 import { useEffect, useState } from "react";
-import { Download, Github, HardDrive, Minus, Monitor, Plus, RefreshCw, Star, Type, Wrench } from "lucide-react";
+import { Download, Github, HardDrive, Heart, Minus, Monitor, Plus, RefreshCw, Star, Type, Wrench } from "lucide-react";
 import { useTheme } from "next-themes";
 import { toast } from "@/hooks/use-toast";
 import { Button } from "@/components/ui/button";
@@ -19,6 +19,7 @@ import { ConfirmOverlay } from "../../ui-kit";
 import { PathChip, Section } from "./bits";
 import type { UpdState } from "./bits";
 import { MonitorsPanel } from "./monitors-panel";
+import { BackupPanel } from "./backup-panel";
 import type { SettingsDTO, StateDTO } from "@/lib/types";
 interface SettingsSectionProps {
   state: StateDTO;
@@ -28,6 +29,7 @@ interface SettingsSectionProps {
 /** Подразделы настроек: переключатель в шапке вкладки. */
 type SettingsView = "general" | "network" | "monitoring" | "data" | "about";
 const GH_REPO_URL = "https://github.com/suzcuaru/DiskWarden";
+const SPONSOR_URL = "https://github.com/sponsors/suzcuaru";
 export function SettingsSection({ state, refresh }: SettingsSectionProps) {
   const [local, setLocal] = useState<SettingsDTO>(state.settings);
   const [savingKey, setSavingKey] = useState<string | null>(null);
@@ -542,6 +544,8 @@ export function SettingsSection({ state, refresh }: SettingsSectionProps) {
             <PathChip id="setting-index-path" label={t("Поисковый индекс")} value="%ProgramData%\DiskWarden\data.db (таблица IndexedFile)" />
           </Section>
 
+          <BackupPanel local={local} patch={patch} savingKey={savingKey} />
+
           {/* опасное действие — визуально отделено боксом */}
           <Section id="settings-data-danger" title={t("Опасная зона")}>
             <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2.5" id="settings-danger-zone">
@@ -576,9 +580,9 @@ export function SettingsSection({ state, refresh }: SettingsSectionProps) {
                 <div className="mt-0.5 text-[11px] text-muted-foreground">{t("Мониторинг дисков, очистка мусора, автоархивация и мгновенный поиск файлов.")}</div>
               </div>
             </div>
-            <div className="flex items-center justify-between gap-3 rounded-xl border border-border bg-muted/25 px-3 py-2" id="settings-about-author">
+            <div className="flex items-center justify-between gap-3">
               <span className="shrink-0 text-xs text-muted-foreground">{t("Автор")}</span>
-              <span className="text-xs font-medium">suzcuaru</span>
+              <span className="text-xs font-medium" id="settings-about-author-name">SuzucaRU</span>
             </div>
             <div className="flex items-center justify-between gap-3 rounded-xl border border-border bg-muted/25 px-3 py-2" id="settings-about-license">
               <span className="shrink-0 text-xs text-muted-foreground">{t("Лицензия")}</span>
@@ -631,17 +635,40 @@ export function SettingsSection({ state, refresh }: SettingsSectionProps) {
                 {upd?.state === "checking" ? <Spinner className="h-3.5 w-3.5" /> : <RefreshCw className="h-3.5 w-3.5" />}
                 {t("Проверить обновления")}</Button>
             </div>
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-success/25 bg-success/5 px-3 py-2.5" id="settings-star-row">
-              <div className="min-w-0 text-[11px] text-muted-foreground">{t("Если программа понравилась — поставьте звезду на GitHub, это помогает проекту.")}</div>
-              <Button
-                id="btn-settings-star"
-                variant="outline"
-                size="sm"
-                className="gap-1.5 border-warning/40 text-warning hover:bg-warning/10 hover:text-warning"
-                onClick={() => void openUrl(`${GH_REPO_URL}/stargazers`)}
-              >
-                <Star className="h-3.5 w-3.5" />
-                {t("Поставить звезду")}</Button>
+            <SettingSwitch
+              id="setting-auto-update-check"
+              label={t("Проверять обновления автоматически")}
+              hint={t("Раз в час. Если вышла новая версия, в строке состояния появится значок загрузки.")}
+              checked={local.autoUpdateCheck}
+              busy={savingKey === "autoUpdateCheck"}
+              onChange={(v) => void patch("autoUpdateCheck", { autoUpdateCheck: v })}
+            />
+            <div className="grid gap-3 sm:grid-cols-2" id="settings-support-banners">
+              <div className="flex flex-col items-start gap-2 rounded-xl border border-warning/25 bg-warning/5 p-3" id="settings-banner-star">
+                <div className="flex items-center gap-1.5 text-xs font-medium"><Star className="h-3.5 w-3.5 text-warning" />{t("Поддержать проект")}</div>
+                <div className="text-[11px] text-muted-foreground">{t("Поставьте звезду на GitHub — это помогает проекту.")}</div>
+                <Button
+                  id="btn-settings-star"
+                  variant="outline"
+                  size="sm"
+                  className="mt-auto gap-1.5 border-warning/40 text-warning hover:bg-warning/10 hover:text-warning"
+                  onClick={() => void openUrl(`${GH_REPO_URL}/stargazers`)}
+                >
+                  <Star className="h-3.5 w-3.5" />
+                  {t("Поставить звезду")}</Button>
+              </div>
+              <div className="flex flex-col items-start gap-2 rounded-xl border border-success/25 bg-success/5 p-3" id="settings-banner-donate">
+                <div className="flex items-center gap-1.5 text-xs font-medium"><Heart className="h-3.5 w-3.5 text-success" />{t("Поддержать автора")}</div>
+                <div className="text-[11px] text-muted-foreground">{t("Донат — добровольная помощь автору, программа остаётся бесплатной.")}</div>
+                <Button
+                  id="btn-settings-donate"
+                  size="sm"
+                  className="mt-auto gap-1.5"
+                  onClick={() => void openUrl(SPONSOR_URL)}
+                >
+                  <Heart className="h-3.5 w-3.5" />
+                  {t("Задонатить")}</Button>
+              </div>
             </div>
           </Section>
         </div>

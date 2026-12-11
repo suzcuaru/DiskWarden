@@ -38,6 +38,23 @@ pub(crate) async fn api_settings_put(State(st): State<SharedState>, body: Option
     if let Some(v) = b("notifyFreeSpace") { db::set_setting(&conn, "notifyFreeSpace", &v.to_string()); }
     if let Some(v) = n("logRetentionDays") { db::set_setting(&conn, "logRetentionDays", &v.round().clamp(1.0, 365.0).to_string()); }
     if let Some(v) = n("historyIntervalMin") { db::set_setting(&conn, "historyIntervalMin", &v.round().clamp(2.0, 60.0).to_string()); }
+    // обновления и обслуживание базы
+    if let Some(v) = b("autoUpdateCheck") { db::set_setting(&conn, "autoUpdateCheck", &v.to_string()); }
+    if let Some(v) = b("backupAuto") { db::set_setting(&conn, "backupAuto", &v.to_string()); }
+    if let Some(v) = body.get("backupFreq").and_then(|x| x.as_str()) {
+        let v = if v == "weekly" { "weekly" } else { "daily" };
+        db::set_setting(&conn, "backupFreq", &v);
+    }
+    if let Some(v) = n("backupDay") { db::set_setting(&conn, "backupDay", &(v.round().clamp(0.0, 6.0) as i64).to_string()); }
+    if let Some(v) = body.get("backupTime").and_then(|x| x.as_str()) {
+        if let Some((h, m)) = crate::engine::parse_hm(v) {
+            db::set_setting(&conn, "backupTime", &format!("{h:02}:{m:02}"));
+        }
+    }
+    if let Some(v) = n("backupKeep") { db::set_setting(&conn, "backupKeep", &(v.round().clamp(1.0, 60.0) as i64).to_string()); }
+    if let Some(v) = n("historyDays") { db::set_setting(&conn, "historyDays", &(v.round().clamp(7.0, 365.0) as i64).to_string()); }
+    if let Some(v) = b("dbCompactAuto") { db::set_setting(&conn, "dbCompactAuto", &v.to_string()); }
+    if let Some(v) = n("dbCompactMb") { db::set_setting(&conn, "dbCompactMb", &(v.round().clamp(10.0, 1_000_000.0) as i64).to_string()); }
     // периоды опроса метрик: сохраняем и сразу применяем к фоновым потокам
     if let Some(v) = n("pollActivitySec") {
         let v = v.round().clamp(5.0, 120.0) as u64;
@@ -130,13 +147,24 @@ pub(crate) async fn api_pick_folder() -> Response {
 /// его тихо. Установщик (NSIS-хуки) сам закроет программу, поставит новую
 /// версию и запустит её. Долгая операция — в отдельном потоке.
 pub(crate) async fn api_update_install() -> Response {
-    let result = tokio::task::spawn_blocking(|| crate::update::download_and_launch())
-        .await
-        .unwrap_or_else(|e| Err(format!("поток загрузки: {e}")));
-    match result {
+    // скачивание идёт в фоне, прогресс — GET /api/update/status
+    match crate::update::start_download_and_launch() {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(e) => bad(&e),
     }
+}
+
+/// Состояние обновления для индикатора в футере: последняя проверка (кэш,
+/// без сети; при истёкшем кэше проверка уходит в фон) + ход установки.
+pub(crate) async fn api_update_status() -> Response {
+    let info = crate::update::check_in_background();
+    let prog = crate::update::progress();
+    Json(json!({
+        "available": info.as_ref().map(|i| i.available).unwrap_or(false),
+        "tag": info.map(|i| i.tag).unwrap_or_default(),
+        "progress": prog,
+    }))
+    .into_response()
 }
 
 /// Проверка обновлений: последний релиз GitHub против текущей версии ядра.
@@ -156,7 +184,9 @@ pub(crate) async fn api_update_check() -> Response {
 pub(crate) async fn api_open_url(body: Option<Json<Value>>) -> Response {
     let Json(body) = body.unwrap_or(Json(json!({})));
     let url = body.get("url").and_then(|v| v.as_str()).unwrap_or_default().trim().to_string();
-    let allowed = url.starts_with("https://github.com/suzcuaru/DiskWarden") || url == "https://github.com/suzcuaru";
+    let allowed = url.starts_with("https://github.com/suzcuaru/DiskWarden")
+        || url.starts_with("https://github.com/sponsors/suzcuaru")
+        || url == "https://github.com/suzcuaru";
     if !allowed {
         return bad("Открывать разрешено только страницы проекта на GitHub");
     }

@@ -5,14 +5,14 @@
 
 import { t } from "@/lib/i18n";
 
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, Brush, PieChart, Plus, Signal, Thermometer } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { fmtBytes } from "@/lib/format";
 import { fetchJson, fetchJsonOk } from "@/lib/client-api";
 import { Segmented } from "../../custom-select";
 import { InfoHint } from "../../custom-tooltip";
-import { ErrorState, HealthBadge, LoadingRows, PageHeader, Panel, RingGaugeCenter, TemperatureBadge, alertOutline, diskAlertLevel } from "../../ui-kit";
+import { ErrorState, HealthBadge, LoadingRows, OsIcon, PageHeader, Panel, RingGaugeCenter, TemperatureBadge, alertOutline, detectOs, diskAlertLevel } from "../../ui-kit";
 import { SpaceAnalyzerDialog } from "../space-analyzer";
 import { ActivityChart, fmtRate, Range } from "./charts";
 import { Fact } from "./bits";
@@ -98,7 +98,29 @@ export function DiskSection({ state, diskId, onBack, onOpenCleanup, onCreateRule
     };
   }, [diskId, attempt]);
 
-  // история — единственное, что зависит от диапазона: обновляется только график
+  // «тихая» перезагрузка: после очистки, удаления в анализе места или сработавшего правила
+  // занятость диска в общем state меняется — данные вкладки обновляются сразу, не дожидаясь опроса
+  const [dataVersion, setDataVersion] = useState(0);
+  const fullReload = useRef(false);
+  const reloadDetails = useCallback(() => {
+    fullReload.current = true;
+    setDataVersion((v) => v + 1);
+  }, []);
+  const lastUsed = useRef<number | null>(null);
+  const diskUsed = disk?.usedBytes ?? null;
+  useEffect(() => {
+    if (lastUsed.current === null) {
+      lastUsed.current = diskUsed;
+      return;
+    }
+    if (diskUsed !== null && lastUsed.current !== diskUsed) {
+      lastUsed.current = diskUsed;
+      reloadDetails();
+    }
+  }, [diskUsed, reloadDetails]);
+
+  // история — единственное, что зависит от диапазона: обновляется только график;
+  // при тихой перезагрузке (dataVersion) заменяются все сведения, без обнуления и мигания
   useEffect(() => {
     let cancelled = false;
     setHistLoading(true);
@@ -107,13 +129,15 @@ export function DiskSection({ state, diskId, onBack, onOpenCleanup, onCreateRule
         if (!cancelled) setHistLoading(false);
         return;
       }
-      setDetails((prev) => (prev === null ? d : { ...prev, history: d.history }));
+      const full = fullReload.current;
+      fullReload.current = false;
+      setDetails((prev) => (prev === null || full ? d : { ...prev, history: d.history }));
       setHistLoading(false);
     });
     return () => {
       cancelled = true;
     };
-  }, [diskId, range, attempt]);
+  }, [diskId, range, attempt, dataVersion]);
 
   if (!disk) {
     return (
@@ -180,8 +204,13 @@ export function DiskSection({ state, diskId, onBack, onOpenCleanup, onCreateRule
 
           <div className="min-w-0 flex-1 basis-full space-y-2.5 text-center sm:text-left sm:basis-[18rem]">
             <div className="flex flex-wrap items-center justify-center gap-1.5 sm:justify-start">
+              {/* значок ОС перед названием */}
+              {disk.isSystem && (
+                <span className="inline-flex shrink-0 items-center text-muted-foreground" title={t("Системный")}>
+                  <OsIcon os={detectOs()} className="h-5 w-5" />
+                </span>
+              )}
               <h2 className="min-w-0 max-w-full truncate text-lg font-bold" id="disk-tab-title">{disk.name}</h2>
-              {disk.isSystem && <span className="whitespace-nowrap text-sm font-medium text-muted-foreground">{t("Системный")}</span>}
               <HealthBadge health={disk.health} />
               {disk.temperatureC !== null && <TemperatureBadge tempC={disk.temperatureC} />}
             </div>
@@ -288,7 +317,7 @@ export function DiskSection({ state, diskId, onBack, onOpenCleanup, onCreateRule
       )}
 
       {/* анализ места: дерево папок с размерами, выделение, удаление */}
-      <SpaceAnalyzerDialog disk={disk} open={spaceOpen} onOpenChange={setSpaceOpen} />
+      <SpaceAnalyzerDialog disk={disk} open={spaceOpen} onOpenChange={setSpaceOpen} onChanged={reloadDetails} />
     </div>
   );
 }

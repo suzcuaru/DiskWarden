@@ -73,6 +73,7 @@ pub struct DiskDetailsDTO {
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
 pub struct SettingsDTO {
     pub autostart: bool,
     pub startMinimized: bool,
@@ -114,6 +115,24 @@ pub struct SettingsDTO {
     pub apiEnabled: bool,
     /// ключ API (пустой, если у запроса нет полного доступа)
     pub apiKey: String,
+    /// проверять обновления автоматически (раз в час)
+    pub auto_update_check: bool,
+    /// резервные копии базы по расписанию
+    pub backup_auto: bool,
+    /// "daily" | "weekly"
+    pub backup_freq: String,
+    /// день недели для еженедельной копии (0=Пн..6=Вс)
+    pub backup_day: i64,
+    /// время копии «ЧЧ:ММ»
+    pub backup_time: String,
+    /// сколько копий хранить
+    pub backup_keep: i64,
+    /// сколько дней хранить детальную историю (старше — по дню в DiskHistoryDaily)
+    pub history_days: i64,
+    /// сжимать базу автоматически при достижении размера
+    pub db_compact_auto: bool,
+    /// порог автоматического сжатия, МБ
+    pub db_compact_mb: i64,
 }
 
 #[derive(Clone, Serialize)]

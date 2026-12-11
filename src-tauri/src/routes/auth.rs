@@ -32,9 +32,9 @@ pub(crate) fn is_public_read(method: &axum::http::Method, path: &str) -> bool {
     if method != axum::http::Method::GET {
         return false;
     }
-    const EXACT: [&str; 10] = [
+    const EXACT: [&str; 11] = [
         "/api/state", "/api/settings", "/api/rules", "/api/archive-rules", "/api/index", "/api/logs",
-        "/api/locales", "/api/access", "/api/index/search", "/api/junk/categories",
+        "/api/locales", "/api/access", "/api/index/search", "/api/junk/categories", "/api/update/status",
     ];
     let slashes = path.matches('/').count();
     EXACT.contains(&path)

@@ -115,31 +115,161 @@ pub fn check_latest(force: bool) -> Result<UpdateInfo, String> {
     Ok(info)
 }
 
-/// Скачивание установщика с перебором зеркал (официальный URL первым),
 /// сверка размера с манифестом релиза — целостность без хэшей.
+/// Скачивает в файл `setup.part`, по мере роста файла обновляет прогресс.
 fn download_setup(rel: &Release, dest: &Path) -> Result<(), String> {
     let mut candidates = vec![rel.setup_url.clone()];
     for m in DOWNLOAD_MIRRORS {
         candidates.push(format!("{m}{}", rel.setup_url));
     }
+    let total = rel.size.max(0) as u64;
     let mut last_err = String::from("нет доступных источников");
     for cand in &candidates {
-        match curl_bytes(&[cand.as_str()]) {
-            Ok(bytes) => {
-                if rel.size > 0 && bytes.len() as i64 != rel.size {
-                    last_err = format!("скачалось не полностью: {} из {} байт", bytes.len(), rel.size);
+        let part = dest.with_extension("part");
+        let _ = std::fs::remove_file(&part);
+        {
+            let mut g = PROG.lock().unwrap_or_else(|p| p.into_inner());
+            g.pct = 0;
+            g.total = total;
+        }
+        match download_to_file(cand, &part) {
+            Ok(()) => {
+                let got = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+                if total > 0 && got != total {
+                    last_err = format!("скачалось не полностью: {got} из {total} байт");
+                    let _ = std::fs::remove_file(&part);
                     continue;
                 }
-                std::fs::write(dest, &bytes).map_err(|e| format!("не записать установщик: {e}"))?;
+                if std::fs::rename(&part, dest).is_err() {
+                    std::fs::copy(&part, dest).map_err(|e| format!("не записать установщик: {e}"))?;
+                    let _ = std::fs::remove_file(&part);
+                }
                 return Ok(());
             }
             Err(e) => {
                 last_err = e;
+                let _ = std::fs::remove_file(&part);
                 continue;
             }
         }
     }
     Err(last_err)
+}
+
+/// curl.exe качает в файл; прогресс — по размеру файла.
+fn download_to_file(url: &str, part: &Path) -> Result<(), String> {
+    let mut cmd = std::process::Command::new("curl.exe");
+    cmd.arg("--fail")
+        .arg("--location")
+        .arg("--silent")
+        .arg("--show-error")
+        .arg("--connect-timeout")
+        .arg("20")
+        .arg("--output")
+        .arg(part)
+        .arg(url);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("curl.exe недоступен: {e}"))?;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return if status.success() {
+                    Ok(())
+                } else {
+                    Err(format!("curl: код {}", status.code().unwrap_or(-1)))
+                };
+            }
+            Ok(None) => {
+                let got = std::fs::metadata(part).map(|m| m.len()).unwrap_or(0);
+                {
+                    let mut g = PROG.lock().unwrap_or_else(|p| p.into_inner());
+                    if g.total > 0 {
+                        g.pct = ((got.saturating_mul(100)) / g.total).min(100) as u8;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(400));
+            }
+            Err(e) => return Err(format!("curl.exe: {e}")),
+        }
+    }
+}
+
+/// Прохождение установки обновления (отдаётся фронту для индикатора в футере).
+#[derive(Clone, Serialize)]
+pub struct Progress {
+    /// idle | downloading | installing | error
+    pub state: String,
+    /// 0..100
+    pub pct: u8,
+    pub error: String,
+}
+
+struct Prog {
+    state: &'static str,
+    pct: u8,
+    error: String,
+    /// полный размер установщика, байты (для пересчёта процента)
+    total: u64,
+}
+
+static PROG: Mutex<Prog> = Mutex::new(Prog { state: "idle", pct: 0, error: String::new(), total: 0 });
+
+static CHECKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn set_progress(state: &'static str, pct: u8, error: &str) {
+    let mut g = PROG.lock().unwrap_or_else(|p| p.into_inner());
+    g.state = state;
+    g.pct = pct;
+    g.error = error.to_string();
+}
+
+/// Текущее состояние скачивания/установки обновления.
+pub fn progress() -> Progress {
+    let g = PROG.lock().unwrap_or_else(|p| p.into_inner());
+    Progress { state: g.state.to_string(), pct: g.pct, error: g.error.clone() }
+}
+
+/// Результат последней проверки из кэша (без сети): для индикатора в футере.
+pub fn cached_info() -> Option<UpdateInfo> {
+    let guard = CACHE.lock().unwrap_or_else(|p| p.into_inner());
+    guard.as_ref().filter(|(at, _)| at.elapsed() < CACHE_TTL).map(|(_, i)| i.clone())
+}
+
+/// Проверка без блокировки: свежий кэш — сразу; иначе проверка уходит в фон
+/// (один поток на процесс), а пока отдаётся кэш, если он есть.
+pub fn check_in_background() -> Option<UpdateInfo> {
+    let info = cached_info();
+    if info.is_none() && !CHECKING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        std::thread::spawn(|| {
+            let _ = check_latest(false);
+            CHECKING.store(false, std::sync::atomic::Ordering::SeqCst);
+        });
+    }
+    info.or_else(|| CACHE.lock().unwrap_or_else(|p| p.into_inner()).as_ref().map(|(_, i)| i.clone()))
+}
+
+/// Запустить скачивание и установку обновления в фоне (не блокирует запрос):
+/// прогресс — через progress(). Повторный вызов во время установки игнорируется.
+pub fn start_download_and_launch() -> Result<(), String> {
+    {
+        let mut g = PROG.lock().unwrap_or_else(|p| p.into_inner());
+        if g.state == "downloading" || g.state == "installing" {
+            return Ok(());
+        }
+        g.state = "downloading";
+        g.pct = 0;
+        g.error = String::new();
+        g.total = 0;
+    }
+    std::thread::spawn(|| match download_and_launch() {
+        Ok(()) => set_progress("installing", 100, ""),
+        Err(e) => set_progress("error", 0, &e),
+    });
+    Ok(())
 }
 
 /// Скачать установщик из последнего релиза и запустить его в режиме обновления.

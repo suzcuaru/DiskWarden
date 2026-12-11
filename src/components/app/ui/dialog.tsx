@@ -37,6 +37,8 @@ interface AppDialogProps {
   testId?: string;
   /** id крестика (сохраняем прежние id кнопок закрытия) */
   closeId?: string;
+  /** подпись крестика, когда закрытие что-то отменяет (например, остановка скана) */
+  closeLabel?: string;
   /** для подтверждений: alertdialog */
   role?: "dialog" | "alertdialog";
   className?: string;
@@ -66,6 +68,7 @@ export function AppDialog({
   id,
   testId,
   closeId,
+  closeLabel,
   role = "dialog",
   className,
   bodyClassName,
@@ -126,7 +129,8 @@ export function AppDialog({
               <button
                 type="button"
                 id={closeId}
-                aria-label={t("Закрыть")}
+                aria-label={closeLabel ?? t("Закрыть")}
+                title={closeLabel}
                 disabled={busy}
                 onClick={() => onOpenChange(false)}
                 className="rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-40"

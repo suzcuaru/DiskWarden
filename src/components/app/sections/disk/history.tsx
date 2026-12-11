@@ -6,7 +6,7 @@ import { t, numberLocale } from "@/lib/i18n";
 
 import { useMemo } from "react";
 import { Activity, AlertTriangle, Database, HardDrive, Signal, Thermometer } from "lucide-react";
-import { cn } from "@/lib/utils";
+import { capFirst, cn } from "@/lib/utils";
 import { fmtBytes } from "@/lib/format";
 import { HistoryChart } from "../../history-chart";
 import { Segmented } from "../../custom-select";
@@ -56,7 +56,7 @@ export function DiskHistoryBlock({ details, range, setRange, loading }: { detail
           {(delta24 ?? 0) >= 0 ? "+" : "−"}
           {fmtBytes(Math.abs(delta24 ?? 0))}
         </span>
-        <span className="text-muted-foreground/60">{t("· точек:")}{details.history.length}</span>
+        <span className="text-muted-foreground/60">{t("· точек:")} {details.history.length}</span>
       </div>
     </Panel>
   );
@@ -177,6 +177,7 @@ export function DiskHistoryTab({ details, disk, activity, range, setRange, loadi
   const hasSectors = sRealloc.length > 0 || sPending.length > 0 || sUncorrect.length > 0;
   const hasMetrics = sHours.length > 0 || sTbw.length > 0 || hasSectors;
 
+
   return (
     <div className="space-y-5" id="disk-tab-history-area" data-testid="disk-tab-history">
       {/* занятое место — с переключателем диапазона */}
@@ -192,12 +193,12 @@ export function DiskHistoryTab({ details, disk, activity, range, setRange, loadi
           icon={<Database className="h-4 w-4 text-info" />}
         >
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-5" id="disk-tab-smart-tiles">
-            {/* все пять плиток всегда: у счётчиков секторов без данных — «—», сетка не рассыпается */}
+            {/* плитки без данных не показываем — пустая панель только шумит */}
             <AttrTile id="smart-tile-hours" label={t("Наработка")} value={sHours.length ? `${sHours.at(-1)!.v.toLocaleString(numberLocale)} ч` : "—"} points={sHours} valueColor="var(--info)" delta={signedDelta(sHours, (d) => `${signedNum(d)} ч`)} />
             <AttrTile id="smart-tile-tbw" label={t("Всего записано")} value={sTbw.length ? fmtBytes(sTbw.at(-1)!.v, 1) : "—"} points={sTbw} valueColor="var(--chart-1)" delta={signedDelta(sTbw, (d) => (d >= 0 ? `+${fmtBytes(d, 1)}` : `−${fmtBytes(-d, 1)}`))} />
-            <AttrTile id="smart-tile-realloc" label={t("Переназначенные секторы")} value={sRealloc.length ? sRealloc.at(-1)!.v.toLocaleString(numberLocale) : "—"} points={sRealloc} valueColor={sRealloc.at(-1)?.v ? "var(--destructive)" : undefined} delta={signedDelta(sRealloc, signedNum, true)} />
-            <AttrTile id="smart-tile-pending" label={t("Нестабильные секторы")} value={sPending.length ? sPending.at(-1)!.v.toLocaleString(numberLocale) : "—"} points={sPending} valueColor={sPending.at(-1)?.v ? "var(--warning)" : undefined} delta={signedDelta(sPending, signedNum, true)} />
-            <AttrTile id="smart-tile-uncorrect" label={t("Неисправимые секторы")} value={sUncorrect.length ? sUncorrect.at(-1)!.v.toLocaleString(numberLocale) : "—"} points={sUncorrect} valueColor={sUncorrect.at(-1)?.v ? "var(--destructive)" : undefined} delta={signedDelta(sUncorrect, signedNum, true)} />
+            {sRealloc.length > 0 && <AttrTile id="smart-tile-realloc" label={t("Переназначенные секторы")} value={sRealloc.at(-1)!.v.toLocaleString(numberLocale)} points={sRealloc} valueColor={sRealloc.at(-1)!.v ? "var(--destructive)" : undefined} delta={signedDelta(sRealloc, signedNum, true)} />}
+            {sPending.length > 0 && <AttrTile id="smart-tile-pending" label={t("Нестабильные секторы")} value={sPending.at(-1)!.v.toLocaleString(numberLocale)} points={sPending} valueColor={sPending.at(-1)!.v ? "var(--warning)" : undefined} delta={signedDelta(sPending, signedNum, true)} />}
+            {sUncorrect.length > 0 && <AttrTile id="smart-tile-uncorrect" label={t("Неисправимые секторы")} value={sUncorrect.at(-1)!.v.toLocaleString(numberLocale)} points={sUncorrect} valueColor={sUncorrect.at(-1)!.v ? "var(--destructive)" : undefined} delta={signedDelta(sUncorrect, signedNum, true)} />}
           </div>
         </Panel>
       )}
@@ -221,8 +222,8 @@ export function DiskHistoryTab({ details, disk, activity, range, setRange, loadi
                 {t("запись")} <b className="font-semibold text-foreground tabular-nums">{fmtRate(activity.at(-1)?.w ?? 0)}</b>
               </span>
               <span className="inline-flex items-center gap-1.5 text-muted-foreground">
-                <span aria-hidden className="h-1.5 w-1.5 rounded-full bg-warning" />
-                {t("нагрузка")} <b className="font-semibold text-foreground tabular-nums">{Math.round(activity.at(-1)?.u ?? 0)}%</b>
+                <span aria-hidden className="w-4 border-t-2 border-dashed border-warning" />
+                {capFirst(t("нагрузка"))} <b className="font-semibold text-foreground tabular-nums">{Math.round(activity.at(-1)?.u ?? 0)}%</b>
               </span>
             </span>
           }
@@ -250,7 +251,9 @@ export function DiskHistoryTab({ details, disk, activity, range, setRange, loadi
         icon={<Thermometer className="h-4 w-4 text-warning" />}
       >
         {hasTemp ? (
-          <TempHistoryChart points={details.history} range={range} />
+          <>
+            <TempHistoryChart points={details.history} range={range} />
+          </>
         ) : (
           <EmptyState
             id="temp-history-empty"
@@ -307,7 +310,7 @@ export function DiskHistoryTab({ details, disk, activity, range, setRange, loadi
           actions={
             <span className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
               <span className="inline-flex items-center gap-1.5"><span aria-hidden className="h-1.5 w-1.5 rounded-full bg-destructive" />{t("Переназначенные")}</span>
-              <span className="inline-flex items-center gap-1.5"><span aria-hidden className="h-1.5 w-1.5 rounded-full bg-warning" />{t("Нестабильные")}</span>
+              <span className="inline-flex items-center gap-1.5"><span aria-hidden className="w-4 border-t-2 border-dashed border-warning" />{t("Нестабильные")}</span>
               <span className="inline-flex items-center gap-1.5"><span aria-hidden className="h-1.5 w-1.5 rounded-full bg-info" />{t("Неисправимые")}</span>
             </span>
           }

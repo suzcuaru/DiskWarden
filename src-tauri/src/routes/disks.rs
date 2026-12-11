@@ -151,3 +151,32 @@ pub(crate) async fn api_disk_activity(Path(id): Path<String>) -> Response {
     let points = crate::activity::points_for(&d.code.to_uppercase());
     (StatusCode::OK, Json(json!({ "points": points }))).into_response()
 }
+
+/// Аналитика диска по дням: занятость, температура, ресурс SMART и события
+/// журнала за месяц / квартал / год / всё время (данные — история и дневные
+/// итоги, см. maintenance.rs).
+pub(crate) async fn api_disk_analytics(State(st): State<SharedState>, Path(id): Path<String>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let days: i64 = match q.get("period").map(String::as_str) {
+        Some("quarter") => 91,
+        Some("year") => 365,
+        Some("all") => 0,
+        _ => 30,
+    };
+    let since = if days > 0 { db::now_ms() - days * 86_400_000 } else { 0 };
+    let disk_id = id.clone();
+    let conn = st.db.0.lock().unwrap_or_else(|p| p.into_inner());
+    let hist = crate::maintenance::daily_history(&conn, &disk_id, since);
+    let ev = crate::maintenance::daily_events(&conn, since);
+    drop(conn);
+    let mut out: Vec<serde_json::Value> = Vec::new();
+    for (day, mut row) in hist {
+        if let Some((i, s, w, e)) = ev.get(&day) {
+            row.info = *i;
+            row.success = *s;
+            row.warning = *w;
+            row.error = *e;
+        }
+        out.push(serde_json::to_value(row).unwrap_or(serde_json::Value::Null));
+    }
+    Json(json!({ "period": q.get("period").cloned().unwrap_or_else(|| "month".into()), "days": out })).into_response()
+}

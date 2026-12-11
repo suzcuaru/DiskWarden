@@ -3,7 +3,7 @@
 import { t, plural, numberLocale , lazy } from "@/lib/i18n";
 
 import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
-import { Braces, ChevronDown, FileDown, RefreshCw, ScrollText, Search, Trash2 } from "lucide-react";
+import { Braces, CalendarDays, ChevronDown, FileDown, RefreshCw, ScrollText, Search, Trash2 } from "lucide-react";
 import { toast } from "@/hooks/use-toast";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -11,6 +11,7 @@ import { cn } from "@/lib/utils";
 import { fmtBytes, fmtTime } from "@/lib/format";
 import { fetchJson } from "@/lib/client-api";
 import { CustomSelect, Segmented } from "../custom-select";
+import { HourHeatmapGrid, type HeatCell } from "./heatmap";
 import { CAT_META, ConfirmOverlay, DataTable, EmptyState, PageHeader, Panel, Spinner, Th } from "../ui-kit";
 import type { SelectOption } from "../custom-select";
 import type { LogDTO, StateDTO } from "@/lib/types";
@@ -226,6 +227,36 @@ export function LogsSection({ state, refresh }: LogsSectionProps) {
     return () => clearInterval(t);
   }, [load]);
 
+  // карта событий строится из уже загруженного журнала — без новых запросов
+  const heatDays = range === "today" ? 1 : range === "week" ? 7 : 14;
+  const eventCells = useMemo(() => {
+    const nowMs = Date.now();
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    const start = today.getTime() - (heatDays - 1) * 86400000;
+    const buckets = Array.from({ length: heatDays }, () => Array.from({ length: 24 }, () => ({ n: 0, error: 0, warning: 0, success: 0, info: 0 })));
+    for (const log of logs ?? []) {
+      if (log.createdAt < start || log.createdAt > nowMs) continue;
+      const d = new Date(log.createdAt);
+      const dayStart = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+      const day = Math.floor((dayStart - start) / 86400000);
+      if (day < 0 || day >= heatDays) continue;
+      const b = buckets[day][d.getHours()];
+      b.n += 1;
+      if (log.severity in b) (b as unknown as Record<string, number>)[log.severity] += 1;
+    }
+    const max = Math.max(1, ...buckets.flat().map((b) => b.n));
+    return buckets.flatMap((row, di) => row.map((b, hi) => {
+      const tone: HeatCell["tone"] = b.error > 0 ? "danger" : b.warning > 0 ? "warning" : b.success > 0 ? "success" : b.n > 0 ? "info" : "muted";
+      const labelDate = new Date(start + di * 86400000 + hi * 3600000);
+      const when = `${labelDate.toLocaleDateString(numberLocale)}, ${String(hi).padStart(2, "0")}:00`;
+      const label = b.n === 0
+        ? `${when} — ${t("Нет данных")}`
+        : `${when} — ${t("событий:")} ${b.n}` + (b.error ? ` · ${t("Ошибка")}: ${b.error}` : "") + (b.warning ? ` · ${t("Внимание")}: ${b.warning}` : "");
+      return { day: di, hour: hi, label, tone, intensity: b.n / max };
+    }));
+  }, [logs, heatDays, numberLocale]);
+
   const clearLogs = async () => {
     setClearing(true);
     setClearOpen(false);
@@ -310,6 +341,25 @@ export function LogsSection({ state, refresh }: LogsSectionProps) {
           {t("Показано")}{" "}{logs?.length ?? 0} {t("записей")}
         </span>
       </div>
+
+      {/* карта активности: тот же журнал, сжатый по часам и дням */}
+      <Panel
+        id="logs-heatmap"
+        title={t("Карта событий")}
+        hintId="hint-logs-heatmap"
+        hint={t("События выбранного периода по часам и дням. Цвет — самый серьёзный уровень за час, яркость — количество записей.")}
+        icon={<CalendarDays className="h-4 w-4 text-info" />}
+        bodyClassName="space-y-2"
+      >
+        <HourHeatmapGrid id="logs-heatmap-grid" cells={eventCells} days={heatDays} />
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-muted-foreground">
+          <span className="inline-flex items-center gap-1"><span className="h-2 w-2 rounded-[2px] bg-info" />{t("Сведения")}</span>
+          <span className="inline-flex items-center gap-1"><span className="h-2 w-2 rounded-[2px] bg-success" />{t("Норма")}</span>
+          <span className="inline-flex items-center gap-1"><span className="h-2 w-2 rounded-[2px] bg-warning" />{t("Внимание")}</span>
+          <span className="inline-flex items-center gap-1"><span className="h-2 w-2 rounded-[2px] bg-destructive" />{t("Ошибка")}</span>
+          <span className="inline-flex items-center gap-1"><span className="h-2 w-2 rounded-[2px] bg-muted" />{t("Нет данных")}</span>
+        </div>
+      </Panel>
 
       {/* список — занимает всё пространство до нижнего статус-бара */}
       <Panel id="logs-list" testId="logs-list" className="flex min-h-0 flex-1 flex-col" bodyClassName="flex min-h-0 flex-1 flex-col p-0">

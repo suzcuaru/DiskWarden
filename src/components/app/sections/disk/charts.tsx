@@ -34,8 +34,9 @@ export function TempHistoryChart({ points, range, height = 220 }: { points: Hist
           </defs>
           <CartesianGrid strokeDasharray="3 3" stroke="currentColor" className="text-border" vertical={false} />
           <XAxis dataKey="t" type="number" scale="time" domain={["dataMin", "dataMax"]} tickFormatter={fmtX} tick={{ fontSize: 11, fill: "currentColor" }} className="text-muted-foreground" tickLine={false} axisLine={false} minTickGap={40} />
+          {/* снизу не ноль, а чуть ниже минимума данных: иначе линия температуры лежит на дне */}
           <YAxis
-            domain={[0, max]}
+            domain={[(min: number) => Math.max(0, Math.floor((min - 5) / 5) * 5), max]}
             tickFormatter={(c: number) => `${c}°`}
             tick={{ fontSize: 11, fill: "currentColor" }}
             className="text-muted-foreground"
@@ -60,7 +61,7 @@ export function TempHistoryChart({ points, range, height = 220 }: { points: Hist
               );
             }}
           />
-          <Area type="monotone" dataKey="c" stroke="var(--warning)" strokeWidth={2} fill={`url(#temp-${gradId})`} dot={false} connectNulls animationDuration={450} animationEasing="ease-out" activeDot={{ r: 4, fill: "var(--warning)" }} />
+          <Area type="monotone" dataKey="c" stroke="var(--warning)" strokeWidth={1.75} strokeLinecap="round" strokeLinejoin="round" fill={`url(#temp-${gradId})`} dot={false} connectNulls animationDuration={450} animationEasing="ease-out" activeDot={{ r: 4, fill: "var(--warning)" }} />
         </AreaChart>
       </ResponsiveContainer>
     </div>
@@ -107,7 +108,7 @@ export function LifeHistoryChart({ points, range, height = 200 }: { points: Hist
               );
             }}
           />
-          <Area type="monotone" dataKey="l" stroke="var(--success)" strokeWidth={2} fill="url(#life-hist)" dot={false} connectNulls animationDuration={450} animationEasing="ease-out" activeDot={{ r: 4, fill: "var(--success)" }} />
+          <Area type="monotone" dataKey="l" stroke="var(--success)" strokeWidth={1.75} strokeLinecap="round" strokeLinejoin="round" fill="url(#life-hist)" dot={false} connectNulls animationDuration={450} animationEasing="ease-out" activeDot={{ r: 4, fill: "var(--success)" }} />
         </AreaChart>
       </ResponsiveContainer>
     </div>
@@ -148,8 +149,8 @@ export function HealthHistoryChart({ points, range, height = 210 }: { points: Hi
               );
             }}
           />
-          <Area type="monotone" dataKey="l" stroke="var(--success)" strokeWidth={2} fill="var(--success)" fillOpacity={0.08} dot={false} connectNulls animationDuration={450} animationEasing="ease-out" activeDot={{ r: 4, fill: "var(--success)" }} />
-          <Line type="monotone" dataKey="wear" stroke="var(--warning)" strokeWidth={1.8} strokeDasharray="5 4" dot={false} connectNulls animationDuration={450} animationEasing="ease-out" activeDot={{ r: 4 }} />
+          <Area type="monotone" dataKey="l" stroke="var(--success)" strokeWidth={1.75} strokeLinecap="round" strokeLinejoin="round" fill="var(--success)" fillOpacity={0.08} dot={false} connectNulls animationDuration={450} animationEasing="ease-out" activeDot={{ r: 4, fill: "var(--success)" }} />
+          <Line type="monotone" dataKey="wear" stroke="var(--warning)" strokeWidth={1.75} strokeLinecap="round" strokeLinejoin="round" strokeDasharray="5 4" dot={false} connectNulls animationDuration={450} animationEasing="ease-out" activeDot={{ r: 4 }} />
         </ComposedChart>
       </ResponsiveContainer>
     </div>
@@ -187,9 +188,9 @@ export function SectorHistoryChart({ points, range, height = 180 }: { points: Hi
               );
             }}
           />
-          <Line type="stepAfter" dataKey="r" stroke="var(--destructive)" strokeWidth={2} dot={{ r: 2, fill: "var(--destructive)" }} connectNulls animationDuration={450} animationEasing="ease-out" activeDot={{ r: 4 }} />
-          <Line type="stepAfter" dataKey="s" stroke="var(--warning)" strokeWidth={2} dot={{ r: 2, fill: "var(--warning)" }} connectNulls animationDuration={450} animationEasing="ease-out" activeDot={{ r: 4 }} />
-          <Line type="stepAfter" dataKey="u" stroke="var(--info)" strokeWidth={2} dot={{ r: 2, fill: "var(--info)" }} connectNulls animationDuration={450} animationEasing="ease-out" activeDot={{ r: 4 }} />
+          <Line type="monotone" dataKey="r" stroke="var(--destructive)" strokeWidth={1.75} strokeLinecap="round" strokeLinejoin="round" dot={false} connectNulls animationDuration={450} animationEasing="ease-out" activeDot={{ r: 4 }} />
+          <Line type="monotone" dataKey="s" stroke="var(--warning)" strokeWidth={1.75} strokeLinecap="round" strokeLinejoin="round" dot={false} connectNulls animationDuration={450} animationEasing="ease-out" activeDot={{ r: 4 }} />
+          <Line type="monotone" dataKey="u" stroke="var(--info)" strokeWidth={1.75} strokeLinecap="round" strokeLinejoin="round" dot={false} connectNulls animationDuration={450} animationEasing="ease-out" activeDot={{ r: 4 }} />
         </LineChart>
       </ResponsiveContainer>
     </div>
@@ -226,7 +227,7 @@ export function AttrTile({ id, label, value, points, valueColor, delta }: { id: 
             <LineChart data={points} margin={{ top: 4, right: 2, bottom: 0, left: 2 }}>
               <XAxis dataKey="t" type="number" scale="time" domain={["dataMin", "dataMax"]} hide />
               <YAxis domain={["auto", "auto"]} hide />
-              <Line type="monotone" dataKey="v" stroke={valueColor ?? "var(--muted-foreground)"} strokeWidth={1.5} dot={false} animationDuration={450} animationEasing="ease-out" activeDot={{ r: 3, fill: valueColor ?? "var(--foreground)" }} />
+              <Line type="monotone" dataKey="v" stroke={valueColor ?? "var(--muted-foreground)"} strokeWidth={1.5} strokeLinecap="round" strokeLinejoin="round" dot={false} animationDuration={450} animationEasing="ease-out" activeDot={{ r: 3, fill: valueColor ?? "var(--foreground)" }} />
             </LineChart>
           </ResponsiveContainer>
         ) : (
@@ -280,7 +281,7 @@ export function ActivityChart({ points, height = 116 }: { points: ActivityPoint[
             dataKey="t"
             type="number"
             scale="time"
-            domain={["dataMin", "dataMax"]}
+            domain={[() => Date.now() - 3_600_000, () => Date.now()]}
             tickFormatter={fmtX}
             tick={{ fontSize: 10, fill: "currentColor" }}
             className="text-muted-foreground"
@@ -318,9 +319,10 @@ export function ActivityChart({ points, height = 116 }: { points: ActivityPoint[
             }}
           />
           {/* морф-анимация ~450мс: новое обновление данных перетекает плавно, а не прыгает */}
-          <Area yAxisId="speed" type="monotone" dataKey="w" stroke="var(--success)" strokeWidth={1.8} fill={`url(#act-w-${gradId})`} dot={false} connectNulls animationDuration={450} animationEasing="ease-out" />
-          <Area yAxisId="speed" type="monotone" dataKey="r" stroke="var(--info)" strokeWidth={1.8} fill={`url(#act-r-${gradId})`} dot={false} connectNulls animationDuration={450} animationEasing="ease-out" />
-          <Line yAxisId="usage" type="monotone" dataKey="u" stroke="var(--muted-foreground)" strokeWidth={1.5} strokeDasharray="5 4" dot={false} connectNulls animationDuration={450} animationEasing="ease-out" />
+          <Area yAxisId="speed" type="monotone" dataKey="w" stroke="var(--success)" strokeWidth={1.75} strokeLinecap="round" strokeLinejoin="round" fill={`url(#act-w-${gradId})`} dot={false} connectNulls animationDuration={450} animationEasing="ease-out" />
+          <Area yAxisId="speed" type="monotone" dataKey="r" stroke="var(--info)" strokeWidth={1.75} strokeLinecap="round" strokeLinejoin="round" fill={`url(#act-r-${gradId})`} dot={false} connectNulls animationDuration={450} animationEasing="ease-out" />
+          {/* нагрузка — жёлтый пунктир, как штрих в легенде */}
+          <Line yAxisId="usage" type="monotone" dataKey="u" stroke="var(--warning)" strokeWidth={1.5} strokeLinecap="round" strokeDasharray="5 4" dot={false} connectNulls animationDuration={450} animationEasing="ease-out" activeDot={{ r: 4, fill: "var(--warning)" }} />
         </ComposedChart>
       </ResponsiveContainer>
     </div>

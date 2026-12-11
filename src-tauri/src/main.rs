@@ -34,6 +34,11 @@ mod headless;
 pub mod ipc;
 #[cfg(windows)]
 mod legacy_tray;
+mod maintenance;
+/// Размер файлов базы (data.db + WAL) — для обслуживания и настроек.
+pub fn db_size_bytes() -> i64 {
+    routes::db_size_bytes()
+}
 mod monauth;
 #[cfg(windows)]
 mod mtp;

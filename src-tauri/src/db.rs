@@ -129,6 +129,21 @@ pub fn open() -> Connection {
             path TEXT PRIMARY KEY, createdAt INTEGER NOT NULL
         );
         CREATE TABLE IF NOT EXISTS AppSetting (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        -- суммаризация: старые замеры сворачиваются в одну строку «диск × день»,
+        -- чтобы база не росла бесконечно, а аналитика за месяц/квартал/год осталась
+        CREATE TABLE IF NOT EXISTS DiskHistoryDaily (
+            diskId TEXT NOT NULL, day INTEGER NOT NULL,
+            usedAvg INTEGER NOT NULL, usedMin INTEGER NOT NULL, usedMax INTEGER NOT NULL,
+            tempMax INTEGER, tempAvg REAL, lifeP INTEGER, powerOnH INTEGER,
+            realloc INTEGER, pending INTEGER, uncorrect INTEGER, tbw INTEGER,
+            samples INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(diskId, day)
+        );
+        CREATE TABLE IF NOT EXISTS EventLogDaily (
+            day INTEGER NOT NULL, category TEXT NOT NULL, severity TEXT NOT NULL,
+            cnt INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(day, category, severity)
+        );
         "#,
     )
     .expect("миграция SQLite");
@@ -227,6 +242,18 @@ pub fn get_settings(conn: &Connection) -> SettingsDTO {
         lanUrls: vec![],
         apiEnabled: bool_setting(conn, "apiEnabled", false),
         apiKey: get_setting(conn, "apiKey").unwrap_or_default(),
+        auto_update_check: bool_setting(conn, "autoUpdateCheck", true),
+        backup_auto: bool_setting(conn, "backupAuto", true),
+        backup_freq: {
+            let f = get_setting(conn, "backupFreq").unwrap_or_else(|| "daily".into());
+            if f == "weekly" { f } else { "daily".into() }
+        },
+        backup_day: num("backupDay", 6).clamp(0, 6),
+        backup_time: get_setting(conn, "backupTime").filter(|v| crate::engine::parse_hm(v).is_some()).unwrap_or_else(|| "03:00".into()),
+        backup_keep: num("backupKeep", 7).clamp(1, 60),
+        history_days: num("historyDays", 35).clamp(7, 365),
+        db_compact_auto: bool_setting(conn, "dbCompactAuto", true),
+        db_compact_mb: num("dbCompactMb", 200).clamp(10, 1_000_000),
     }
 }
 

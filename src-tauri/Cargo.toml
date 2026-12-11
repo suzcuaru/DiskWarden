@@ -1,6 +1,6 @@
 [package]
 name = "diskwarden"
-version = "2.7.0"
+version = "2.7.1"
 description = "DiskWarden — менеджер дисков: реальные тома, SMART, очистка, индексация"
 authors = ["DiskWarden"]
 edition = "2021"
@@ -38,6 +38,7 @@ walkdir = "2"
 # нативный диалог выбора папки (кнопка «Обзор» у полей пути) — только с GUI
 rfd = { version = "0.15", optional = true }
 sha2 = "0.10"
+zip = "0.6"
 ed25519-dalek = "2"
 rand_core = { version = "0.6", features = ["getrandom"] }
 

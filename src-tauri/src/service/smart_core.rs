@@ -337,7 +337,9 @@ pub fn build_nvme(log: &[u8; 512], temp_ioctl: Option<i64>) -> DiskSmart {
         serial: String::new(),
         temperature_c,
         smart_supported: true,
-        healthy: Some(critical == 0),
+        // «Ошибки носителя» (199) даёт caution, но раньше здоровье оставалось
+        // healthy — из-за этого счётчик предупреждений в обзоре показывал 0.
+        healthy: Some(critical == 0 && units(176) == 0),
         attrs,
         drive_life: Some(life),
         source: "nvme".into(),
