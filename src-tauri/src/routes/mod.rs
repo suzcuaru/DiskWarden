@@ -329,3 +329,55 @@ pub async fn serve(state: SharedState) -> std::io::Result<u16> {
     });
     Ok(port)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::monauth::{NonceCache, PendingPairs};
+    use crate::webaccess::Sessions;
+    use rusqlite::Connection;
+    use std::path::PathBuf;
+    use std::sync::atomic::AtomicU16;
+    use std::sync::{Arc, Mutex};
+
+    fn test_state() -> SharedState {
+        Arc::new(AppState {
+            db: Db(Mutex::new(Connection::open_in_memory().unwrap())),
+            ui_dir: PathBuf::from("."),
+            started_at: crate::db::now_ms(),
+            app: None,
+            sessions: Sessions::default(),
+            pending: PendingPairs::default(),
+            nonces: NonceCache::default(),
+            port: Arc::new(AtomicU16::new(0)),
+        })
+    }
+
+    #[test]
+    fn version_is_271() {
+        assert_eq!(VERSION, "2.7.1");
+    }
+
+    #[tokio::test]
+    async fn api_root_returns_hello_world() {
+        let st = test_state();
+        let (status, body) = dispatch_api(&st, "GET", "/api", Vec::new()).await;
+        assert_eq!(status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["message"], "Hello, world!");
+    }
+
+    #[tokio::test]
+    async fn api_root_wrong_method_returns_405() {
+        let st = test_state();
+        let (status, _) = dispatch_api(&st, "POST", "/api", Vec::new()).await;
+        assert_eq!(status, 405);
+    }
+
+    #[tokio::test]
+    async fn api_unknown_path_returns_404() {
+        let st = test_state();
+        let (status, _) = dispatch_api(&st, "GET", "/api/__no_such_route__", Vec::new()).await;
+        assert_eq!(status, 404);
+    }
+}

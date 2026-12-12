@@ -461,3 +461,45 @@ fn simple_hash(s: &str) -> u32 {
     }
     h
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn simple_hash_empty_is_fnv_basis() {
+        assert_eq!(simple_hash(""), 2166136261);
+    }
+
+    #[test]
+    fn simple_hash_deterministic_and_distinct() {
+        assert_eq!(simple_hash("abc"), simple_hash("abc"));
+        assert_ne!(simple_hash("a"), simple_hash("b"));
+        assert_ne!(simple_hash("C:"), simple_hash("D:"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wide_appends_nul_terminator() {
+        assert_eq!(wide("abc"), vec![97, 98, 99, 0]);
+        assert_eq!(wide(""), vec![0]);
+        assert_eq!(wide("я"), vec![0x044F, 0]); // UTF-16 код-юнит + NUL
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn from_wide_reads_until_first_nul() {
+        assert_eq!(from_wide(&[97, 98, 99, 0]), "abc");
+        assert_eq!(from_wide(&[97, 98, 99]), "abc"); // без NUL — весь буфер
+        assert_eq!(from_wide(&[97, 0, 98]), "a"); // стоп на первом NUL
+        assert_eq!(from_wide(&[]), "");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wide_from_wide_roundtrip() {
+        for s in ["", "abc", "C:\\Users\\test", "привет", "\u{1F600}"] {
+            assert_eq!(from_wide(&wide(s)), s);
+        }
+    }
+}

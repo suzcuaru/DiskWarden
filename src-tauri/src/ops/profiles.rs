@@ -154,6 +154,7 @@ pub fn profile_drives() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::testkit;
 
     #[test]
     fn system_sids_filtered() {
@@ -169,5 +170,56 @@ mod tests {
         let d = windows_drive_letter();
         assert_eq!(d.len(), 1);
         assert!(d.chars().all(|c| c.is_ascii_uppercase()));
+    }
+
+    #[test]
+    fn current_profile_root_from_env() {
+        // корень профиля = USERPROFILE при наличии SystemDrive
+        let _lock = testkit::ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let tree = testkit::tmp_dir("profiles-root");
+        testkit::with_env("SystemDrive", "Z:", || {
+            testkit::with_env("USERPROFILE", &tree.to_string_lossy(), || {
+                let root = current_profile_root().unwrap();
+                assert_eq!(root, PathBuf::from(tree.to_string_lossy().to_string()));
+            });
+        });
+    }
+
+    #[test]
+    fn expand_env_replaces_system_vars() {
+        let _lock = testkit::ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        testkit::with_env("SystemRoot", r"C:\Windows", || {
+            testkit::with_env("SystemDrive", "C:", || {
+                assert_eq!(expand_env(r"%SystemRoot%\Temp"), r"C:\Windows\Temp");
+                assert_eq!(expand_env(r"%systemroot%\system32"), r"C:\Windows\system32");
+                assert_eq!(expand_env(r"%windir%\x"), r"C:\Windows\x");
+                assert_eq!(expand_env(r"%SystemDrive%"), "C:");
+                assert_eq!(expand_env("plain path"), "plain path");
+                // неизвестные %VAR% остаются как есть
+                assert_eq!(expand_env(r"%NotAVar%\x"), r"%NotAVar%\x");
+            });
+        });
+    }
+
+    #[test]
+    fn list_structural() {
+        // реестр реален: проверяем инварианты, а не конкретный состав
+        let profiles = list();
+        for p in &profiles {
+            assert!(p.root.is_dir(), "корень профиля существует: {:?}", p.root);
+            assert!(!p.drive.is_empty());
+            assert_eq!(p.drive, p.root.to_string_lossy().chars().next().unwrap().to_ascii_uppercase().to_string());
+            // системные SID исключены
+            assert!(!SYSTEM_SIDS.iter().any(|s| p.sid.starts_with(s)));
+        }
+    }
+
+    #[test]
+    fn profile_drives_sorted_unique() {
+        let v = profile_drives();
+        let mut sorted = v.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(v, sorted);
     }
 }

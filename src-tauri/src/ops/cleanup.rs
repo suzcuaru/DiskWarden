@@ -943,3 +943,508 @@ pub fn cleanup_progress_get(job: &str) -> Option<CleanupProgress> {
         .and_then(|m| m.get(job))
         .cloned()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::testkit;
+    use rusqlite::Connection;
+    use std::io::Write;
+
+    const DAY_MS: i64 = 86_400_000;
+    const MB1: i64 = 1_048_576;
+
+    /// Написать файл заданного размера (кратно МБ)
+    fn write_bytes(p: &Path, bytes: usize) {
+        let mut f = fs::File::create(p).unwrap();
+        let mut w = std::io::BufWriter::new(f);
+        let buf = vec![0u8; 1024 * 1024];
+        for _ in 0..(bytes + MB1 as usize - 1) / MB1 as usize {
+            w.write_all(&buf).unwrap();
+        }
+        w.flush().unwrap();
+    }
+
+    fn cleanup_schema(conn: &Connection) {
+        conn.execute_batch(
+            "CREATE TABLE CleanupRule (
+                id TEXT PRIMARY KEY, name TEXT NOT NULL, diskId TEXT, path TEXT NOT NULL,
+                fileTypes TEXT NOT NULL DEFAULT '*', olderThanDays INTEGER, triggerType TEXT NOT NULL DEFAULT 'schedule',
+                intervalHours INTEGER, usagePercent INTEGER, freeSpaceMb INTEGER,
+                includeSubfolders INTEGER NOT NULL DEFAULT 1, deleteEmptyFolders INTEGER NOT NULL DEFAULT 0,
+                enabled INTEGER NOT NULL DEFAULT 1, lastRunAt INTEGER, lastRunResult TEXT, createdAt INTEGER NOT NULL,
+                scheduleDays TEXT NOT NULL DEFAULT '[]', scheduleTime TEXT,
+                kind TEXT NOT NULL DEFAULT 'files', diskIds TEXT NOT NULL DEFAULT '[]', junkCategories TEXT NOT NULL DEFAULT '[]'
+            );
+            CREATE TABLE EventLog (id TEXT PRIMARY KEY, category TEXT NOT NULL, severity TEXT NOT NULL, message TEXT NOT NULL, details TEXT, createdAt INTEGER NOT NULL);
+            CREATE TABLE AppSetting (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+        )
+        .unwrap();
+    }
+
+    // ───────────── category_roots ─────────────
+
+    #[test]
+    fn category_roots_network_deterministic() {
+        let disk = testkit::fake_disk("d1", "D:", r"D:\", "network");
+        assert_eq!(category_roots("recycle-bin", &disk), vec![PathBuf::from(r"D:\$Recycle.Bin")]);
+        assert_eq!(
+            category_roots("net-temp", &disk),
+            vec![PathBuf::from(r"D:\@tmp"), PathBuf::from(r"D:\.tmp")]
+        );
+        assert_eq!(category_roots("net-cache", &disk), vec![PathBuf::from(r"D:\@eaDir")]);
+        assert!(category_roots("no-such-category", &disk).is_empty());
+    }
+
+    #[test]
+    fn category_roots_windows_gated() {
+        // системные категории существуют только на томе с Windows
+        let win = testkit::tmp_dir("win-gate");
+        let windir = win.join("Windows");
+        std::fs::create_dir_all(&windir).unwrap();
+        let win_letter = windir.to_string_lossy().chars().next().unwrap().to_ascii_uppercase().to_string();
+        let other = if win_letter == "C" { "D" } else { "C" };
+        let _lock = testkit::ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        testkit::with_env("WINDIR", &windir.to_string_lossy(), || {
+            let on_win = testkit::fake_disk("w", &win_letter, &format!("{win_letter}:\\"), "local");
+            let off_win = testkit::fake_disk("o", other, &format!("{other}:\\"), "local");
+            // win-temp
+            assert_eq!(category_roots("win-temp", &on_win), vec![windir.join("Temp")]);
+            assert!(category_roots("win-temp", &off_win).is_empty());
+            // updates
+            assert_eq!(
+                category_roots("updates", &on_win),
+                vec![windir.join(r"SoftwareDistribution\Download"), windir.join(r"WinSxS\Temp")]
+            );
+            assert!(category_roots("updates", &off_win).is_empty());
+            // dump-logs: Minidump только на томе Windows
+            let dl = category_roots("dump-logs", &on_win);
+            assert!(dl.contains(&windir.join("Minidump")));
+            let dl2 = category_roots("dump-logs", &off_win);
+            assert!(!dl2.iter().any(|p| p.starts_with(&windir)));
+        });
+        let _ = std::fs::remove_dir_all(&win);
+    }
+
+    #[test]
+    fn category_roots_profile_based_structural() {
+        // профильные категории строятся по профилям этого тома — структура, а не состав
+        let disk = testkit::fake_disk("p", "C:", r"C:\", "local");
+        let profiles = crate::ops::profiles::list();
+        let on_c = profiles.iter().filter(|p| p.drive == "C").count();
+        let ut = category_roots("user-temp", &disk);
+        assert_eq!(ut.len(), on_c);
+        for p in &ut {
+            assert!(p.to_string_lossy().ends_with(r"AppData\Local\Temp"));
+        }
+        let dl = category_roots("downloads", &disk);
+        assert_eq!(dl.len(), on_c);
+        for p in &dl {
+            assert!(p.to_string_lossy().ends_with("Downloads"));
+        }
+        let th = category_roots("thumbnails", &disk);
+        assert_eq!(th.len(), on_c);
+        // browser-cache: минимум 3 каталога на профиль (Chrome Cache/Code Cache + Edge Cache)
+        let bc = category_roots("browser-cache", &disk);
+        assert!(bc.len() >= 3 * on_c);
+        // store-cache: корни только внутри Packages
+        let sc = category_roots("store-cache", &disk);
+        assert!(sc.iter().all(|p| p.to_string_lossy().contains("Packages")));
+    }
+
+    // ───────────── skip_note ─────────────
+
+    #[test]
+    fn skip_note_mapping() {
+        assert_eq!(skip_note("win-temp"), "Системные каталоги Windows есть только на системном диске");
+        assert_eq!(skip_note("updates"), "Системные каталоги Windows есть только на системном диске");
+        assert_eq!(skip_note("dump-logs"), "Каталоги отчётов Windows есть только на системном диске и диске профиля");
+        assert_eq!(skip_note("user-temp"), "Профиль пользователя находится на другом диске");
+        assert_eq!(skip_note("browser-cache"), "Профиль пользователя находится на другом диске");
+        assert_eq!(skip_note("thumbnails"), "Профиль пользователя находится на другом диске");
+        assert_eq!(skip_note("store-cache"), "Профиль пользователя находится на другом диске");
+        assert_eq!(skip_note("recycle-bin"), "Каталог недоступен или пуст");
+        assert_eq!(skip_note("whatever"), "Каталог недоступен или пуст");
+    }
+
+    // ───────────── scan_category / clean_category (безопасные категории) ─────────────
+
+    #[test]
+    fn scan_and_clean_category_net_temp() {
+        // сетевые категории на временном каталоге — безопасно для реальной системы
+        let tree = testkit::tmp_dir("clean-net-temp");
+        std::fs::create_dir_all(tree.join("@tmp")).unwrap();
+        std::fs::create_dir_all(tree.join(".tmp")).unwrap();
+        std::fs::write(tree.join("@tmp").join("a.tmp"), vec![1u8; 10]).unwrap();
+        std::fs::write(tree.join(".tmp").join("b.log"), vec![2u8; 7]).unwrap();
+        let disk = testkit::fake_disk("n1", "N:", &tree.to_string_lossy(), "network");
+
+        let r = scan_category("net-temp", &[disk.clone()]);
+        assert!(r.available);
+        assert_eq!(r.files_found, 2);
+        assert_eq!(r.bytes, 17);
+        assert_eq!(r.paths.len(), 2);
+        assert!(r.note.is_none());
+        assert!(r.samples.len() <= 3);
+
+        let out = clean_category("net-temp", &[disk.clone()]);
+        assert_eq!(out.files, 2);
+        assert_eq!(out.bytes, 17);
+        assert_eq!(out.failed, 0);
+        assert!(!tree.join("@tmp").join("a.tmp").exists());
+        assert!(!tree.join(".tmp").join("b.log").exists());
+        assert_eq!(out.per_disk.len(), 1);
+        assert_eq!(out.per_disk[0].0, "N:");
+        assert_eq!(out.per_disk[0].1, tree.to_string_lossy().to_string());
+
+        // повторный скан: каталоги остались, файлов нет
+        let r2 = scan_category("net-temp", &[disk]);
+        assert!(r2.available);
+        assert_eq!(r2.files_found, 0);
+        assert!(r2.note.is_none());
+    }
+
+    #[test]
+    fn scan_category_recycle_bin_readonly() {
+        // только скан (штатная shell-очистка корзины трогала бы реальную корзину)
+        let tree = testkit::tmp_dir("clean-recycle");
+        let bin = tree.join("$Recycle.Bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("r.dat"), vec![3u8; 10]).unwrap();
+        let disk = testkit::fake_disk("r1", "R:", &tree.to_string_lossy(), "local");
+        let r = scan_category("recycle-bin", &[disk]);
+        assert!(r.available);
+        assert_eq!(r.files_found, 1);
+        assert_eq!(r.bytes, 10);
+        assert!(r.note.is_none());
+    }
+
+    #[test]
+    fn scan_category_unknown_gives_note() {
+        let disk = testkit::fake_disk("u", "U:", r"U:\", "local");
+        let r = scan_category("no-such-category", &[disk]);
+        assert!(!r.available);
+        assert_eq!(r.note.as_deref(), Some("Каталог недоступен или пуст"));
+    }
+
+    #[test]
+    fn scan_category_downloads_no_panic() {
+        // профильная категория: скан только читает, реальные загрузки не трогаются
+        let disk = testkit::fake_disk("dl", "C:", r"C:\", "local");
+        let r = scan_category("downloads", &[disk]);
+        if !r.available {
+            assert_eq!(r.note.as_deref(), Some("Папка загрузок находится на другом диске"));
+        }
+    }
+
+    // ───────────── scan_disk_junk (умный поиск) ─────────────
+
+    #[test]
+    fn scan_disk_junk_smart_buckets() {
+        let tree = testkit::tmp_dir("junk-smart");
+        // крупный файл: >= 100 МБ, не инструментальный
+        write_bytes(&tree.join("big.dat"), 100 * MB1 as usize);
+        // старый файл: >= 10 МБ и без изменений 180+ дней
+        write_bytes(&tree.join("old.dat"), 10 * MB1 as usize);
+        testkit::set_mtime(&tree.join("old.dat"), crate::db::now_ms() - 200 * DAY_MS);
+        // инструментальный файл (.dll) исключается даже если крупный
+        write_bytes(&tree.join("game.dll"), 100 * MB1 as usize);
+        // мусор по расширению — но дерево под AppData (защищённый сегмент) → корзина known пуста
+        std::fs::write(tree.join("fresh.tmp"), vec![4u8; 5]).unwrap();
+        std::fs::write(tree.join("Thumbs.db"), vec![5u8; 5]).unwrap();
+
+        let disk = testkit::fake_disk("j1", "J:", &tree.to_string_lossy(), "local");
+        let j = scan_disk_junk(&disk, None);
+        assert_eq!(j.disk_id, "j1");
+        assert_eq!(j.target, tree.to_string_lossy().to_string());
+        // крупные
+        assert_eq!(j.big.len(), 1);
+        assert_eq!(j.big[0].p, tree.join("big.dat").to_string_lossy().to_string());
+        assert_eq!(j.big_bytes, 100 * MB1);
+        // старые
+        assert_eq!(j.old.len(), 1);
+        assert_eq!(j.old[0].p, tree.join("old.dat").to_string_lossy().to_string());
+        assert_eq!(j.old_bytes, 10 * MB1);
+        // инструментальный файл не попал ни в одну корзину
+        assert!(!j.big.iter().any(|f| f.p.ends_with("game.dll")));
+        assert!(!j.old.iter().any(|f| f.p.ends_with("game.dll")));
+        assert!(!j.known.iter().any(|f| f.p.ends_with("game.dll")));
+        // инвариант: в known не бывает защищённых путей
+        assert!(j.known.iter().all(|f| !in_protected(&f.p)));
+        let tree_protected = in_protected(&tree.to_string_lossy().to_string());
+        if tree_protected {
+            assert!(j.known.is_empty());
+            assert_eq!(j.known_bytes, 0);
+        } else {
+            assert_eq!(j.known.len(), 2);
+            assert!(j.known.iter().any(|f| f.p.ends_with("fresh.tmp")));
+            assert!(j.known.iter().any(|f| f.p.ends_with("Thumbs.db")));
+        }
+        assert!(j.scanned_at > 0);
+        assert!(j.duration_ms >= 0);
+    }
+
+    #[test]
+    fn scan_disk_junk_protected_dirs_skipped() {
+        // каталог с защищённым сегментом («Windows») не обходится вовсе
+        let tree = testkit::tmp_dir("junk-protected");
+        std::fs::create_dir_all(tree.join("Windows")).unwrap();
+        write_bytes(&tree.join("Windows").join("big.dat"), 100 * MB1 as usize);
+        let disk = testkit::fake_disk("j2", "J2:", &tree.to_string_lossy(), "local");
+        let j = scan_disk_junk(&disk, None);
+        assert!(j.big.iter().all(|f| !f.p.contains("Windows")));
+        assert!(j.old.iter().all(|f| !f.p.contains("Windows")));
+        assert!(j.known.iter().all(|f| !f.p.contains("Windows")));
+    }
+
+    #[test]
+    fn junk_classification_units() {
+        // защищённые сегменты
+        assert!(protected_segment("windows"));
+        assert!(protected_segment("Program Files"));
+        assert!(protected_segment("appdata"));
+        assert!(protected_segment(".cargo"));
+        assert!(protected_segment(".lmstudio"));
+        assert!(protected_segment("$recycle.bin"));
+        assert!(!protected_segment("games2"));
+        assert!(!protected_segment("downloads"));
+        assert!(!protected_segment("temp"));
+        // инструментальные файлы
+        assert!(tool_file("game.dll"));
+        assert!(tool_file("lib.PDB"));
+        assert!(tool_file("model.gguf"));
+        assert!(tool_file("driver.sys"));
+        assert!(!tool_file("notes.txt"));
+        // in_protected: любой сегмент пути
+        assert!(in_protected(r"C:\Windows\System32\drivers\etc\hosts"));
+        assert!(in_protected(r"C:\Users\me\AppData\Local\Temp\x.tmp"));
+        assert!(in_protected(r"C:\.cargo\bin\cache"));
+        assert!(!in_protected(r"C:\Users\me\Documents\report.txt"));
+        assert!(!in_protected(r"D:\cache\old.log"));
+        // фильтр эскизов
+        assert!(thumb_files(Path::new(r"C:\x\thumbcache_96.db")));
+        assert!(thumb_files(Path::new(r"C:\x\iconcache_big.db")));
+        assert!(!thumb_files(Path::new(r"C:\x\notes.txt")));
+    }
+
+    #[test]
+    fn match_ext_units() {
+        assert!(match_ext("a.tmp", "*"));
+        assert!(match_ext("anything", ""));
+        assert!(match_ext("anything", "  "));
+        assert!(match_ext("a.tmp", "*.tmp"));
+        assert!(match_ext("A.TMP", "*.tmp")); // регистронезависимо
+        assert!(match_ext("a.tmp", "*.tmp, *.log"));
+        assert!(match_ext("a.tmp", " *.tmp "));
+        assert!(!match_ext("a.txt", "*.tmp"));
+        assert!(!match_ext("a.tmpx", "*.tmp"));
+        assert!(!match_ext("a.log", "*.tmp"));
+    }
+
+    // ───────────── clean_root / remove_file_retry / add_samples / count_under ─────────────
+
+    #[test]
+    fn clean_root_and_filters() {
+        let tree = testkit::tmp_dir("clean-root-unit");
+        std::fs::write(tree.join("a.tmp"), vec![1u8; 10]).unwrap();
+        std::fs::write(tree.join("b.tmp"), vec![2u8; 20]).unwrap();
+        std::fs::write(tree.join("c.txt"), vec![3u8; 30]).unwrap();
+        let (f, b, fl, smp) = clean_root(&tree, all_files);
+        assert_eq!(f, 3);
+        assert_eq!(b, 60);
+        assert_eq!(fl, 0);
+        assert_eq!(smp.len(), 3);
+        assert!(!tree.join("a.tmp").exists());
+
+        // фильтр эскизов: удаляются только thumbcache_*
+        let tree2 = testkit::tmp_dir("clean-root-thumb");
+        std::fs::write(tree2.join("thumbcache_1.db"), vec![1u8; 5]).unwrap();
+        std::fs::write(tree2.join("notes.txt"), vec![2u8; 5]).unwrap();
+        let (f2, _, _, _) = clean_root(&tree2, thumb_files);
+        assert_eq!(f2, 1);
+        assert!(!tree2.join("thumbcache_1.db").exists());
+        assert!(tree2.join("notes.txt").exists());
+    }
+
+    #[test]
+    fn remove_file_retry_handles_readonly() {
+        let tree = testkit::tmp_dir("remove-retry");
+        // обычный файл
+        let plain = tree.join("plain.txt");
+        std::fs::write(&plain, vec![1u8; 5]).unwrap();
+        assert!(remove_file_retry(&plain).is_ok());
+        assert!(!plain.exists());
+        // файл «только чтение»: прямое удаление не проходит, retry снимает атрибут
+        let ro = tree.join("ro.txt");
+        std::fs::write(&ro, vec![2u8; 5]).unwrap();
+        let mut perms = fs::symlink_metadata(&ro).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&ro, perms).unwrap();
+        assert!(remove_file_retry(&ro).is_ok());
+        assert!(!ro.exists());
+    }
+
+    #[test]
+    fn add_samples_dedup_and_cap() {
+        let mut dst = vec!["a".to_string()];
+        add_samples(&mut dst, vec!["a".to_string(), "b".to_string(), "c".to_string()]);
+        assert_eq!(dst, vec!["a", "b", "c"]);
+        let mut dst2: Vec<String> = Vec::new();
+        for i in 0..15 {
+            add_samples(&mut dst2, vec![format!("s{i}")]);
+        }
+        assert_eq!(dst2.len(), 10); // максимум 10
+    }
+
+    #[test]
+    fn count_under_counts_recursive() {
+        let tree = testkit::tmp_dir("count-under");
+        std::fs::write(tree.join("a"), vec![1u8; 7]).unwrap();
+        std::fs::create_dir_all(tree.join("sub")).unwrap();
+        std::fs::write(tree.join("sub").join("b"), vec![2u8; 8]).unwrap();
+        let (f, b) = count_under(&tree);
+        assert_eq!(f, 2);
+        assert_eq!(b, 15);
+    }
+
+    #[test]
+    fn downloads_cutoff_is_30_days() {
+        let cutoff = downloads_cutoff();
+        let expected = crate::db::now_ms() - 30 * DAY_MS;
+        assert!((cutoff - expected).abs() < 2_000);
+    }
+
+    // ───────────── clean_junk (сетевые категории — безопасно) ─────────────
+
+    #[test]
+    fn clean_junk_network_only() {
+        let conn = Connection::open_in_memory().unwrap();
+        cleanup_schema(&conn);
+        let tree = testkit::tmp_dir("clean-junk-net");
+        std::fs::create_dir_all(tree.join("@tmp")).unwrap();
+        std::fs::write(tree.join("@tmp").join("junk.tmp"), vec![1u8; 10]).unwrap();
+        let net = testkit::fake_disk("net1", "N1:", &tree.to_string_lossy(), "network");
+        let (freed, files, failed) = clean_junk(&conn, &["net-temp".to_string()], &[net.clone()]);
+        assert_eq!(freed, 10);
+        assert_eq!(files, 1);
+        assert_eq!(failed, 0);
+        // событие в журнале (успех, с примерами)
+        let (sev, msg, details): (String, String, Option<String>) = conn
+            .query_row("SELECT severity, message, details FROM EventLog", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap();
+        assert_eq!(sev, "success");
+        assert!(msg.contains("Временные папки ресурса"));
+        assert!(details.as_deref().map(|d| d.contains("samples")).unwrap_or(false));
+        // неизвестная категория пропускается
+        let (f2, b2, fl2) = clean_junk(&conn, &["no-such".to_string()], &[net.clone()]);
+        assert_eq!((f2, b2, fl2), (0, 0, 0));
+    }
+
+    // ───────────── run_cleanup_rule ─────────────
+
+    #[test]
+    fn run_cleanup_rule_files_with_age_and_empty_dirs() {
+        let conn = Connection::open_in_memory().unwrap();
+        cleanup_schema(&conn);
+        let tree = testkit::tmp_dir("rule-files");
+        std::fs::create_dir_all(tree.join("sub")).unwrap();
+        // старый .tmp (40 дней) — удалится по olderThanDays=30
+        std::fs::write(tree.join("sub").join("old.tmp"), vec![1u8; 10]).unwrap();
+        testkit::set_mtime(&tree.join("sub").join("old.tmp"), crate::db::now_ms() - 40 * DAY_MS);
+        // свежий .txt — не подходит по расширению
+        std::fs::write(tree.join("fresh.txt"), vec![2u8; 20]).unwrap();
+
+        conn.execute(
+            "INSERT INTO CleanupRule(id,name,diskId,path,fileTypes,olderThanDays,triggerType,intervalHours,usagePercent,freeSpaceMb,includeSubfolders,deleteEmptyFolders,enabled,lastRunAt,lastRunResult,createdAt,scheduleDays,scheduleTime,kind,diskIds,junkCategories)
+             VALUES ('r1','правило',NULL,?1,'*.tmp',30,'schedule',NULL,NULL,NULL,1,1,1,NULL,NULL,?2,'[]',NULL,'files','[]','[]')",
+            rusqlite::params![tree.to_string_lossy(), crate::db::now_ms()],
+        )
+        .unwrap();
+
+        let res = run_cleanup_rule(&conn, "r1", "тест").unwrap();
+        assert_eq!(res.1, 1); // 1 файл
+        assert_eq!(res.0, 10); // 10 байт
+        assert!(!tree.join("sub").join("old.tmp").exists());
+        assert!(tree.join("fresh.txt").exists());
+        assert!(!tree.join("sub").exists()); // опустевший каталог удалён
+        // lastRunResult обновлён
+        let result: String = conn
+            .query_row("SELECT lastRunResult FROM CleanupRule WHERE id='r1'", [], |r| r.get(0))
+            .unwrap();
+        assert!(result.contains("удалено 1 файлов"));
+        // событие в журнале с подробностиJSON
+        let (sev, details): (String, Option<String>) = conn
+            .query_row("SELECT severity, details FROM EventLog WHERE category='cleanup'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(sev, "success");
+        assert!(details.as_deref().map(|d| d.contains("freedBytes")).unwrap_or(false));
+    }
+
+    #[test]
+    fn run_cleanup_rule_missing_dir() {
+        let conn = Connection::open_in_memory().unwrap();
+        cleanup_schema(&conn);
+        conn.execute(
+            "INSERT INTO CleanupRule(id,name,diskId,path,fileTypes,olderThanDays,triggerType,intervalHours,usagePercent,freeSpaceMb,includeSubfolders,deleteEmptyFolders,enabled,lastRunAt,lastRunResult,createdAt,scheduleDays,scheduleTime,kind,diskIds,junkCategories)
+             VALUES ('r2','правило',NULL,?1,'*',NULL,'schedule',NULL,NULL,NULL,1,0,1,NULL,NULL,?2,'[]',NULL,'files','[]','[]')",
+            rusqlite::params![r"Z:\no-such-dir-xyz", crate::db::now_ms()],
+        )
+        .unwrap();
+        let res = run_cleanup_rule(&conn, "r2", "тест").unwrap();
+        assert_eq!(res, (0, 0));
+        let (sev, msg): (String, String) = conn
+            .query_row("SELECT severity, message FROM EventLog", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(sev, "error");
+        assert!(msg.contains("недоступен"));
+    }
+
+    #[test]
+    fn run_cleanup_rule_unknown_id() {
+        let conn = Connection::open_in_memory().unwrap();
+        cleanup_schema(&conn);
+        assert!(run_cleanup_rule(&conn, "no-such-rule", "тест").is_none());
+    }
+
+    // ───────────── cleanup_progress set/tick/get ─────────────
+
+    #[test]
+    fn cleanup_progress_set_tick_get() {
+        let job = format!("job-{}", std::process::id());
+        assert!(cleanup_progress_get(&job).is_none());
+        cleanup_progress_set(&job, 1, 3, 10, 100, "каталог A");
+        let p = cleanup_progress_get(&job).unwrap();
+        assert_eq!(p.step, 1);
+        assert_eq!(p.total, 3);
+        assert_eq!(p.files, 10);
+        assert_eq!(p.bytes, 100);
+        assert_eq!(p.label, "каталог A");
+        // tick обновляет только счётчики и label
+        cleanup_progress_tick(&job, 25, 250, "каталог B");
+        let p2 = cleanup_progress_get(&job).unwrap();
+        assert_eq!(p2.step, 1);
+        assert_eq!(p2.total, 3);
+        assert_eq!(p2.files, 25);
+        assert_eq!(p2.bytes, 250);
+        assert_eq!(p2.label, "каталог B");
+        // tick по неизвестной задаче — без паники, запись не появляется
+        cleanup_progress_tick("no-such-job", 1, 1, "x");
+        assert!(cleanup_progress_get("no-such-job").is_none());
+    }
+
+    #[test]
+    fn scan_disk_junk_ticks_progress() {
+        // обход тома с job каждые 256 файлов обновляет прогресс
+        let tree = testkit::tmp_dir("junk-progress");
+        for i in 0..300 {
+            std::fs::write(tree.join(format!("f{i:03}.dat")), vec![0u8; 8]).unwrap();
+        }
+        let job = format!("jobtick-{}", std::process::id());
+        cleanup_progress_set(&job, 0, 1, 0, 0, "старт");
+        let disk = testkit::fake_disk("jp", "JP:", &tree.to_string_lossy(), "local");
+        let _ = scan_disk_junk(&disk, Some(&job));
+        let p = cleanup_progress_get(&job).unwrap();
+        assert_eq!(p.files, 256); // тик сработал ровно на 256-м файле
+        assert!(p.bytes > 0);
+    }
+}

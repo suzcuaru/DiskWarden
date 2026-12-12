@@ -240,18 +240,18 @@ function CardView({ disk, onOpen }: { disk: DiskDTO; onOpen: () => void }) {
           </CustomTooltip>
         </div>
 
-        {/* занятость: процент сверху, гигабайты снизу, бар справа */}
+        {/* занятость: всё в одну строку — крупный процент, детали и бар */}
         <div className="flex items-center gap-3">
-          <div className="shrink-0">
-            <div className={cn("text-2xl font-bold leading-none tabular-nums", usageTone)}>
+          <div className="flex min-w-0 items-baseline gap-2">
+            <div className={cn("shrink-0 text-2xl font-bold leading-none tabular-nums", usageTone)}>
               {disk.kind === "portable" ? "—" : disk.usagePercent.toFixed(0)}
               <span className="ml-0.5 text-sm font-semibold text-muted-foreground"> %</span>
             </div>
-            <div className="mt-1 text-[10px] leading-tight text-muted-foreground tabular-nums">
+            <div className="min-w-0 truncate text-[11px] text-muted-foreground tabular-nums">
               {fmtBytes(disk.usedBytes, 1)} / {fmtBytes(disk.totalBytes, 0)} · {t("свободно")} {fmtBytes(disk.freeBytes, 1)}
             </div>
           </div>
-          <ProgressBar className="min-w-0 flex-1" value={disk.kind === "portable" ? 0 : disk.usagePercent} fillClassName={usageFill} ariaLabel={t("Занято {v1}%", { v1: (disk.usagePercent.toFixed(1)) })} />
+          <ProgressBar className="ml-auto hidden min-w-0 flex-1 sm:flex" value={disk.kind === "portable" ? 0 : disk.usagePercent} fillClassName={usageFill} ariaLabel={t("Занято {v1}%", { v1: (disk.usagePercent.toFixed(1)) })} />
         </div>
 
         {/* мета: температура · ресурс · здоровье · дельта за сутки */}

@@ -245,3 +245,45 @@ pub fn archive_run_with(
         indexes.to_vec(),
     ))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::testkit;
+
+    #[test]
+    fn list_candidates_filters_by_type() {
+        let dir = testkit::tmp_dir("archive-cands");
+        std::fs::write(dir.join("a.tmp"), vec![1u8; 10]).unwrap();
+        std::fs::write(dir.join("b.log"), vec![2u8; 20]).unwrap();
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub").join("c.tmp"), vec![3u8; 30]).unwrap();
+
+        // "*.tmp" → только .tmp (включая подкаталог)
+        let cands = list_candidates(&dir, "*.tmp");
+        assert_eq!(cands.len(), 2);
+        assert!(cands.iter().all(|(p, _, _)| p.extension().map(|e| e == "tmp").unwrap_or(false)));
+        // "*" → все три файла
+        assert_eq!(list_candidates(&dir, "*").len(), 3);
+        // размер корректен
+        let a = cands.iter().find(|(p, _, _)| p.file_name().unwrap().to_string_lossy() == "a.tmp").unwrap();
+        assert_eq!(a.1, 10);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn iso_ms_rfc3339() {
+        assert_eq!(iso_ms(0), "1970-01-01T00:00:00+00:00");
+        assert_eq!(iso_ms(i64::MAX), ""); // вне диапазона → пусто
+    }
+
+    #[test]
+    fn fmt_md_size_gb_mb() {
+        assert_eq!(fmt_md_size(GB), "1.0 ГБ");
+        assert_eq!(fmt_md_size(GB * 3 / 2), "1.5 ГБ");
+        assert_eq!(fmt_md_size(MB), "1 МБ");
+        assert_eq!(fmt_md_size(MB * 3), "3 МБ");
+        assert_eq!(fmt_md_size(0), "0 МБ");
+        assert_eq!(fmt_md_size(MB / 4), "0 МБ"); // 0.25 → round 0
+    }
+}

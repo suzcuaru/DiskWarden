@@ -295,3 +295,156 @@ pub fn list_monitors(conn: &Connection) -> Vec<MonitorKey> {
     .map(|rows| rows.flatten().collect())
     .unwrap_or_default()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::{HeaderMap, HeaderValue};
+    use rusqlite::Connection;
+
+    fn mem_conn() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(MONITOR_TABLE_SQL).unwrap();
+        conn.execute_batch("CREATE TABLE AppSetting (key TEXT PRIMARY KEY, value TEXT NOT NULL);").unwrap();
+        conn
+    }
+
+    #[test]
+    fn hex_roundtrip() {
+        assert_eq!(to_hex(&[0xde, 0xad, 0xbe, 0xef]), "deadbeef");
+        assert_eq!(from_hex("deadbeef").unwrap(), vec![0xde, 0xad, 0xbe, 0xef]);
+        assert_eq!(from_hex("DEADBEEF").unwrap(), vec![0xde, 0xad, 0xbe, 0xef]);
+        assert!(from_hex("").unwrap().is_empty());
+        assert!(from_hex("abc").is_none()); // нечётная длина
+        assert!(from_hex("zz").is_none()); // не hex-символы
+        assert!(from_hex("de-ad").is_none()); // дефис не hexdigit
+    }
+
+    #[test]
+    fn fingerprint_format_and_determinism() {
+        let fp = fingerprint(&to_hex(&[1u8; 32]));
+        // 16 байт SHA-256 → 32 hex-символа → 16 групп по 2 через ':'
+        assert_eq!(fp.split(':').count(), 16);
+        assert!(fp.chars().all(|c| c.is_ascii_hexdigit() || c == ':'));
+        assert!(fp.chars().all(|c| c == ':' || c.is_ascii_digit() || c.is_uppercase()));
+        assert_eq!(fp, fingerprint(&to_hex(&[1u8; 32]))); // детерминирован
+        assert_ne!(fp, fingerprint(&to_hex(&[2u8; 32]))); // другой ключ → другой отпечаток
+    }
+
+    #[test]
+    fn body_hash_and_sign_string() {
+        // известный вектор: sha256("")
+        assert_eq!(body_hash_hex(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        let s = sign_string("GET", "/api/x?a=1", "123", "nonce", "hash");
+        assert_eq!(String::from_utf8(s).unwrap(), "GET\n/api/x?a=1\n123\nnonce\nhash");
+    }
+
+    #[test]
+    fn host_keypair_persist_and_stable() {
+        let conn = mem_conn();
+        let (pub1, _) = host_keypair(&conn);
+        assert_eq!(pub1.len(), 64); // 32 байт в hex
+        assert_eq!(from_hex(&pub1).unwrap().len(), 32);
+        // повторное обращение — та же пара (ключ прочитан из БД под DPAPI)
+        let (pub2, _) = host_keypair(&conn);
+        assert_eq!(pub1, pub2);
+    }
+
+    #[test]
+    fn pending_pairs_add_take_list() {
+        let p = PendingPairs::default();
+        let id = p.add("мон", "abc");
+        assert_eq!(p.list().len(), 1);
+        let (n, k) = p.take(&id).unwrap();
+        assert_eq!(n, "мон");
+        assert_eq!(k, "abc");
+        assert!(p.take(&id).is_none()); // повторный take — пусто
+        assert_eq!(p.list().len(), 0);
+        assert!(p.take("nope").is_none());
+    }
+
+    #[test]
+    fn nonce_cache_first_vs_repeat() {
+        let c = NonceCache::default();
+        assert!(c.insert_if_new("n1")); // впервые
+        assert!(!c.insert_if_new("n1")); // повтор — отклоняем
+        assert!(c.insert_if_new("n2"));
+    }
+
+    #[test]
+    fn monitor_by_pub_and_list() {
+        let conn = mem_conn();
+        let pubk = to_hex(&[7u8; 32]);
+        conn.execute(
+            "INSERT INTO MonitorKey(id,name,pubKey,approved,createdAt) VALUES ('m1','мон',?1,1,?2)",
+            rusqlite::params![pubk, crate::db::now_ms()],
+        )
+        .unwrap();
+        let mk = monitor_by_pub(&conn, &pubk).unwrap();
+        assert_eq!(mk.id, "m1");
+        assert_eq!(mk.name, "мон");
+        assert!(monitor_by_pub(&conn, &to_hex(&[8u8; 32])).is_none()); // не сопряжён
+        assert_eq!(list_monitors(&conn).len(), 1);
+    }
+
+    #[test]
+    fn verify_request_ok_and_replay() {
+        let conn = mem_conn();
+        // пара монитора (идентификатор = открытый ключ)
+        let sk = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
+        let pub_hex = to_hex(&sk.verifying_key().to_bytes());
+        conn.execute(
+            "INSERT INTO MonitorKey(id,name,pubKey,approved,createdAt) VALUES ('m1','мон',?1,1,?2)",
+            rusqlite::params![pub_hex, crate::db::now_ms()],
+        )
+        .unwrap();
+
+        let method = "POST";
+        let path = "/api/v1/pair";
+        let ts = crate::db::now_ms().to_string();
+        let nonce = "abc123";
+        let body = b"{\"x\":1}";
+        let msg = sign_string(method, path, &ts, &nonce, &body_hash_hex(body));
+        let sig_hex = to_hex(&sk.sign(&msg).to_bytes());
+
+        let mut h = HeaderMap::new();
+        h.insert("x-dw-monitor-id", HeaderValue::from_str(&pub_hex).unwrap());
+        h.insert("x-dw-timestamp", HeaderValue::from_str(&ts).unwrap());
+        h.insert("x-dw-nonce", HeaderValue::from_str(nonce).unwrap());
+        h.insert("x-dw-signature", HeaderValue::from_str(&sig_hex).unwrap());
+
+        let nonces = NonceCache::default();
+        match verify_request(&conn, &nonces, method, path, &h, body) {
+            MonAuth::Ok(mk) => assert_eq!(mk.id, "m1"),
+            MonAuth::Bad(e) => panic!("ожидали Ok, получили Bad: {e}"),
+        }
+        // повторный nonce → анти-replay отклоняет
+        match verify_request(&conn, &nonces, method, path, &h, body) {
+            MonAuth::Bad(e) => assert!(e.contains("nonce"), "ожидали повтор nonce, получили: {e}"),
+            MonAuth::Ok(_) => panic!("ожидали Bad (повтор nonce)"),
+        }
+    }
+
+    #[test]
+    fn verify_request_bad_cases() {
+        let conn = mem_conn();
+        let nonces = NonceCache::default();
+        // нет заголовков
+        let empty = HeaderMap::new();
+        assert!(matches!(verify_request(&conn, &nonces, "GET", "/x", &empty, b""), MonAuth::Bad(_)));
+        // метка времени вне допуска (очень старая)
+        let mut h = HeaderMap::new();
+        h.insert("x-dw-monitor-id", HeaderValue::from_str(&to_hex(&[1u8; 32])).unwrap());
+        h.insert("x-dw-timestamp", HeaderValue::from_str("1").unwrap());
+        h.insert("x-dw-nonce", HeaderValue::from_str("n").unwrap());
+        h.insert("x-dw-signature", HeaderValue::from_str(&to_hex(&[2u8; 64])).unwrap());
+        assert!(matches!(verify_request(&conn, &nonces, "GET", "/x", &h, b""), MonAuth::Bad(_)));
+        // неверный идентификатор монитора (не 32 байта)
+        let mut h2 = HeaderMap::new();
+        h2.insert("x-dw-monitor-id", HeaderValue::from_str(&to_hex(&[1u8; 16])).unwrap());
+        h2.insert("x-dw-timestamp", HeaderValue::from_str(&crate::db::now_ms().to_string()).unwrap());
+        h2.insert("x-dw-nonce", HeaderValue::from_str("n2").unwrap());
+        h2.insert("x-dw-signature", HeaderValue::from_str(&to_hex(&[2u8; 64])).unwrap());
+        assert!(matches!(verify_request(&conn, &nonces, "GET", "/x", &h2, b""), MonAuth::Bad(_)));
+    }
+}

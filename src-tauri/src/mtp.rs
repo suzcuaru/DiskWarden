@@ -1,158 +1,158 @@
 // Портативные устройства (MTP: телефоны, плееры) в пользовательской сессии.
 //
 // Служба DiskWarden работает под LocalSystem в сессии 0 и не видит MTP-устройства,
-// у которых нет буквы диска. Здесь мы спрашиваем оболочку Windows (Shell.Application,
-// «Этот компьютер») из клиентского процесса и передаём результат службе по IPC —
-// точно так же, как это уже делается для сетевых дисков пользователя.
+// у которых нет буквы диска. Здесь мы напрямую запрашиваем оболочку Windows
+// (Shell.Application COM, «Этот компьютер») из клиентского процесса и передаём
+// результат службе по IPC — точно так же, как это уже делается для сетевых дисков.
 //
-// Shell.Application — COM-объект только пользовательской сессии, поэтому весь
-// обмен идёт через небольшой PowerShell-скрипт: он перечисляет устройства,
-// копирует файлы в локальный staging и удаляет оригиналы после архивации.
-// Никаких новых внешних зависимостей и сетевых портов при этом не появляется.
+// Никаких внешних процессов (PowerShell/cmd) не запускается: всё через COM.
 
 use crate::dto::RealDisk;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::time::Duration;
+
+use windows::core::{BSTR, GUID, Interface, VARIANT};
+use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED};
+use windows::Win32::UI::Shell::{Folder, FolderItem, FolderItems, IShellDispatch};
 
 /// GUID интерфейса WPD, по которому «Этот компьютер» показывает телефон.
 const WPD_MARKER: &str = "#{6ac27878-a6fa-4155-ba85-f98f491d4f33}";
 
-const HELPER: &str = r##"
-param([string]$Mode = "list", [string]$Params = "", [string]$Out = "")
-$ErrorActionPreference = "Stop"
-$sh = New-Object -ComObject Shell.Application
-function Read-Params {
-    if ($Params -and (Test-Path -LiteralPath $Params)) {
-        return Get-Content -LiteralPath $Params -Raw -Encoding UTF8 | ConvertFrom-Json
-    }
-    return @{}
-}
-function Write-Result($value) {
-    $json = @($value) | ConvertTo-Json -Depth 8 -Compress
-    [System.IO.File]::WriteAllText($Out, $json, [System.Text.Encoding]::UTF8)
+/// CLSID Shell.Application.
+const CLSID_SHELL_APPLICATION: GUID = GUID::from_u128(0x13709620_C279_11CE_A49E_444553540000);
+
+/// COM живёт только пока есть этот guard; в końce вызывает CoUninitialize.
+struct ComGuard {
+    initialized: bool,
 }
 
-if ($Mode -eq "list") {
-    $found = @()
-    foreach ($item in $sh.NameSpace(17).Items()) {
-        $path = [string]$item.Path
-        if ($path.IndexOf("#{6ac27878-a6fa-4155-ba85-f98f491d4f33}", [StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
-        $target = $path
-        try {
-            $storage = @($item.GetFolder.Items() | Where-Object { $_.IsFolder }) | Select-Object -First 1
-            if ($null -ne $storage) { $target = [string]$storage.Path }
-        } catch { }
-        $found += @{ name = [string]$item.Name; devicePath = $path; target = $target }
+impl ComGuard {
+    fn new() -> Result<Self, String> {
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        if hr.is_err() && hr.0 != 1 {
+            return Err(format!("CoInitializeEx: {hr:?}"));
+        }
+        Ok(Self { initialized: hr.0 != 1 })
     }
-    Write-Result $found
-    exit 0
 }
 
-function Resolve-Device($target) {
-    $dp = [string]$target
-    $idx = $dp.IndexOf('\SID-')
-    if ($idx -gt 0) { $dp = $dp.Substring(0, $idx) }
-    foreach ($item in $sh.NameSpace(17).Items()) {
-        if ([string]$item.Path -eq $dp) { return $item }
-    }
-    return $null
-}
-function Resolve-Storage($device) {
-    $storage = @($device.GetFolder.Items() | Where-Object { $_.IsFolder }) | Select-Object -First 1
-    if ($null -eq $storage) { return $null }
-    return $storage.GetFolder
-}
-function Resolve-Folder($device, $relative) {
-    $folder = Resolve-Storage $device
-    if ($null -eq $folder) { return $null }
-    $rel = [string]$relative
-    if (-not $rel) { return $folder }
-    foreach ($part in ($rel.Replace('/', '\').Split('\') | Where-Object { $_ })) {
-        $child = $folder.ParseName($part)
-        if ($null -eq $child -or -not $child.IsFolder) { return $null }
-        $folder = $child.GetFolder
-    }
-    return $folder
-}
-
-if ($Mode -eq "collect") {
-    $p = Read-Params
-    $staging = [string]$p.staging
-    [void][System.IO.Directory]::CreateDirectory($staging)
-    $device = Resolve-Device ([string]$p.target)
-    if ($null -eq $device) { Write-Result @(); exit 0 }
-    $folder = Resolve-Folder $device ([string]$p.relative)
-    if ($null -eq $folder) { Write-Result @(); exit 0 }
-    $dest = $sh.NameSpace($staging)
-    $patterns = @([string]$p.fileTypes -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-    if ($patterns.Count -eq 0) { $patterns = @('*') }
-    $expr = '^(' + (($patterns | ForEach-Object { [regex]::Escape($_).Replace('\*', '.*').Replace('\?', '.') }) -join '|') + ')$'
-    $regex = [regex]::new($expr, [Text.RegularExpressions.RegexOptions]::IgnoreCase)
-    $result = New-Object System.Collections.ArrayList
-
-    function Walk-Folder($current, $depth, $relative) {
-        if ($depth -gt 4 -or $null -eq $current) { return }
-        foreach ($item in $current.Items()) {
-            if ($item.IsFolder) {
-                if ($depth -lt 4) { Walk-Folder $item.GetFolder ($depth + 1) ($relative + [string]$item.Name + '\') }
-                continue
-            }
-            $name = [string]$item.Name
-            if (-not $regex.IsMatch($name)) { continue }
-            $destName = $name
-            $n = 1
-            while (Test-Path -LiteralPath (Join-Path $staging $destName)) {
-                $ext = [IO.Path]::GetExtension($name)
-                $base = [IO.Path]::GetFileNameWithoutExtension($name)
-                $destName = "$base ($n)$ext"
-                $n++
-            }
-            $dest.CopyHere($item, 16)
-            $destFile = Join-Path $staging $destName
-            for ($k = 0; $k -lt 200 -and -not (Test-Path -LiteralPath $destFile); $k++) { Start-Sleep -Milliseconds 50 }
-            if (Test-Path -LiteralPath $destFile) {
-                $fi = Get-Item -LiteralPath $destFile
-                [void]$result.Add(@{
-                    name = $name
-                    size = [int64]$fi.Length
-                    shellPath = [string]$item.Path
-                    parentPath = [string]$current.Self.Path
-                    parentRelative = ([string]$relative).TrimEnd('\')
-                    stagedName = $destName
-                })
-            }
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.initialized {
+            unsafe { CoUninitialize() };
         }
     }
-    Walk-Folder $folder 0 ''
-    Write-Result @($result.ToArray())
-    exit 0
 }
 
-if ($Mode -eq "delete") {
-    $p = Read-Params
-    $device = Resolve-Device ([string]$p.target)
-    if ($null -eq $device) { Write-Result @{ deleted = 0 }; exit 0 }
-    $count = 0
-    $cache = @{}
-    foreach ($entry in $p.files) {
-        try {
-            $rel = [string]$entry.parentRelative
-            if (-not $cache.ContainsKey($rel)) { $cache[$rel] = Resolve-Folder $device $rel }
-            $folder = $cache[$rel]
-            if ($null -eq $folder) { continue }
-            $item = $folder.ParseName([string]$entry.name)
-            if ($null -ne $item) { $item.InvokeVerb("delete"); $count++ }
-        } catch { }
+/// Создать Shell.Application в STA текущего потока.
+fn shell(_com: &ComGuard) -> Result<IShellDispatch, String> {
+    let dispatch: IShellDispatch = unsafe { CoCreateInstance(&CLSID_SHELL_APPLICATION, None, CLSCTX_ALL) }
+        .map_err(|e| format!("CoCreateInstance(Shell.Application): {e}"))?;
+    Ok(dispatch)
+}
+
+/// Простой glob без внешних крейтов: '*' → любые символы, '?' → один.
+fn glob_match(pattern: &str, name: &str) -> bool {
+    let p: Vec<char> = pattern.to_ascii_lowercase().chars().collect();
+    let n: Vec<char> = name.to_ascii_lowercase().chars().collect();
+    let (mut pi, mut ni) = (0usize, 0usize);
+    let (mut star, mut mark) = (None, 0usize);
+    while ni < n.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == n[ni]) {
+            pi += 1;
+            ni += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            pi += 1;
+            mark = ni;
+        } else if let Some(s) = star {
+            pi = s + 1;
+            mark += 1;
+            ni = mark;
+        } else {
+            return false;
+        }
     }
-    Write-Result @{ deleted = $count }
-    exit 0
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
-Write-Result @{ error = "unknown mode" }
-exit 1
-"##;
+fn matches_any(patterns: &[String], name: &str) -> bool {
+    patterns.is_empty() || patterns.iter().any(|p| glob_match(p, name))
+}
+
+/// Пункт «Этот компьютер» (17) — корень MTP-устройств.
+fn computer_items(sh: &IShellDispatch) -> Result<FolderItems, String> {
+    let folder = unsafe { sh.NameSpace(&VARIANT::from(17i32)) }.map_err(|e| e.to_string())?;
+    unsafe { folder.Items() }.map_err(|e| e.to_string())
+}
+
+fn item_path(item: &FolderItem) -> String {
+    unsafe { item.Path() }.map(|s| s.to_string()).unwrap_or_default()
+}
+
+fn item_name(item: &FolderItem) -> String {
+    unsafe { item.Name() }.map(|s| s.to_string()).unwrap_or_default()
+}
+
+fn is_folder(item: &FolderItem) -> bool {
+    unsafe { item.IsFolder() }.map(|v| v.0 != 0).unwrap_or(false)
+}
+
+fn item_folder(item: &FolderItem) -> Result<Folder, String> {
+    let disp = unsafe { item.GetFolder() }.map_err(|e| e.to_string())?;
+    disp.cast::<Folder>().map_err(|e| e.to_string())
+}
+
+/// Найти устройство по его shell-пути (обрабатывает обрезку '\SID-...').
+fn resolve_device(sh: &IShellDispatch, target: &str) -> Result<Option<FolderItem>, String> {
+    let mut dp = target.to_string();
+    if let Some(i) = dp.find("\\SID-") {
+        if i > 0 {
+            dp.truncate(i);
+        }
+    }
+    let items = computer_items(sh)?;
+    let count = unsafe { items.Count() }.unwrap_or(0);
+    for i in 0..count {
+        let item = unsafe { items.Item(&VARIANT::from(i)) }.map_err(|e| e.to_string())?;
+        if item_path(&item).eq_ignore_ascii_case(&dp) {
+            return Ok(Some(item));
+        }
+    }
+    Ok(None)
+}
+
+/// Первая папка внутри устройства — его хранилище.
+fn resolve_storage(device: &FolderItem) -> Result<Option<Folder>, String> {
+    let items = unsafe { item_folder(device)?.Items() }.map_err(|e| e.to_string())?;
+    let count = unsafe { items.Count() }.unwrap_or(0);
+    for i in 0..count {
+        let item = unsafe { items.Item(&VARIANT::from(i)) }.map_err(|e| e.to_string())?;
+        if is_folder(&item) {
+            return Ok(Some(item_folder(&item)?));
+        }
+    }
+    Ok(None)
+}
+
+/// Разрешить папку по устройству и относительному пути.
+fn resolve_folder(device: &FolderItem, relative: &str) -> Result<Option<Folder>, String> {
+    let Some(mut folder) = resolve_storage(device)? else { return Ok(None) };
+    let rel = relative.replace('/', "\\");
+    for part in rel.split('\\').filter(|s| !s.is_empty()) {
+        let child = unsafe { folder.ParseName(&BSTR::from(part)) }.map_err(|e| e.to_string())?;
+        if !is_folder(&child) {
+            return Ok(None);
+        }
+        folder = item_folder(&child)?;
+    }
+    Ok(Some(folder))
+}
 
 /// Один файл, скопированный с MTP-устройства в staging.
 #[derive(Clone, Deserialize, Serialize)]
@@ -170,57 +170,6 @@ pub struct StagedFile {
     pub staged_name: String,
 }
 
-fn helper_path() -> PathBuf {
-    std::env::temp_dir().join("dw-mtp-helper.ps1")
-}
-
-fn work_dir() -> PathBuf {
-    std::env::temp_dir().join(format!("dw-mtp-{}", std::process::id()))
-}
-
-/// Скрипт перезаписывается каждый вызов: так новая сборка сразу подхватывает правки.
-fn ensure_helper() -> Result<PathBuf, String> {
-    let p = helper_path();
-    std::fs::write(&p, HELPER).map_err(|e| format!("не удалось записать dw-mtp-helper.ps1: {e}"))?;
-    Ok(p)
-}
-
-/// Вызвать PowerShell-хелпер. Параметры и результат идут через файлы JSON,
-/// чтобы не экранировать кавычки и кириллицу в аргументах командной строки.
-fn call(mode: &str, params: Option<Value>) -> Result<Value, String> {
-    let script = ensure_helper()?;
-    let dir = work_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let in_file = dir.join("params.json");
-    let out_file = dir.join("result.json");
-    let _ = std::fs::remove_file(&out_file);
-    std::fs::write(&in_file, serde_json::to_string(&params.unwrap_or_else(|| json!({}))).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())?;
-    let output = Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            &script.to_string_lossy(),
-            "-Mode",
-            mode,
-            "-Params",
-            &in_file.to_string_lossy(),
-            "-Out",
-            &out_file.to_string_lossy(),
-        ])
-        .output()
-        .map_err(|e| format!("powershell.exe: {e}"))?;
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(if err.is_empty() { "PowerShell завершился с ошибкой".into() } else { err });
-    }
-    let text = std::fs::read_to_string(&out_file).map_err(|e| format!("нет результата PowerShell: {e}"))?;
-    serde_json::from_str(&text).map_err(|e| format!("неверный результат PowerShell: {e} · {text}"))
-}
-
 fn hash(s: &str) -> u32 {
     let mut h: u32 = 2166136261;
     for b in s.encode_utf16() {
@@ -231,51 +180,79 @@ fn hash(s: &str) -> u32 {
 
 /// Устройства из «Этот компьютер», доступные по MTP.
 pub fn enumerate() -> Vec<RealDisk> {
-    let value = match call("list", None) {
-        Ok(v) => v,
+    let com = match ComGuard::new() {
+        Ok(c) => c,
         Err(e) => {
-            eprintln!("[mtp] перечисление: {e}");
+            eprintln!("[mtp] COM: {e}");
             return Vec::new();
         }
     };
-    let Some(arr) = value.as_array() else { return Vec::new() };
-    arr.iter()
-        .filter_map(|v| {
-            let name = v.get("name")?.as_str()?.to_string();
-            let device_path = v.get("devicePath")?.as_str()?.to_string();
-            let target = v.get("target").and_then(|x| x.as_str()).unwrap_or(&device_path).to_string();
-            if !device_path.to_ascii_lowercase().contains(WPD_MARKER) {
-                return None;
+    let sh = match shell(&com) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("[mtp] Shell.Application: {e}");
+            return Vec::new();
+        }
+    };
+    let items = match computer_items(&sh) {
+        Ok(i) => i,
+        Err(e) => {
+            eprintln!("[mtp] «Этот компьютер»: {e}");
+            return Vec::new();
+        }
+    };
+    let count = unsafe { items.Count() }.unwrap_or(0);
+    let mut out = Vec::new();
+    for i in 0..count {
+        let item = match unsafe { items.Item(&VARIANT::from(i)) } {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let device_path = item_path(&item);
+        if !device_path.to_ascii_lowercase().contains(WPD_MARKER) {
+            continue;
+        }
+        let name = item_name(&item);
+        let mut target = device_path.clone();
+        if let Ok(storage_items) = item_folder(&item).and_then(|f| unsafe { f.Items() }.map_err(|e| e.to_string())) {
+            let n = unsafe { storage_items.Count() }.unwrap_or(0);
+            for j in 0..n {
+                if let Ok(child) = unsafe { storage_items.Item(&VARIANT::from(j)) } {
+                    if is_folder(&child) {
+                        target = item_path(&child);
+                        break;
+                    }
+                }
             }
-            let key = format!("mtp-{:08x}", hash(&device_path));
-            let serial = device_path
-                .split('#')
-                .find(|p| p.to_ascii_lowercase().starts_with("vid_"))
-                .unwrap_or("")
-                .to_string();
-            Some(RealDisk {
-                id: key.clone(),
-                code: key,
-                name: name.clone(),
-                target,
-                kind: "portable".into(),
-                protocol: Some("MTP".into()),
-                drive_type: "mtp".into(),
-                model: name,
-                serial,
-                file_system: "MTP".into(),
-                // ёмкость MTP через Shell unreliable — показываем как неизвестную
-                total_bytes: 0,
-                free_bytes: 0,
-                is_system: false,
-                temperature_c: None,
-                smart_supported: false,
-                health: "unknown".into(),
-                latency_ms: 0.0,
-                drive_life: None,
-            })
-        })
-        .collect()
+        }
+        let key = format!("mtp-{:08x}", hash(&device_path));
+        let serial = device_path
+            .split('#')
+            .find(|p| p.to_ascii_lowercase().starts_with("vid_"))
+            .unwrap_or("")
+            .to_string();
+        out.push(RealDisk {
+            id: key.clone(),
+            code: key,
+            name: name.clone(),
+            target,
+            kind: "portable".into(),
+            protocol: Some("MTP".into()),
+            drive_type: "mtp".into(),
+            model: name,
+            serial,
+            file_system: "MTP".into(),
+            total_bytes: 0,
+            free_bytes: 0,
+            is_system: false,
+            temperature_c: None,
+            smart_supported: false,
+            health: "unknown".into(),
+            latency_ms: 0.0,
+            drive_life: None,
+        });
+    }
+    out
 }
 
 /// Папка staging для одного запуска правила.
@@ -290,18 +267,97 @@ pub fn staging_dir(rule_id: &str) -> PathBuf {
     base.join(stamp)
 }
 
+fn unique_name(staging: &Path, name: &str) -> String {
+    if !staging.join(name).exists() {
+        return name.to_string();
+    }
+    let path = Path::new(name);
+    let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    let base = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    for n in 1..10_000 {
+        let candidate = format!("{base} ({n}){ext}");
+        if !staging.join(&candidate).exists() {
+            return candidate;
+        }
+    }
+    name.to_string()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk(
+    folder: &Folder,
+    depth: i32,
+    relative: &str,
+    patterns: &[String],
+    staging: &Path,
+    dest: &Folder,
+    out: &mut Vec<StagedFile>,
+) -> Result<(), String> {
+    if depth > 4 {
+        return Ok(());
+    }
+    let items = unsafe { folder.Items() }.map_err(|e| e.to_string())?;
+    let count = unsafe { items.Count() }.unwrap_or(0);
+    for i in 0..count {
+        let item = unsafe { items.Item(&VARIANT::from(i)) }.map_err(|e| e.to_string())?;
+        if is_folder(&item) {
+            if depth < 4 {
+                let name = item_name(&item);
+                let child_rel = if relative.is_empty() {
+                    format!("{name}\\")
+                } else {
+                    format!("{relative}{name}\\")
+                };
+                walk(&item_folder(&item)?, depth + 1, &child_rel, patterns, staging, dest, out)?;
+            }
+            continue;
+        }
+        let name = item_name(&item);
+        if !matches_any(patterns, &name) {
+            continue;
+        }
+        let staged_name = unique_name(staging, &name);
+        let item_variant: VARIANT = unsafe { item.cast::<windows::core::IUnknown>() }
+            .map_err(|e| e.to_string())?
+            .into();
+        unsafe { dest.CopyHere(&item_variant, &VARIANT::from(16i32)) }.map_err(|e| e.to_string())?;
+        let dest_file = staging.join(&staged_name);
+        for _ in 0..200 {
+            if dest_file.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if let Ok(md) = std::fs::metadata(&dest_file) {
+            out.push(StagedFile {
+                name,
+                size: md.len() as i64,
+                shell_path: item_path(&item),
+                parent_path: relative.trim_end_matches('\\').to_string(),
+                parent_relative: relative.trim_end_matches('\\').to_string(),
+                staged_name,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Скопировать подходящие файлы с устройства в staging (оригиналы не трогаются).
 pub fn collect(target: &str, relative: &str, file_types: &str, staging: &Path) -> Result<Vec<StagedFile>, String> {
-    let value = call(
-        "collect",
-        Some(json!({
-            "target": target,
-            "relative": relative,
-            "fileTypes": file_types,
-            "staging": staging.to_string_lossy(),
-        })),
-    )?;
-    serde_json::from_value(value).map_err(|e| e.to_string())
+    std::fs::create_dir_all(staging).map_err(|e| e.to_string())?;
+    let _com = ComGuard::new()?;
+    let sh = shell(&_com)?;
+    let Some(device) = resolve_device(&sh, target)? else { return Ok(Vec::new()) };
+    let Some(folder) = resolve_folder(&device, relative)? else { return Ok(Vec::new()) };
+    let dest = unsafe { sh.NameSpace(&VARIANT::from(staging.to_string_lossy().as_ref())) }.map_err(|e| e.to_string())?;
+    let patterns: Vec<String> = file_types
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut out = Vec::new();
+    walk(&folder, 0, "", &patterns, staging, &dest, &mut out)?;
+    Ok(out)
 }
 
 /// Удалить исходные файлы на устройстве после успешной архивации.
@@ -309,9 +365,22 @@ pub fn delete_originals(device_target: &str, files: &[StagedFile]) -> Result<usi
     if files.is_empty() {
         return Ok(0);
     }
-    let value = call(
-        "delete",
-        Some(json!({ "target": device_target, "files": files })),
-    )?;
-    Ok(value.get("deleted").and_then(|v| v.as_u64()).unwrap_or(0) as usize)
+    let _com = ComGuard::new()?;
+    let sh = shell(&_com)?;
+    let Some(device) = resolve_device(&sh, device_target)? else { return Ok(0) };
+    let mut cache: HashMap<String, Option<Folder>> = HashMap::new();
+    let mut count = 0usize;
+    for entry in files {
+        let rel = entry.parent_relative.clone();
+        if !cache.contains_key(&rel) {
+            cache.insert(rel.clone(), resolve_folder(&device, &rel)?);
+        }
+        let Some(folder) = cache.get(&rel).and_then(|f| f.as_ref()) else { continue };
+        if let Ok(item) = unsafe { folder.ParseName(&BSTR::from(entry.name.as_str())) } {
+            if unsafe { item.InvokeVerb(&VARIANT::from("delete")) }.is_ok() {
+                count += 1;
+            }
+        }
+    }
+    Ok(count)
 }

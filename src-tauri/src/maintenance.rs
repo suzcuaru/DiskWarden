@@ -429,23 +429,32 @@ pub fn daily_events(conn: &Connection, since: i64) -> BTreeMap<i64, (i64, i64, i
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::testkit;
 
-    #[test]
-    fn summarize_folds_and_keeps_days() {
-        let mut conn = Connection::open_in_memory().unwrap();
+    /// Блокировка для тестов, делящих глобальный DIR_OVERRIDE (папка копий)
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn schema(conn: &Connection) {
         conn.execute_batch("CREATE TABLE DiskHistory (id INTEGER PRIMARY KEY, diskId TEXT, usedBytes INTEGER, recordedAt INTEGER, tempC INTEGER, lifeP INTEGER, powerOnH INTEGER, realloc INTEGER, pending INTEGER, uncorrect INTEGER, tbw INTEGER);
             CREATE TABLE EventLog (id INTEGER PRIMARY KEY, category TEXT, severity TEXT, message TEXT, details TEXT, createdAt INTEGER);
             CREATE TABLE DiskHistoryDaily (diskId TEXT NOT NULL, day INTEGER NOT NULL, usedAvg INTEGER NOT NULL, usedMin INTEGER NOT NULL, usedMax INTEGER NOT NULL, tempMax INTEGER, tempAvg REAL, lifeP INTEGER, powerOnH INTEGER, realloc INTEGER, pending INTEGER, uncorrect INTEGER, tbw INTEGER, samples INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(diskId, day));
             CREATE TABLE EventLogDaily (day INTEGER NOT NULL, category TEXT NOT NULL, severity TEXT NOT NULL, cnt INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(day, category, severity));
             CREATE TABLE AppSetting (key TEXT PRIMARY KEY, value TEXT);").unwrap();
+    }
+
+    #[test]
+    fn summarize_folds_and_keeps_days() {
+        let conn = Connection::open_in_memory().unwrap();
+        schema(&conn);
         let now = db::now_ms();
-        let old = now - 40 * DAY;
+        // Замеры — в локальный полдень одного дня: тест не флакает около полуночи
+        let old_noon = local_midnight(now - 40 * DAY) + 12 * 3_600_000;
         for i in 0..5 {
-            conn.execute("INSERT INTO DiskHistory (diskId, usedBytes, recordedAt, tempC, lifeP) VALUES ('C:', ?1, ?2, ?3, 90)", params![100 + i, old + i * 3_600_000, 40 + i]).unwrap();
+            conn.execute("INSERT INTO DiskHistory (diskId, usedBytes, recordedAt, tempC, lifeP) VALUES ('C:', ?1, ?2, ?3, 90)", params![100 + i, old_noon + i * 3_600_000, 40 + i]).unwrap();
         }
         conn.execute("INSERT INTO DiskHistory (diskId, usedBytes, recordedAt, tempC) VALUES ('C:', 500, ?1, 50)", params![now]).unwrap();
         for i in 0..3 {
-            conn.execute("INSERT INTO EventLog (category, severity, message, createdAt) VALUES ('cleanup', 'error', 'x', ?1)", params![old + i]).unwrap();
+            conn.execute("INSERT INTO EventLog (category, severity, message, createdAt) VALUES ('cleanup', 'error', 'x', ?1)", params![now - 40 * DAY + i]).unwrap();
         }
         conn.execute("INSERT INTO AppSetting (key, value) VALUES ('historyDays', '35')", []).unwrap();
         conn.execute("INSERT INTO AppSetting (key, value) VALUES ('logRetentionDays', '30')", []).unwrap();
@@ -465,6 +474,7 @@ mod tests {
 
     #[test]
     fn backup_and_restore_roundtrip() {
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let dir = std::env::temp_dir().join(format!("dw-backup-test-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         set_backup_dir(dir.clone());
@@ -480,5 +490,145 @@ mod tests {
         assert!(restore_backup(&mut conn, "../x.db").is_err());
         assert!(!valid_backup_name("a/b.db"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_backup_rotation_and_listing() {
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let root = testkit::tmp_dir("backup-rotate");
+        // живая база НЕ в папке копий — иначе она считается копией (.db)
+        let dir = root.join("backups");
+        std::fs::create_dir_all(&dir).unwrap();
+        set_backup_dir(dir.clone());
+        let conn = Connection::open(root.join("data.db")).unwrap();
+        conn.execute_batch("CREATE TABLE AppSetting (key TEXT PRIMARY KEY, value TEXT);").unwrap();
+        let now = db::now_ms();
+        // три «старые» копии с различимым временем изменения
+        let olds = [
+            ("DiskWarden-20200101-010000.db", now - 3 * DAY),
+            ("DiskWarden-20200102-010000.db", now - 2 * DAY),
+            ("DiskWarden-20200103-010000.db", now - 1 * DAY),
+        ];
+        for (name, at) in olds {
+            std::fs::write(dir.join(name), vec![1u8; 10]).unwrap();
+            testkit::set_mtime(&dir.join(name), at);
+        }
+        // не-.db файлы в списке копий не участвуют
+        std::fs::write(dir.join("notes.txt"), b"x").unwrap();
+
+        let b = create_backup(&conn, 2).unwrap();
+        assert!(b.name.ends_with(".db"));
+        assert!(b.size > 0);
+        assert!(last_backup_at().is_some());
+
+        let list = list_backups();
+        assert_eq!(list.len(), 2); // новая + 1 выжившая после ротации keep=2
+        assert!(list.iter().all(|i| i.name.ends_with(".db")));
+        for w in list.windows(2) {
+            assert!(w[0].at >= w[1].at); // сортировка по времени убыв.
+        }
+        // ротация keep=2: две самые старые удалены, самая свежая старая + новая выжили
+        assert!(!dir.join(olds[0].0).exists());
+        assert!(!dir.join(olds[1].0).exists());
+        assert!(dir.join(olds[2].0).exists());
+        assert!(dir.join(&b.name).exists());
+        assert!(dir.join("notes.txt").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn create_backup_name_collision() {
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = testkit::tmp_dir("backup-collision");
+        set_backup_dir(dir.clone());
+        let conn = Connection::open(dir.join("data.db")).unwrap();
+        conn.execute_batch("CREATE TABLE AppSetting (key TEXT PRIMARY KEY, value TEXT);").unwrap();
+        // файл с именем текущего формата: create_backup пересчитает время —
+        // либо та же секунда (коллизия), либо следующая (успех с другим именем)
+        let name = format!(
+            "DiskWarden-{}.db",
+            Local.timestamp_millis_opt(db::now_ms()).single().unwrap().format("%Y%m%d-%H%M%S")
+        );
+        std::fs::write(dir.join(&name), vec![0u8; 4]).unwrap();
+        match create_backup(&conn, 60) {
+            Err(e) => assert!(e.contains("уже существует")),
+            Ok(b) => assert_ne!(b.name, name),
+        }
+    }
+
+    #[test]
+    fn restore_backup_creates_missing_table() {
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = testkit::tmp_dir("backup-restore-new");
+        set_backup_dir(dir.clone());
+        // копия с таблицей, которой нет в текущей базе
+        let src = Connection::open(dir.join("src.db")).unwrap();
+        src.execute_batch("CREATE TABLE FutureTable (id INTEGER PRIMARY KEY, val TEXT); INSERT INTO FutureTable(val) VALUES ('x');").unwrap();
+        let name = "DiskWarden-20200101-010000.db";
+        std::fs::copy(dir.join("src.db"), dir.join(name)).unwrap();
+        // текущая база — без FutureTable
+        let mut conn = Connection::open(dir.join("data.db")).unwrap();
+        conn.execute_batch("CREATE TABLE AppSetting (key TEXT PRIMARY KEY, value TEXT);").unwrap();
+        restore_backup(&mut conn, name).unwrap();
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM FutureTable", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1);
+        let v: String = conn.query_row("SELECT val FROM FutureTable", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, "x");
+        assert!(last_backup_at().is_some()); // страховочная копия сделана
+        // отсутствующая копия → ошибка
+        assert!(restore_backup(&mut conn, "DiskWarden-missing.db").is_err());
+    }
+
+    #[test]
+    fn compact_folds_and_vacuums() {
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = testkit::tmp_dir("compact");
+        set_backup_dir(dir.clone());
+        let mut conn = Connection::open(dir.join("data.db")).unwrap();
+        schema(&conn);
+        let now = db::now_ms();
+        let old_noon = local_midnight(now - 40 * DAY) + 12 * 3_600_000;
+        for i in 0..3 {
+            conn.execute("INSERT INTO DiskHistory (diskId, usedBytes, recordedAt) VALUES ('C:', ?1, ?2)", params![100 + i, old_noon + i * 3_600_000]).unwrap();
+        }
+        conn.execute("INSERT INTO DiskHistory (diskId, usedBytes, recordedAt) VALUES ('C:', 500, ?1)", params![now]).unwrap();
+        let (before, after, h, l) = compact(&mut conn, now).unwrap();
+        assert!(before >= 0 && after >= 0); // размеры реальной базы (только metadata-чтение)
+        assert_eq!(h, 3); // свёрнуты старые замеры
+        assert_eq!(l, 0);
+        let raw: i64 = conn.query_row("SELECT COUNT(*) FROM DiskHistory", [], |r| r.get(0)).unwrap();
+        assert_eq!(raw, 1); // свежий замер остался
+    }
+
+    #[test]
+    fn daily_history_and_events_filters() {
+        let conn = Connection::open_in_memory().unwrap();
+        schema(&conn);
+        let now = db::now_ms();
+        // свёрнутые дни
+        conn.execute("INSERT INTO DiskHistoryDaily (diskId, day, usedAvg, usedMin, usedMax, samples) VALUES ('C:', ?1, 100, 90, 110, 2)", params![now - 10 * DAY]).unwrap();
+        conn.execute("INSERT INTO DiskHistoryDaily (diskId, day, usedAvg, usedMin, usedMax, samples) VALUES ('C:', ?1, 200, 190, 210, 3)", params![now - 2 * DAY]).unwrap();
+        // сырой замер сегодня
+        conn.execute("INSERT INTO DiskHistory (id, diskId, usedBytes, recordedAt) VALUES (1, 'C:', 300, ?1)", params![now]).unwrap();
+
+        let map = daily_history(&conn, "C:", now - 5 * DAY);
+        assert_eq!(map.len(), 2); // день −2d (свёрнутый) + сегодня (сырой); −10d отсечён
+        let folded = map.get(&(now - 2 * DAY)).unwrap();
+        assert_eq!(folded.used_avg, 200);
+        assert_eq!(folded.samples, 3);
+        let today = map.get(&day_key(now)).unwrap();
+        assert_eq!(today.used_avg, 300);
+        assert_eq!(today.samples, 1);
+        // другой диск — пусто
+        assert!(daily_history(&conn, "D:", 0).is_empty());
+
+        // события: свёрнутые + сырые, раскладка уровней (info, success, warning, error)
+        conn.execute("INSERT INTO EventLogDaily (day, category, severity, cnt) VALUES (?1, 'cleanup', 'success', 2)", params![now - DAY]).unwrap();
+        conn.execute("INSERT INTO EventLogDaily (day, category, severity, cnt) VALUES (?1, 'system', 'warning', 1)", params![now - DAY]).unwrap();
+        conn.execute("INSERT INTO EventLog (category, severity, message, createdAt) VALUES ('system', 'error', 'x', ?1)", params![now]).unwrap();
+        conn.execute("INSERT INTO EventLog (category, severity, message, createdAt) VALUES ('system', 'info', 'y', ?1)", params![now]).unwrap();
+        let ev = daily_events(&conn, now - 2 * DAY);
+        assert_eq!(*ev.get(&(now - DAY)).unwrap(), (0, 2, 1, 0));
+        assert_eq!(*ev.get(&day_key(now)).unwrap(), (1, 0, 0, 1));
     }
 }

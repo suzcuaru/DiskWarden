@@ -26,193 +26,278 @@ pub fn spawn(db: std::sync::Arc<Db>) {
     });
 }
 
+/// Структура правила очистки (вместо 13-элементного кортежа)
+#[derive(Debug, Clone)]
+pub struct CleanupRule {
+    pub id: String,
+    pub name: String,
+    pub disk_id: Option<String>,
+    pub trigger_type: String,
+    pub interval_hours: Option<i64>,
+    pub usage_percent: Option<i64>,
+    pub free_space_mb: Option<i64>,
+    pub last_run_at: Option<i64>,
+    pub kind: Option<String>,
+    pub disk_ids: Option<String>,
+    pub schedule_days: Option<String>,
+    pub schedule_time: Option<String>,
+}
+
 pub fn tick(db: &Db) {
     let mut conn = db.0.lock().unwrap();
     let now = now_ms();
     let paused = get_setting(&conn, "rulesPaused").map(|v| v == "true").unwrap_or(false);
-    let interval_min: i64 = get_setting(&conn, "historyIntervalMin")
+
+    tick_occupancy(&mut conn, now);
+
+    if !paused {
+        tick_cleanup_rules(&mut conn, now);
+        tick_archive_rules(&mut conn, now);
+    }
+
+    tick_retention(&mut conn, now);
+    tick_compaction(&mut conn, now);
+    tick_backup(&mut conn, now);
+}
+
+/// 1) Замеры занятости: каждые historyIntervalMin минут
+fn tick_occupancy(conn: &mut rusqlite::Connection, now: i64) {
+    let interval_min: i64 = get_setting(conn, "historyIntervalMin")
         .and_then(|v| v.parse().ok())
         .unwrap_or(5)
         .clamp(2, 60);
 
-    // 1) замеры занятости
     let last_hist: i64 = conn
         .query_row("SELECT COALESCE(MAX(recordedAt),0) FROM DiskHistory", [], |r| r.get(0))
         .unwrap_or(0);
-    if now - last_hist >= interval_min * 60_000 {
-        for d in crate::disks::enumerate() {
-            // у MTP-устройств нет надёжного замера занятости и SMART
-            if d.kind == "portable" {
-                continue;
+
+    if now - last_hist < interval_min * 60_000 {
+        return;
+    }
+
+    for d in crate::disks::enumerate() {
+        if d.kind == "portable" {
+            continue;
+        }
+        record_disk_history(conn, &d, now);
+    }
+}
+
+/// Записать историю диска
+fn record_disk_history(conn: &mut rusqlite::Connection, d: &crate::dto::RealDisk, now: i64) {
+    let used = d.total_bytes - d.free_bytes;
+    let life = d.drive_life.as_ref().and_then(|l| l.lifeLeftPercent);
+    let sm = crate::smart::smart_for(&d.id);
+    let dl = sm.drive_life.as_ref();
+    let hours = dl.and_then(|l| l.powerOnHours);
+    let tbw = dl.and_then(|l| l.tbwBytes);
+
+    let attr_n = |id: i64| -> Option<i64> {
+        sm.attrs.iter().find(|a| a.attrId == id).and_then(|a| {
+            let digits: String = a.raw.chars().filter(|c| c.is_ascii_digit()).collect();
+            digits.parse::<i64>().ok()
+        })
+    };
+
+    let _ = conn.execute(
+        "INSERT INTO DiskHistory(id,diskId,usedBytes,tempC,lifeP,powerOnH,realloc,pending,uncorrect,tbw,recordedAt) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+        params![new_id(), d.id, used, d.temperature_c, life, hours, attr_n(5), attr_n(197), attr_n(198), tbw, now],
+    );
+}
+
+/// 2) Исполнение правил очистки
+fn tick_cleanup_rules(conn: &mut rusqlite::Connection, now: i64) {
+    let rules = fetch_cleanup_rules(conn);
+    for rule in rules {
+        if !is_rule_due(&rule, now) {
+            continue;
+        }
+        execute_cleanup_rule(conn, &rule, now);
+    }
+}
+
+/// Fetch cleanup rules from DB
+fn fetch_cleanup_rules(conn: &rusqlite::Connection) -> Vec<CleanupRule> {
+    conn
+        .prepare(
+            "SELECT id, name, diskId, triggerType, intervalHours, usagePercent, freeSpaceMb, lastRunAt, enabled, kind, diskIds, scheduleDays, scheduleTime FROM CleanupRule WHERE enabled=1",
+        )
+        .unwrap()
+        .query_map([], |r| {
+            Ok(CleanupRule {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                disk_id: r.get(2)?,
+                trigger_type: r.get(3)?,
+                interval_hours: r.get(4)?,
+                usage_percent: r.get(5)?,
+                free_space_mb: r.get(6)?,
+                last_run_at: r.get(7)?,
+                kind: r.get(9)?,
+                disk_ids: r.get(10)?,
+                schedule_days: r.get(11)?,
+                schedule_time: r.get(12)?,
+            })
+        })
+        .unwrap()
+        .flatten()
+        .collect()
+}
+
+/// Проверить, пора ли запускать правило
+fn is_rule_due(rule: &CleanupRule, now: i64) -> bool {
+    let sched_days: Vec<i64> = serde_json::from_str(rule.schedule_days.as_deref().unwrap_or_default()).unwrap_or_default();
+
+    match rule.trigger_type.as_str() {
+        "schedule" => {
+            match parse_hm(rule.schedule_time.as_deref().unwrap_or_default()) {
+                Some((h, m)) => next_occurrence(rule.last_run_at.unwrap_or(0), h, m, &sched_days)
+                    .is_some_and(|n| now >= n),
+                None => {
+                    (sched_days.is_empty() || sched_days.contains(&(weekday_of(now) as i64)))
+                        && rule.interval_hours
+                            .map(|h| now - rule.last_run_at.unwrap_or(0) >= h * 3_600_000)
+                            .unwrap_or(false)
+                }
             }
-            let used = d.total_bytes - d.free_bytes;
-            let life = d.drive_life.as_ref().and_then(|l| l.lifeLeftPercent);
-            // SMART-счётчики для истории: наработка/запись из drive_life,
-            // секторы 05/C5/C6 — из таблицы атрибутов (raw бывает «1 234 ч» — берём цифры)
-            let sm = crate::smart::smart_for(&d.id);
-            let dl = sm.drive_life.as_ref();
-            let hours = dl.and_then(|l| l.powerOnHours);
-            let tbw = dl.and_then(|l| l.tbwBytes);
-            let attr_n = |id: i64| -> Option<i64> {
-                sm.attrs.iter().find(|a| a.attrId == id).and_then(|a| {
-                    let digits: String = a.raw.chars().filter(|c| c.is_ascii_digit()).collect();
-                    digits.parse::<i64>().ok()
-                })
-            };
-            let _ = conn.execute(
-                "INSERT INTO DiskHistory(id,diskId,usedBytes,tempC,lifeP,powerOnH,realloc,pending,uncorrect,tbw,recordedAt) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
-                params![new_id(), d.id, used, d.temperature_c, life, hours, attr_n(5), attr_n(197), attr_n(198), tbw, now],
+        }
+        "usage" | "freespace" => now - rule.last_run_at.unwrap_or(0) >= 3_600_000,
+        _ => false,
+    }
+}
+
+/// Выполнить правило очистки
+fn execute_cleanup_rule(conn: &mut rusqlite::Connection, rule: &CleanupRule, now: i64) {
+    let kind = rule.kind.as_deref().unwrap_or("files");
+    let disk_ids = rule.disk_ids.as_deref().unwrap_or_default();
+
+    if kind != "files" {
+        let targets = crate::ops::rule_disks(&disk_ids);
+        let fire = match rule.trigger_type.as_str() {
+            "usage" => targets.iter().any(|t| {
+                let usage = (t.total_bytes - t.free_bytes) as f64 * 100.0 / t.total_bytes.max(1) as f64;
+                rule.usage_percent.map(|p| usage >= p as f64).unwrap_or(false)
+            }),
+            "freespace" => targets
+                .iter()
+                .any(|t| rule.free_space_mb.map(|m| t.free_bytes < m * 1024 * 1024).unwrap_or(false)),
+            _ => true,
+        };
+        if fire {
+            if let Some((freed, files)) = crate::ops::run_cleanup_rule(conn, &rule.id, "автоматически по правилу") {
+                log_event(
+                    conn,
+                    "cleanup",
+                    "success",
+                    &format!(
+                        "Правило «{}»: освобождено {} ({} файлов)",
+                        rule.name,
+                        crate::ops::gb_label(freed),
+                        files
+                    ),
+                    None,
+                );
+            }
+        }
+        return;
+    }
+
+    // Целевой диск правила (null = системный)
+    let disks = crate::disks::enumerate();
+    let target = rule
+        .disk_id
+        .as_ref()
+        .and_then(|id| disks.iter().find(|d| &d.id == id))
+        .or_else(|| disks.iter().find(|d| d.is_system));
+
+    let Some(t) = target else { return };
+    let usage = (t.total_bytes - t.free_bytes) as f64 * 100.0 / t.total_bytes.max(1) as f64;
+
+    let fire = match rule.trigger_type.as_str() {
+        "usage" => rule.usage_percent.map(|p| usage >= p as f64).unwrap_or(false),
+        "freespace" => rule.free_space_mb.map(|m| t.free_bytes < m * 1024 * 1024).unwrap_or(false),
+        _ => true,
+    };
+
+    if fire {
+        if let Some((freed, files)) = crate::ops::run_cleanup_rule(conn, &rule.id, "автоматически по правилу") {
+            log_event(
+                conn,
+                "cleanup",
+                "success",
+                &format!(
+                    "Правило «{}»: освобождено {} ({} файлов)",
+                    rule.name,
+                    crate::ops::gb_label(freed),
+                    files
+                ),
+                None,
             );
         }
     }
+}
 
-    // 2) исполнение правил
-    if !paused {
-        let rules: Vec<(String, String, Option<String>, String, Option<i64>, Option<i64>, Option<i64>, Option<i64>, Option<i64>, Option<String>, Option<String>, Option<String>, Option<String>)> = conn
-            .prepare(
-                "SELECT id, name, diskId, triggerType, intervalHours, usagePercent, freeSpaceMb, lastRunAt, enabled, kind, diskIds, scheduleDays, scheduleTime FROM CleanupRule WHERE enabled=1",
-            )
-            .unwrap()
-            .query_map([], |r| {
-                Ok((
-                    r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?,
-                ))
-            })
-            .unwrap()
-            .flatten()
-            .collect();
+/// 2б) Правила архивации
+fn tick_archive_rules(conn: &mut rusqlite::Connection, now: i64) {
+    let archives: Vec<(String, String, i64, Option<i64>, Option<String>, Option<String>, Option<String>)> = conn
+        .prepare("SELECT id, name, intervalHours, lastRunAt, scheduleDays, scheduleTime, triggerType FROM ArchiveRule WHERE enabled=1")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))
+        .unwrap()
+        .flatten()
+        .collect();
 
-        for (id, name, disk_id, trig, interval_h, usage_pct, free_mb, last_run, _en, kind, disk_ids, days_json, time_s) in rules {
-            let sched_days: Vec<i64> = serde_json::from_str(&days_json.unwrap_or_default()).unwrap_or_default();
-            let due = match trig.as_str() {
-                "schedule" => match parse_hm(&time_s.unwrap_or_default()) {
-                    // режим «в HH:MM»: ближайший разрешённый слот после последнего запуска уже наступил
-                    Some((h, m)) => next_occurrence(last_run.unwrap_or(0), h, m, &sched_days).is_some_and(|n| now >= n),
-                    // интервальный режим: прошло N часов и день разрешён
-                    None => {
-                        (sched_days.is_empty() || sched_days.contains(&(weekday_of(now) as i64)))
-                            && interval_h.map(|h| now - last_run.unwrap_or(0) >= h * 3_600_000).unwrap_or(false)
-                    }
-                },
-                "usage" | "freespace" => {
-                    // триггерные правила проверяем не чаще раза в час
-                    now - last_run.unwrap_or(0) >= 3_600_000
-                }
-                _ => false,
-            };
-            if !due {
-                continue;
-            }
-            // для правил «мусор» и «дубликаты» условие проверяется на каждом диске правила
-            let kind = kind.unwrap_or_else(|| "files".into());
-            let disk_ids = disk_ids.unwrap_or_default();
-            if kind != "files" {
-                let targets = crate::ops::rule_disks(&disk_ids);
-                let fire = match trig.as_str() {
-                    "usage" => targets.iter().any(|t| {
-                        let usage = (t.total_bytes - t.free_bytes) as f64 * 100.0 / t.total_bytes.max(1) as f64;
-                        usage_pct.map(|p| usage >= p as f64).unwrap_or(false)
-                    }),
-                    "freespace" => targets.iter().any(|t| free_mb.map(|m| t.free_bytes < m * 1024 * 1024).unwrap_or(false)),
-                    _ => true,
-                };
-                if fire {
-                    if let Some((freed, files)) = crate::ops::run_cleanup_rule(&conn, &id, "автоматически по правилу") {
-                        log_event(
-                            &conn,
-                            "cleanup",
-                            "success",
-                            &format!("Правило «{name}»: освобождено {} ({} файлов)", crate::ops::gb_label(freed), files),
-                            None,
-                        );
-                    }
-                }
-                continue;
-            }
-            // целевой диск правила (null = системный)
-            let disks = crate::disks::enumerate();
-            let target = disk_id
-                .as_ref()
-                .and_then(|id| disks.iter().find(|d| &d.id == id))
-                .or_else(|| disks.iter().find(|d| d.is_system));
-            let Some(t) = target else { continue };
-            let usage = (t.total_bytes - t.free_bytes) as f64 * 100.0 / t.total_bytes.max(1) as f64;
-            let fire = match trig.as_str() {
-                "usage" => usage_pct.map(|p| usage >= p as f64).unwrap_or(false),
-                "freespace" => free_mb.map(|m| t.free_bytes < m * 1024 * 1024).unwrap_or(false),
-                _ => true,
-            };
-            if fire {
-                if let Some((freed, files)) = crate::ops::run_cleanup_rule(&conn, &id, "автоматически по правилу") {
-                    log_event(
-                        &conn,
-                        "cleanup",
-                        "success",
-                        &format!("Правило «{name}»: освобождено {} ({} файлов)", crate::ops::gb_label(freed), files),
-                        None,
-                    );
-                }
-            }
+    for (id, _name, interval_h, last_run, days_json, time_s, trigger) in archives {
+        if trigger.as_deref() == Some("onconnect") {
+            continue;
         }
-
-        // 2б) правила архивации: тот же принцип расписания, что у очистки
-        // (scheduleTime есть — запуск в HH:MM разрешённого дня; нет — каждые intervalHours часов)
-        let archives: Vec<(String, String, i64, Option<i64>, Option<String>, Option<String>, Option<String>)> = conn
-            .prepare("SELECT id, name, intervalHours, lastRunAt, scheduleDays, scheduleTime, triggerType FROM ArchiveRule WHERE enabled=1")
-            .unwrap()
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))
-            .unwrap()
-            .flatten()
-            .collect();
-        for (id, _name, interval_h, last_run, days_json, time_s, trigger) in archives {
-            // правила «при подключении» запускает клиент в пользовательской сессии
-            // (он видит MTP-устройства и получает событие подключения)
-            if trigger.as_deref() == Some("onconnect") {
-                continue;
+        let sched_days: Vec<i64> = serde_json::from_str(&days_json.unwrap_or_default()).unwrap_or_default();
+        let due = match parse_hm(&time_s.unwrap_or_default()) {
+            Some((h, m)) => next_occurrence(last_run.unwrap_or(0), h, m, &sched_days).is_some_and(|n| now >= n),
+            None => {
+                (sched_days.is_empty() || sched_days.contains(&(weekday_of(now) as i64)))
+                    && now - last_run.unwrap_or(0) >= interval_h.max(1) * 3_600_000
             }
-            let sched_days: Vec<i64> = serde_json::from_str(&days_json.unwrap_or_default()).unwrap_or_default();
-            let due = match parse_hm(&time_s.unwrap_or_default()) {
-                Some((h, m)) => next_occurrence(last_run.unwrap_or(0), h, m, &sched_days).is_some_and(|n| now >= n),
-                None => {
-                    (sched_days.is_empty() || sched_days.contains(&(weekday_of(now) as i64)))
-                        && now - last_run.unwrap_or(0) >= interval_h.max(1) * 3_600_000
-                }
-            };
-            if due {
-                // archive_run сам пишет событие в журнал и обновляет lastRunAt
-                let _ = crate::ops::archive_run(&conn, &id);
-            }
+        };
+        if due {
+            let _ = crate::ops::archive_run(conn, &id);
         }
     }
+}
 
-    // 3) удержание журнала и 4) суммаризация истории — раз в час: сырые замеры
-    //    старше historyDays сворачиваются в дневные строки (аналитика за год
-    //    остаётся, база не растёт), события журнала — в дневные счётчики
-    let last_ret: i64 = get_setting(&conn, "_lastRetention")
+/// 3) Удержание журнала и суммаризация истории — раз в час
+fn tick_retention(conn: &mut rusqlite::Connection, now: i64) {
+    let last_ret: i64 = get_setting(conn, "_lastRetention")
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
+
     if now - last_ret > 3_600_000 {
-        let _ = crate::maintenance::summarize(&conn, now);
-        crate::db::set_setting(&conn, "_lastRetention", &now.to_string());
+        let _ = crate::maintenance::summarize(conn, now);
+        crate::db::set_setting(conn, "_lastRetention", &now.to_string());
     }
+}
 
-    // 5) автосжатие: база доросла до порога — свернуть историю и перестроить файл
-    //    (не чаще раза в 6 часов: VACUUM на большой базе занимает время)
-    let last_compact: i64 = get_setting(&conn, "_lastAutoCompact")
+/// 5) Автосжатие: база доросла до порога
+fn tick_compaction(conn: &mut rusqlite::Connection, now: i64) {
+    let last_compact: i64 = get_setting(conn, "_lastAutoCompact")
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
-    if get_setting(&conn, "dbCompactAuto").map(|v| v != "false").unwrap_or(true) && now - last_compact > 6 * 3_600_000 {
-        let limit: i64 = get_setting(&conn, "dbCompactMb")
+
+    if get_setting(conn, "dbCompactAuto").map(|v| v != "false").unwrap_or(true)
+        && now - last_compact > 6 * 3_600_000
+    {
+        let limit: i64 = get_setting(conn, "dbCompactMb")
             .and_then(|v| v.parse().ok())
             .unwrap_or(200)
             .clamp(10, 1_000_000);
+
         if crate::db_size_bytes() >= limit * 1_048_576 {
-            let (before, after, h, l) = crate::maintenance::compact(&mut conn, now).unwrap_or((0, 0, 0, 0));
-            crate::db::set_setting(&conn, "_lastAutoCompact", &now.to_string());
-            drop(conn);
-            let conn = db.0.lock().unwrap();
+            let (before, after, h, l) = crate::maintenance::compact(conn, now).unwrap_or((0, 0, 0, 0));
+            crate::db::set_setting(conn, "_lastAutoCompact", &now.to_string());
+            // Пересоздаём соединение для логирования (compact делает VACUUM)
+            let new_conn = crate::db::open();
             log_event(
-                &conn,
+                &new_conn,
                 "system",
                 "success",
                 &format!(
@@ -222,26 +307,46 @@ pub fn tick(db: &Db) {
                 ),
                 None,
             );
-            return;
         }
     }
+}
 
-    // 6) резервная копия по расписанию (ежедневно или в выбранный день недели)
-    if get_setting(&conn, "backupAuto").map(|v| v != "false").unwrap_or(true) {
-        let (h, m) = parse_hm(&get_setting(&conn, "backupTime").unwrap_or_else(|| "03:00".into())).unwrap_or((3, 0));
-        let day: i64 = get_setting(&conn, "backupDay").and_then(|v| v.parse().ok()).unwrap_or(6);
-        let weekly = get_setting(&conn, "backupFreq").map(|v| v == "weekly").unwrap_or(false);
+/// 6) Резервная копия по расписанию
+fn tick_backup(conn: &mut rusqlite::Connection, now: i64) {
+    if get_setting(conn, "backupAuto").map(|v| v != "false").unwrap_or(true) {
+        let (h, m) = parse_hm(&get_setting(conn, "backupTime").unwrap_or_else(|| "03:00".into())).unwrap_or((3, 0));
+        let day: i64 = get_setting(conn, "backupDay").and_then(|v| v.parse().ok()).unwrap_or(6);
+        let weekly = get_setting(conn, "backupFreq").map(|v| v == "weekly").unwrap_or(false);
         let days: Vec<i64> = if weekly { vec![day.clamp(0, 6)] } else { Vec::new() };
-        let last: i64 = crate::maintenance::last_backup_at().or_else(|| get_setting(&conn, "_lastBackupAt").and_then(|v| v.parse().ok())).unwrap_or(0);
+        let last: i64 = crate::maintenance::last_backup_at()
+            .or_else(|| get_setting(conn, "_lastBackupAt").and_then(|v| v.parse().ok()))
+            .unwrap_or(0);
+
         let due = next_occurrence(last, h, m, &days).is_some_and(|n| now >= n);
         if due {
-            let keep: usize = get_setting(&conn, "backupKeep").and_then(|v| v.parse().ok()).unwrap_or(7).clamp(1, 60) as usize;
-            match crate::maintenance::create_backup(&conn, keep) {
+            let keep: usize = get_setting(conn, "backupKeep")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(7)
+                .clamp(1, 60) as usize;
+
+            match crate::maintenance::create_backup(conn, keep) {
                 Ok(b) => {
-                    crate::db::set_setting(&conn, "_lastBackupAt", &now.to_string());
-                    log_event(&conn, "system", "success", &format!("Резервная копия создана автоматически: {}", b.name), None);
+                    crate::db::set_setting(conn, "_lastBackupAt", &now.to_string());
+                    log_event(
+                        conn,
+                        "system",
+                        "success",
+                        &format!("Резервная копия создана автоматически: {}", b.name),
+                        None,
+                    );
                 }
-                Err(e) => log_event(&conn, "system", "warning", &format!("Не удалось создать резервную копию: {e}"), None),
+                Err(e) => log_event(
+                    conn,
+                    "system",
+                    "warning",
+                    &format!("Не удалось создать резервную копию: {e}"),
+                    None,
+                ),
             }
         }
     }
@@ -301,4 +406,165 @@ pub fn advance_to_allowed_day(mut t: i64, days: &[i64]) -> i64 {
         t += 24 * 3_600_000;
     }
     t
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::testkit;
+
+    #[test]
+    fn test_parse_hm() {
+        assert_eq!(parse_hm("03:00"), Some((3, 0)));
+        assert_eq!(parse_hm("23:59"), Some((23, 59)));
+        assert_eq!(parse_hm("24:00"), None); // invalid hour
+        assert_eq!(parse_hm("12:60"), None); // invalid minute
+        assert_eq!(parse_hm("invalid"), None);
+    }
+
+    #[test]
+    fn test_weekday_of() {
+        // 2024-01-01 is Monday (weekday 0)
+        let monday = 1704067200000; // 2024-01-01 00:00:00 UTC
+        assert!(weekday_of(monday) <= 6); // valid weekday
+    }
+
+    #[test]
+    fn test_next_occurrence() {
+        // Test with empty days (every day)
+        let after = 1704067200000; // 2024-01-01 00:00:00
+        let result = next_occurrence(after, 3, 0, &[]);
+        assert!(result.is_some());
+
+        // Test with specific days
+        let result = next_occurrence(after, 3, 0, &[0, 1, 2]); // Mon, Tue, Wed
+        assert!(result.is_some());
+    }
+
+    #[test]
+    fn test_advance_to_allowed_day() {
+        let t = 1704067200000;
+        // Empty days - return same
+        assert_eq!(advance_to_allowed_day(t, &[]), t);
+
+        // Specific days - should advance
+        let result = advance_to_allowed_day(t, &[0, 1, 2]);
+        assert!(result >= t);
+    }
+
+    #[test]
+    fn test_next_occurrence_strictly_after() {
+        use chrono::{TimeZone, Timelike};
+        let now = crate::db::now_ms();
+        // пустые дни: ближайший слот строго после now, с заданным ЧЧ:ММ
+        let r = next_occurrence(now, 23, 59, &[]).unwrap();
+        assert!(r > now);
+        let dt = chrono::Local.timestamp_millis_opt(r).single().unwrap();
+        assert_eq!(dt.hour(), 23);
+        assert_eq!(dt.minute(), 59);
+        // фильтр дней: слот попадает в разрешённый день недели
+        let wd = weekday_of(now) as i64;
+        let r2 = next_occurrence(now, 0, 0, &[wd]).unwrap();
+        assert!(r2 > now);
+        assert_eq!(weekday_of(r2) as i64, wd);
+        // день через 3 дня после сегодняшнего — всегда находится в пределах цикла
+        let r3 = next_occurrence(now, 12, 0, &[ (weekday_of(now) as i64 + 3) % 7 ]);
+        assert!(r3.is_some());
+    }
+
+    #[test]
+    fn test_is_rule_due() {
+        use chrono::{TimeZone, Timelike};
+        let now = crate::db::now_ms();
+        let mk = |trigger: &str, sched_time: Option<String>, interval: Option<i64>, last: Option<i64>, days: &str| CleanupRule {
+            id: "r".into(),
+            name: "n".into(),
+            disk_id: None,
+            trigger_type: trigger.into(),
+            interval_hours: interval,
+            usage_percent: None,
+            free_space_mb: None,
+            last_run_at: last,
+            kind: Some("files".into()),
+            disk_ids: Some("[]".into()),
+            schedule_days: Some(days.into()),
+            schedule_time: sched_time,
+        };
+        // schedule + время: слот давно прошёл → пора
+        assert!(is_rule_due(&mk("schedule", Some("03:00".into()), None, Some(0), "[]"), now));
+        // schedule + время: слот через 2 часа → не пора (детерминировано при любом часе)
+        let plus = chrono::Local.timestamp_millis_opt(now + 2 * 3_600_000).single().unwrap();
+        let t = format!("{:02}:{:02}", plus.hour(), plus.minute());
+        assert!(!is_rule_due(&mk("schedule", Some(t), None, Some(now - 3_600_000), "[]"), now));
+        // schedule интервальный: прошёл интервал → пора; не прошёл → не пора
+        assert!(is_rule_due(&mk("schedule", None, Some(1), Some(now - 2 * 3_600_000), "[]"), now));
+        assert!(!is_rule_due(&mk("schedule", None, Some(1), Some(now - 30 * 60_000), "[]"), now));
+        // schedule без интервала → никогда
+        assert!(!is_rule_due(&mk("schedule", None, None, Some(now), "[]"), now));
+        // фильтр дней: сегодняшний день разрешён / запрещён
+        let wd = weekday_of(now) as i64;
+        let wd_next = (wd + 1) % 7;
+        assert!(is_rule_due(&mk("schedule", None, Some(1), Some(now - 2 * 3_600_000), &format!("[{wd}]")), now));
+        assert!(!is_rule_due(&mk("schedule", None, Some(1), Some(now - 2 * 3_600_000), &format!("[{wd_next}]")), now));
+        // usage/freespace: прошёл час → пора; только что ran → не пора
+        assert!(is_rule_due(&mk("usage", None, None, Some(now - 2 * 3_600_000), "[]"), now));
+        assert!(!is_rule_due(&mk("freespace", None, None, Some(now), "[]"), now));
+        // неизвестный триггер → false
+        assert!(!is_rule_due(&mk("bogus", None, None, Some(0), "[]"), now));
+    }
+
+    #[test]
+    fn test_tick_integration() {
+        use crate::db::Db;
+        let dir = testkit::tmp_dir("engine-tick");
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE DiskHistory (id TEXT PRIMARY KEY, diskId TEXT, usedBytes INTEGER, tempC INTEGER, lifeP INTEGER, powerOnH INTEGER, realloc INTEGER, pending INTEGER, uncorrect INTEGER, tbw INTEGER, recordedAt INTEGER);
+             CREATE TABLE CleanupRule (id TEXT PRIMARY KEY, name TEXT NOT NULL, diskId TEXT, path TEXT NOT NULL, fileTypes TEXT NOT NULL DEFAULT '*', olderThanDays INTEGER, triggerType TEXT NOT NULL DEFAULT 'schedule', intervalHours INTEGER, usagePercent INTEGER, freeSpaceMb INTEGER, includeSubfolders INTEGER NOT NULL DEFAULT 1, deleteEmptyFolders INTEGER NOT NULL DEFAULT 0, enabled INTEGER NOT NULL DEFAULT 1, lastRunAt INTEGER, lastRunResult TEXT, createdAt INTEGER NOT NULL, scheduleDays TEXT NOT NULL DEFAULT '[]', scheduleTime TEXT, kind TEXT NOT NULL DEFAULT 'files', diskIds TEXT NOT NULL DEFAULT '[]', junkCategories TEXT NOT NULL DEFAULT '[]');
+             CREATE TABLE ArchiveRule (id TEXT PRIMARY KEY, name TEXT NOT NULL, sourcePath TEXT, targetPath TEXT, fileTypes TEXT, dateSource TEXT, intervalHours INTEGER, lastRunAt INTEGER, lastRunResult TEXT, scheduleDays TEXT, scheduleTime TEXT, triggerType TEXT, originalAction TEXT, enabled INTEGER NOT NULL DEFAULT 1, createdAt INTEGER NOT NULL);
+             CREATE TABLE EventLog (id TEXT PRIMARY KEY, category TEXT NOT NULL, severity TEXT NOT NULL, message TEXT NOT NULL, details TEXT, createdAt INTEGER NOT NULL);
+             CREATE TABLE AppSetting (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+        )
+        .unwrap();
+        // отключаем тяжёлые/деструктивные ветки: бэкап, автосжатие, удержание
+        crate::db::set_setting(&conn, "backupAuto", "false");
+        crate::db::set_setting(&conn, "dbCompactAuto", "false");
+        crate::db::set_setting(&conn, "_lastRetention", &crate::db::now_ms().to_string());
+
+        // правило kind=files на временном каталоге: .tmp удалится, .txt останется
+        std::fs::write(dir.join("old.tmp"), vec![1u8; 10]).unwrap();
+        std::fs::write(dir.join("keep.txt"), vec![2u8; 10]).unwrap();
+        conn.execute(
+            "INSERT INTO CleanupRule (id,name,diskId,path,fileTypes,olderThanDays,triggerType,intervalHours,usagePercent,freeSpaceMb,includeSubfolders,deleteEmptyFolders,enabled,lastRunAt,lastRunResult,createdAt,scheduleDays,scheduleTime,kind,diskIds,junkCategories)
+             VALUES ('tick-rule','тик',NULL,?1,'*.tmp',NULL,'schedule',1,NULL,NULL,1,0,1,NULL,NULL,?2,'[]',NULL,'files','[]','[]')",
+            rusqlite::params![dir.to_string_lossy(), crate::db::now_ms()],
+        )
+        .unwrap();
+
+        let db = Db(std::sync::Mutex::new(conn));
+        tick(&db);
+
+        let c = db.0.lock().unwrap();
+        // правило отработало: файл удалён, результат и событие записаны
+        assert!(!dir.join("old.tmp").exists());
+        assert!(dir.join("keep.txt").exists());
+        let result: String = c
+            .query_row("SELECT lastRunResult FROM CleanupRule WHERE id='tick-rule'", [], |r| r.get(0))
+            .unwrap();
+        assert!(result.contains("удалено 1 файлов"));
+        // и run_cleanup_rule, и execute_cleanup_rule пишут события → строк может быть две
+        let rows: Vec<(String, String)> = c
+            .prepare("SELECT severity, message FROM EventLog WHERE category='cleanup'")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert!(!rows.is_empty());
+        assert!(rows.iter().any(|(sev, msg)| sev == "success" && msg.contains("тик")));
+        // замеры занятости: по строке на каждый не-портативный диск
+        let hist: i64 = c.query_row("SELECT COUNT(*) FROM DiskHistory", [], |r| r.get(0)).unwrap();
+        let expected = crate::disks::enumerate().iter().filter(|d| d.kind != "portable").count();
+        assert_eq!(hist as usize, expected);
+    }
 }

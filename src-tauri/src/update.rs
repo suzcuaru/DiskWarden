@@ -314,3 +314,22 @@ fn download_and_launch_windows() -> Result<(), String> {
     cmd.spawn().map_err(|e| format!("не запустить установщик: {e}"))?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ver_cmp_orders_versions() {
+        assert_eq!(ver_cmp("2.7.1", "2.7.0"), 1);
+        assert_eq!(ver_cmp("2.7.0", "2.7.1"), -1);
+        assert_eq!(ver_cmp("2.7.0", "2.7.0"), 0);
+        // незначимые нули в хвосте
+        assert_eq!(ver_cmp("2.7", "2.7.0"), 0);
+        assert_eq!(ver_cmp("2.7.0", "2.7"), 0);
+        // численное сравнение, а не лексикографическое
+        assert_eq!(ver_cmp("10.0", "9.9"), 1);
+        assert_eq!(ver_cmp("2.8.0", "2.7.9"), 1);
+        assert_eq!(ver_cmp("1.0.0", "2.0.0"), -1);
+    }
+}

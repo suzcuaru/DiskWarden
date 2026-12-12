@@ -123,3 +123,54 @@ pub fn logs_to_md(rows: &[(i64, String, String, String)]) -> String {
     lines.push("*Экспортировано движком DiskWarden 2.0*".to_string());
     lines.join("\n")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fmt_gb_adaptive_units() {
+        assert_eq!(fmt_gb(0), "0 Б");
+        assert_eq!(fmt_gb(1000), "1000 Б");
+        assert_eq!(fmt_gb(1024), "1.0 КБ");
+        assert_eq!(fmt_gb(MB), "1.0 МБ");
+        assert_eq!(fmt_gb(GB), "1.0 ГБ");
+        assert_eq!(fmt_gb(GB * 1024), "1.0 ТБ");
+        assert_eq!(fmt_gb((GB * 3) / 2), "1.5 ГБ");
+        assert_eq!(gb_label(MB), fmt_gb(MB)); // публичный = тот же форматтер
+    }
+
+    #[test]
+    fn category_lookup() {
+        let c = category("win-temp").unwrap();
+        assert_eq!(c.id, "win-temp");
+        assert!(!c.network_only);
+        assert!(category("net-temp").unwrap().network_only);
+        assert!(category("no-such").is_none());
+        // id категорий уникальны
+        let mut ids: Vec<&str> = CATEGORIES.iter().map(|c| c.id).collect();
+        let n = ids.len();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), n);
+    }
+
+    #[test]
+    fn logs_to_md_markdown() {
+        let ts = 0i64;
+        let rows = vec![
+            (ts, "cleanup".to_string(), "success".to_string(), "удалено 5 файлов".to_string()),
+            (ts, "smart".to_string(), "warning".to_string(), "a|b".to_string()),
+        ];
+        let md = logs_to_md(&rows);
+        assert!(md.starts_with("# DiskWarden — журнал событий"));
+        assert!(md.contains("| Время | Категория | Уровень | Событие |"));
+        assert!(md.contains("очистка"));  // cleanup → очистка
+        assert!(md.contains("успех"));    // success → успех
+        assert!(md.contains("внимание")); // warning → внимание
+        assert!(md.contains("a\\|b"));    // pipe экранирован
+        assert!(md.contains("- Записей: 2"));
+        assert!(md.ends_with("*Экспортировано движком DiskWarden 2.0*"));
+        assert!(logs_to_md(&[]).contains("- Записей: 0"));
+    }
+}

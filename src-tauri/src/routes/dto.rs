@@ -284,3 +284,93 @@ pub(crate) fn index_dto_for(conn: &rusqlite::Connection, d: &RealDisk) -> IndexD
         status,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::testkit;
+
+    #[test]
+    fn letter_of_extracts_drive_letter() {
+        assert_eq!(letter_of("C:\\Users"), Some("C:".to_string()));
+        assert_eq!(letter_of("c:\\x"), Some("C:".to_string())); // приводится к верхнему регистру
+        assert_eq!(letter_of(""), None);
+        assert_eq!(letter_of("x"), None); // короче 2 символов
+        assert_eq!(letter_of("\\\\server\\share"), None); // первый символ не буква
+        assert_eq!(letter_of("123"), None);
+    }
+
+    #[test]
+    fn find_disk_matches_by_id_or_code() {
+        let a = testkit::fake_disk("id-a", "A:", "A:\\", "local");
+        let b = testkit::fake_disk("id-b", "B:", "B:\\", "local");
+        let disks = [a, b];
+        assert!(find_disk(&disks, "id-a").is_some());
+        assert!(find_disk(&disks, "B:").is_some()); // по code
+        assert!(find_disk(&disks, "nope").is_none());
+    }
+
+    #[test]
+    fn junk_targets_filters_by_category_kind() {
+        let local = testkit::fake_disk("l1", "L:", "L:\\", "local");
+        let net = testkit::fake_disk("n1", "N:", "\\\\srv\\share", "network");
+        let sel = [local, net];
+        // сетевая категория (network_only) → только сетевые диски
+        let t = junk_targets("net-temp", &sel);
+        assert_eq!(t.len(), 1);
+        assert_eq!(t[0].kind, "network");
+        // локальная категория → только локальные диски
+        let t2 = junk_targets("win-temp", &sel);
+        assert_eq!(t2.len(), 1);
+        assert_eq!(t2[0].kind, "local");
+    }
+
+    #[test]
+    fn junk_path_label_forms() {
+        // несколько корзин → «$Recycle.Bin (C:, D:)»
+        let lbl = junk_path_label(
+            "$Recycle.Bin",
+            &["C:\\$Recycle.Bin".to_string(), "D:\\$Recycle.Bin".to_string()],
+        );
+        assert_eq!(lbl, "$Recycle.Bin (C:, D:)");
+        // обычные пути → через « · »
+        let lbl2 = junk_path_label("X", &["C:\\a".to_string(), "C:\\b".to_string()]);
+        assert_eq!(lbl2, "C:\\a · C:\\b");
+        // пусто → статичная подпись из справочника
+        assert_eq!(junk_path_label("статично", &[]), "статично");
+    }
+
+    #[test]
+    fn json_list_extracts_string_array() {
+        let body = json!({"diskIds": ["a", "b", 3, null]});
+        assert_eq!(json_list(&body, "diskIds"), "[\"a\",\"b\"]"); // не-строки отброшены
+        assert_eq!(json_list(&json!({}), "diskIds"), "[]"); // ключа нет
+    }
+
+    #[test]
+    fn api_disk_brief_maps_fields() {
+        let d = testkit::fake_disk("id1", "C:", "C:\\", "local");
+        let v = api_disk_brief(&d);
+        assert_eq!(v["id"], "id1");
+        assert_eq!(v["letter"], "C:");
+        assert_eq!(v["totalBytes"], 1_000_000_000);
+        assert_eq!(v["freeBytes"], 500_000_000);
+        assert_eq!(v["usedBytes"], 500_000_000); // total - free
+        assert!((v["usagePercent"].as_f64().unwrap() - 50.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn disk_dto_maps_disk() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let d = testkit::fake_disk("id1", "C:", "C:\\", "local");
+        let dto = disk_dto(&conn, &d, vec![]);
+        assert_eq!(dto.id, "id1");
+        assert_eq!(dto.code, "C:");
+        assert_eq!(dto.usedBytes, 500_000_000);
+        assert_eq!(dto.freeBytes, 500_000_000);
+        assert!((dto.usagePercent - 50.0).abs() < 1e-9);
+        assert_eq!(dto.latencyMs, 0.0); // не network
+        assert!(!dto.scanSlow);
+        assert!(dto.sparkline.is_empty());
+    }
+}

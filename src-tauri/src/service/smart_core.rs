@@ -838,3 +838,130 @@ pub fn smart_for(letter: &str) -> DiskSmart {
 pub fn invalidate() {
     *CACHE.lock().unwrap_or_else(|p| p.into_inner()) = None;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_attrs_reads_records() {
+        // заголовок (2 байта, игнорируется) + одна запись атрибутов
+        let mut data = vec![0u8; 2 + 12];
+        data[2] = 9; // id — Наработка (часы)
+        data[5] = 50; // value
+        data[6] = 40; // worst
+        data[7..13].copy_from_slice(&1000u64.to_le_bytes()[..6]); // raw=1000
+        let attrs = parse_attrs(&data);
+        assert_eq!(attrs.len(), 1);
+        let a = attrs[0];
+        assert_eq!(a.id, 9);
+        assert_eq!(a.value, 50);
+        assert_eq!(a.worst, 40);
+        assert_eq!(a.raw, 1000);
+        assert_eq!(a.threshold, 0);
+    }
+
+    #[test]
+    fn parse_attrs_skips_zero_id_and_short_data() {
+        let mut data = vec![0u8; 2 + 12];
+        data[2] = 0; // id=0 → пропускается
+        assert!(parse_attrs(&data).is_empty());
+        assert!(parse_attrs(&[0u8; 5]).is_empty()); // данные короче записи
+        // две записи
+        let mut d = vec![0u8; 2 + 24];
+        d[2] = 5;
+        d[5] = 100;
+        d[6] = 100;
+        d[14] = 197; // вторая запись (o=2+12=14)
+        d[17] = 200;
+        d[18] = 200;
+        let attrs = parse_attrs(&d);
+        assert_eq!(attrs.len(), 2);
+        assert_eq!(attrs[0].id, 5);
+        assert_eq!(attrs[1].id, 197);
+    }
+
+    #[test]
+    fn parse_thresholds_maps_id_to_threshold() {
+        let mut data = vec![0u8; 2 + 12];
+        data[2] = 5; // id
+        data[3] = 10; // порог
+        let thr = parse_thresholds(&data);
+        assert_eq!(thr.get(&5), Some(&10));
+        let mut d2 = vec![0u8; 2 + 12];
+        d2[2] = 0;
+        d2[3] = 5;
+        assert!(parse_thresholds(&d2).is_empty()); // id=0 пропускается
+    }
+
+    #[test]
+    fn attr_name_known_and_fallback() {
+        assert_eq!(attr_name(1), "Частота ошибок чтения");
+        assert_eq!(attr_name(5), "Переназначенные секторы");
+        assert_eq!(attr_name(9), "Наработка (часы)");
+        assert_eq!(attr_name(194), "Температура");
+        assert_eq!(attr_name(2), "Атрибут 0x02"); // неизвестный → fallback
+        assert_eq!(attr_name(254), "Атрибут 0xFE");
+    }
+
+    #[test]
+    fn attr_status_logic() {
+        // порог > 0 и value <= порог → critical
+        assert_eq!(Attr { id: 5, value: 5, worst: 5, threshold: 10, raw: 0 }.status(), "critical");
+        // defect-kind (5/197/198/187) с raw>0 → caution
+        assert_eq!(Attr { id: 197, value: 100, worst: 100, threshold: 0, raw: 3 }.status(), "caution");
+        // обычный с raw>0, не defect, без порога → ok
+        assert_eq!(Attr { id: 9, value: 100, worst: 100, threshold: 0, raw: 5 }.status(), "ok");
+        // value接近порога, но не <= порога → caution
+        assert_eq!(Attr { id: 5, value: 20, worst: 20, threshold: 10, raw: 0 }.status(), "caution");
+    }
+
+    #[test]
+    fn is_defect_kind_ids() {
+        for id in [5u8, 197, 198, 187] {
+            assert!(Attr { id, value: 0, worst: 0, threshold: 0, raw: 0 }.is_defect_kind());
+        }
+        assert!(!Attr { id: 9, value: 0, worst: 0, threshold: 0, raw: 0 }.is_defect_kind());
+    }
+
+    #[test]
+    fn thousands_formats_with_nbsp() {
+        assert_eq!(thousands(0), "0");
+        assert_eq!(thousands(999), "999");
+        assert_eq!(thousands(1000), "1\u{a0}000");
+        assert_eq!(thousands(1_000_000), "1\u{a0}000\u{a0}000");
+        assert_eq!(thousands(-1000), "-1\u{a0}000");
+    }
+
+    #[test]
+    fn fmt_bytes_gib_tib() {
+        assert_eq!(fmt_bytes(0), "0,0 ГиБ");
+        assert_eq!(fmt_bytes(1_073_741_824), "1,0 ГиБ");
+        assert_eq!(fmt_bytes(1024 * 1_073_741_824), "1,0 ТиБ");
+        assert_eq!(fmt_bytes(200 * 1_073_741_824), "200 ГиБ"); // >=100 без десятичных
+    }
+
+    #[test]
+    fn fmt_raw_variants() {
+        let a9 = Attr { id: 9, value: 0, worst: 0, threshold: 0, raw: 1500 };
+        assert_eq!(fmt_raw(&a9, 512), "1\u{a0}500 ч");
+        // температура: b[0]=40, остальные 0 → «40 °C»
+        let a190 = Attr { id: 190, value: 0, worst: 0, threshold: 0, raw: 40 };
+        assert_eq!(fmt_raw(&a190, 512), "40 °C");
+        assert_eq!(fmt_raw(&Attr { id: 169, value: 0, worst: 0, threshold: 0, raw: 80 }, 512), "80% остатка");
+        assert_eq!(fmt_raw(&Attr { id: 230, value: 15, worst: 0, threshold: 0, raw: 0 }, 512), "15% износа");
+        assert_eq!(fmt_raw(&Attr { id: 12, value: 0, worst: 0, threshold: 0, raw: 42 }, 512), "42");
+    }
+
+    #[test]
+    fn write_unit_by_model() {
+        assert_eq!(write_unit(&[], "WDS72PH1", 0), 1u64 << 30); // WD → ГиБ
+        assert_eq!(write_unit(&[], "SANDISK X400", 0), 1u64 << 30);
+        assert_eq!(write_unit(&[], "GENERIC SSD", 1u64 << 30), 512); // нет атрибута 241
+        // атрибут 241: raw*512 < disk/100 → 32 МиБ единица
+        let small = Attr { id: 241, value: 0, worst: 0, threshold: 0, raw: 100 };
+        assert_eq!(write_unit(&[small], "PHISON SSD", 1u64 << 30), 32u64 << 20);
+        let big = Attr { id: 241, value: 0, worst: 0, threshold: 0, raw: 1_000_000 };
+        assert_eq!(write_unit(&[big], "PHISON SSD", 1u64 << 30), 512);
+    }
+}

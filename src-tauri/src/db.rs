@@ -263,3 +263,269 @@ pub fn log_event(conn: &Connection, category: &str, severity: &str, message: &st
         rusqlite::params![new_id(), category, severity, message, details, now_ms()],
     );
 }
+
+// ───────────── тест-обвязка (компилируется только в тестовых сборках) ─────────────
+
+#[cfg(test)]
+pub(crate) mod testkit {
+    use crate::dto::RealDisk;
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    /// Глобальный блокиратор для тестов, меняющих переменные окружения процесса
+    /// (ProgramData / WINDIR) — иначе параллельные тесты будут конфликтовать
+    pub static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Уникальный временный каталог (безопасен для параллельных тестов)
+    pub fn tmp_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("dw-test-{tag}-{pid}-{nanos}"));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    /// Выставить переменную окружения и восстановить прежнюю после f
+    pub fn with_env(key: &str, val: &str, f: impl FnOnce()) {
+        let old = std::env::var(key).ok();
+        std::env::set_var(key, val);
+        f();
+        match old {
+            Some(v) => std::env::set_var(key, v),
+            None => std::env::remove_var(key),
+        }
+    }
+
+    /// Установить время изменения файла (мс от эпохи) — для «старых» файлов
+    #[cfg(windows)]
+    pub fn set_mtime(p: &std::path::Path, ms: i64) {
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::{CloseHandle, FILETIME, GENERIC_WRITE};
+        use windows::Win32::Storage::FileSystem::{CreateFileW, SetFileTime, FILE_FLAG_BACKUP_SEMANTICS, OPEN_EXISTING};
+        let w: Vec<u16> = p.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+        let h = match unsafe {
+            CreateFileW(
+                PCWSTR(w.as_ptr()),
+                GENERIC_WRITE.0,
+                windows::Win32::Storage::FileSystem::FILE_SHARE_READ | windows::Win32::Storage::FileSystem::FILE_SHARE_WRITE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                None,
+            )
+        } {
+            Ok(h) => h,
+            Err(_) => return,
+        };
+        if h.is_invalid() {
+            return;
+        }
+        // интервалы по 100 нс от 1601-01-01; смещение от unix-эпохи: 11 644 473 600 000 с
+        let ft100 = (ms.saturating_add(11_644_473_600_000) as u64).saturating_mul(10_000);
+        let ft = FILETIME {
+            dwLowDateTime: (ft100 & 0xFFFF_FFFF) as u32,
+            dwHighDateTime: (ft100 >> 32) as u32,
+        };
+        let _ = unsafe { SetFileTime(h, None, None, Some(&ft)) };
+        // хендл не закрывается автоматически: открытый хендл без FILE_SHARE_DELETE
+        // блокирует последующий DeleteFile (удаление файлов в тестах)
+        let _ = unsafe { CloseHandle(h) };
+    }
+
+    #[cfg(unix)]
+    pub fn set_mtime(p: &std::path::Path, ms: i64) {
+        use std::os::unix::ffi::OsStrExt;
+        let ts = [
+            libc::Timespec { tv_sec: ms.div_euclid(1000), tv_nsec: (ms.rem_euclid(1000) as i64) * 1_000_000 },
+            libc::Timespec { tv_sec: ms.div_euclid(1000), tv_nsec: 0 },
+        ];
+        let bytes = p.as_os_str().as_bytes();
+        unsafe {
+            libc::utimensat(libc::AT_FDCWD, bytes.as_ptr() as *const std::os::raw::c_char, ts.as_ptr(), 0);
+        }
+    }
+
+    /// Фейковый RealDisk для тестов, не трогающих реальную систему
+    pub fn fake_disk(id: &str, code: &str, target: &str, kind: &str) -> RealDisk {
+        RealDisk {
+            id: id.to_string(),
+            code: code.to_string(),
+            name: code.to_string(),
+            target: target.to_string(),
+            kind: kind.to_string(),
+            protocol: None,
+            drive_type: "hdd".to_string(),
+            model: String::new(),
+            serial: String::new(),
+            file_system: "NTFS".to_string(),
+            total_bytes: 1_000_000_000,
+            free_bytes: 500_000_000,
+            is_system: false,
+            temperature_c: None,
+            smart_supported: false,
+            health: "good".to_string(),
+            latency_ms: 0.0,
+            drive_life: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::testkit;
+    use rusqlite::Connection;
+
+    fn mem_with_settings() -> Connection {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch("CREATE TABLE AppSetting (key TEXT PRIMARY KEY, value TEXT NOT NULL);").unwrap();
+        c
+    }
+
+    #[test]
+    fn settings_kv_roundtrip() {
+        let c = mem_with_settings();
+        assert!(get_setting(&c, "no-such-key").is_none());
+        set_setting(&c, "theme", "light");
+        assert_eq!(get_setting(&c, "theme").as_deref(), Some("light"));
+        // upsert: повторная запись перезаписывает значение
+        set_setting(&c, "theme", "dark");
+        assert_eq!(get_setting(&c, "theme").as_deref(), Some("dark"));
+    }
+
+    #[test]
+    fn settings_defaults() {
+        let c = mem_with_settings();
+        let s = get_settings(&c);
+        assert_eq!(s.historyIntervalMin, 5);
+        assert_eq!(s.theme, "dark");
+        assert_eq!(s.logRetentionDays, 30);
+        assert_eq!(s.backup_time, "03:00");
+        assert_eq!(s.webPort, crate::webaccess::DEFAULT_WEB_PORT);
+        assert_eq!(s.history_days, 35);
+        assert_eq!(s.backup_keep, 7);
+        assert_eq!(s.textSizeDelta, 0);
+        assert_eq!(s.language, "system");
+        assert_eq!(s.backup_freq, "daily");
+        assert!(s.autostart && s.confirmCleanup && s.notifyProblems && s.notifyFreeSpace);
+        assert!(!s.rulesPaused && !s.apiEnabled && !s.lanAccess);
+        assert!(!s.webPasswordSet);
+        assert!(s.lanUrls.is_empty());
+        assert_eq!(s.webPortActual, 0);
+    }
+
+    #[test]
+    fn settings_clamps_and_bad_values() {
+        let c = mem_with_settings();
+        set_setting(&c, "historyIntervalMin", "1"); // clamp(2,60)
+        set_setting(&c, "textSizeDelta", "9"); // clamp(-5,5)
+        set_setting(&c, "backupDay", "9"); // clamp(0,6)
+        set_setting(&c, "dbCompactMb", "5"); // clamp(10,…)
+        set_setting(&c, "backupFreq", "weekly");
+        set_setting(&c, "backupTime", "99:99"); // невалидное время → дефолт
+        set_setting(&c, "webPasswordHash", "hash");
+        let s = get_settings(&c);
+        assert_eq!(s.historyIntervalMin, 2);
+        assert_eq!(s.textSizeDelta, 5);
+        assert_eq!(s.backup_day, 6);
+        assert_eq!(s.db_compact_mb, 10);
+        assert_eq!(s.backup_freq, "weekly");
+        assert_eq!(s.backup_time, "03:00");
+        assert!(s.webPasswordSet);
+        // мусор вместо числа → дефолт
+        set_setting(&c, "historyIntervalMin", "abc");
+        assert_eq!(get_settings(&c).historyIntervalMin, 5);
+        // неизвестное значение freq → daily
+        set_setting(&c, "backupFreq", "something");
+        assert_eq!(get_settings(&c).backup_freq, "daily");
+    }
+
+    #[test]
+    fn new_id_and_now_ms() {
+        let a = new_id();
+        let b = new_id();
+        assert_eq!(a.len(), 32);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a, b);
+        let t = now_ms();
+        assert!((chrono::Utc::now().timestamp_millis() - t).abs() < 5_000);
+    }
+
+    #[test]
+    fn log_event_writes_row() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE EventLog (id TEXT PRIMARY KEY, category TEXT NOT NULL, severity TEXT NOT NULL, message TEXT NOT NULL, details TEXT, createdAt INTEGER NOT NULL);",
+        )
+        .unwrap();
+        log_event(&c, "cleanup", "success", "тест", Some("{\"x\":1}"));
+        let row: (String, String, String, Option<String>, i64) = c
+            .query_row("SELECT category, severity, message, details, createdAt FROM EventLog", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .unwrap();
+        assert_eq!(row.0, "cleanup");
+        assert_eq!(row.1, "success");
+        assert_eq!(row.2, "тест");
+        assert_eq!(row.3.as_deref(), Some("{\"x\":1}"));
+        assert!(row.4 > 0);
+    }
+
+    #[test]
+    fn open_creates_schema_and_is_idempotent() {
+        let _lock = testkit::ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let base = testkit::tmp_dir("db-open");
+        // ensure_data_dir — Once: каталог создаём сами (иначе второй тест с
+        // оверрайдом получит open() без каталога). APPDATA — на несуществующий
+        // путь, чтобы не триггерить перенос из настоящего профиля.
+        std::fs::create_dir_all(base.join("DiskWarden")).unwrap();
+        let fake_appdata = base.join("appdata-none");
+        testkit::with_env("ProgramData", &base.to_string_lossy(), || {
+            testkit::with_env("APPDATA", &fake_appdata.to_string_lossy(), || {
+                let conn = open();
+                assert!(base.join("DiskWarden").join("data.db").exists());
+                // все таблицы схемы созданы
+                for t in [
+                    "DiskHistory", "DiskIndex", "IndexedFile", "CleanupRule", "ArchiveRule",
+                    "EventLog", "IgnoredFile", "AppSetting", "DiskHistoryDaily", "EventLogDaily",
+                ] {
+                    let n: i64 = conn
+                        .query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1", [t], |r| r.get(0))
+                        .unwrap();
+                    assert_eq!(n, 1, "таблица {t} не создана");
+                }
+                // колонки из optional-ALTER-миграций присутствуют
+                for (table, col) in [
+                    ("CleanupRule", "kind"),
+                    ("CleanupRule", "diskIds"),
+                    ("CleanupRule", "junkCategories"),
+                    ("CleanupRule", "scheduleDays"),
+                    ("DiskHistory", "powerOnH"),
+                    ("DiskHistory", "tbw"),
+                    ("ArchiveRule", "originalAction"),
+                ] {
+                    let n: i64 = conn
+                        .query_row("SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name=?2", [table, col], |r| r.get(0))
+                        .unwrap();
+                    assert_eq!(n, 1, "колонка {table}.{col} отсутствует");
+                }
+                // второй open() идемпотентен: CREATE IF NOT EXISTS + optional ALTER не падают
+                let conn2 = open();
+                let n: i64 = conn2
+                    .query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='table'", [], |r| r.get(0))
+                    .unwrap();
+                assert!(n >= 10);
+                // KV и журнал на реальной базе
+                set_setting(&conn, "theme", "light");
+                assert_eq!(get_setting(&conn, "theme").as_deref(), Some("light"));
+                log_event(&conn, "system", "info", "тест миграции", None);
+                let n: i64 = conn.query_row("SELECT COUNT(*) FROM EventLog", [], |r| r.get(0)).unwrap();
+                assert!(n >= 1);
+            });
+        });
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

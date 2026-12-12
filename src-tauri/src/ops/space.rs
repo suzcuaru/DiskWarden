@@ -277,3 +277,173 @@ pub fn delete_files(paths: &[String]) -> i64 {
     }
     freed
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::testkit;
+
+    // ───────────── parent_of ─────────────
+
+    #[test]
+    fn parent_of_units() {
+        assert_eq!(parent_of(r"C:\a\b"), Some(r"C:\a".to_string()));
+        assert_eq!(parent_of(r"D:\x\y\z"), Some(r"D:\x\y".to_string()));
+        assert_eq!(parent_of(r"C:\a"), Some(r"C:\".to_string()));
+        assert_eq!(parent_of(r"C:\"), None); // корень тома
+        assert_eq!(parent_of(r"C:"), None);
+        assert_eq!(parent_of(""), None);
+        assert_eq!(parent_of("abc"), None); // без обратного слэша
+    }
+
+    // ───────────── space_children ─────────────
+
+    #[test]
+    fn space_children_filters_direct_dirs() {
+        let scan = SpaceScan {
+            disk_id: "d".into(),
+            target: r"C:\".into(),
+            dirs: vec![
+                DirStat { p: r"C:\".into(), s: 30, f: 3 },
+                DirStat { p: r"C:\a".into(), s: 10, f: 1 },
+                DirStat { p: r"C:\a\b".into(), s: 5, f: 1 },
+                DirStat { p: r"C:\b".into(), s: 20, f: 1 },
+            ],
+            files: 3,
+            total_bytes: 100,
+            free_bytes: 50,
+            duration_ms: 5,
+            scanned_at: 0,
+            cancelled: false,
+        };
+        let kids = space_children(&scan, r"C:\");
+        assert_eq!(kids.len(), 2);
+        assert!(kids.iter().any(|d| d.p == r"C:\a"));
+        assert!(kids.iter().any(|d| d.p == r"C:\b"));
+        let deep = space_children(&scan, r"C:\a");
+        assert_eq!(deep.len(), 1);
+        assert_eq!(deep[0].p, r"C:\a\b");
+        assert!(space_children(&scan, r"C:\nope").is_empty());
+    }
+
+    // ───────────── scan_space ─────────────
+
+    #[test]
+    fn scan_space_aggregates_ancestors() {
+        let tree = testkit::tmp_dir("space-scan");
+        std::fs::create_dir_all(tree.join("sub")).unwrap();
+        std::fs::write(tree.join("top.dat"), vec![1u8; 100]).unwrap();
+        std::fs::write(tree.join("sub").join("inner.dat"), vec![2u8; 250]).unwrap();
+        // служебный каталог пропускается целиком (вместе с содержимым)
+        std::fs::create_dir_all(tree.join("$Recycle.Bin")).unwrap();
+        std::fs::write(tree.join("$Recycle.Bin").join("x.dat"), vec![3u8; 999]).unwrap();
+
+        let disk = testkit::fake_disk("s1", "S:", &tree.to_string_lossy(), "local");
+        let target = tree.to_string_lossy().to_string();
+        let scan = scan_space(&disk);
+
+        assert!(!scan.cancelled);
+        assert_eq!(scan.disk_id, "s1");
+        assert_eq!(scan.target, target);
+        assert_eq!(scan.files, 2); // файл в $Recycle.Bin не учтён
+        assert_eq!(scan.total_bytes, disk.total_bytes);
+        assert_eq!(scan.free_bytes, disk.free_bytes);
+        assert!(scan.scanned_at > 0);
+
+        // корень агрегирует всё содержимое
+        let root = scan.dirs.iter().find(|d| d.p == target).expect("корень в dirs");
+        assert_eq!(root.f, 2);
+        assert_eq!(root.s, 350);
+        // промежуточная папка — только своё содержимое
+        let sub = scan
+            .dirs
+            .iter()
+            .find(|d| d.p == tree.join("sub").to_string_lossy().to_string())
+            .expect("sub в dirs");
+        assert_eq!(sub.f, 1);
+        assert_eq!(sub.s, 250);
+        // dirs отсортированы по пути
+        for w in scan.dirs.windows(2) {
+            assert!(w[0].p <= w[1].p);
+        }
+        // служебный каталог отсутствует, прогресс очищен
+        assert!(!scan.dirs.iter().any(|d| d.p.contains("$Recycle.Bin")));
+        assert!(space_progress_get(&target).is_none());
+    }
+
+    #[test]
+    fn scan_space_cancel_tolerant() {
+        // отмена во время обхода: результат частичный ИЛИ успев завершиться —
+        // проверяем инварианты, а не точный момент отмены
+        let tree = testkit::tmp_dir("space-cancel");
+        for i in 0..8_000 {
+            std::fs::write(tree.join(format!("f{i:05}.dat")), vec![0u8; 1024]).unwrap();
+        }
+        let disk = testkit::fake_disk("sc", "SC:", &tree.to_string_lossy(), "local");
+        let target = tree.to_string_lossy().to_string();
+        let handle = {
+            let t = target.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(40));
+                space_cancel(&t);
+            })
+        };
+        let scan = scan_space(&disk);
+        handle.join().unwrap();
+        assert!(scan.files <= 8_000);
+        if scan.cancelled {
+            assert!(scan.files < 8_000); // частичный результат
+        }
+        // прогресс и флаг отмены очищены в любом случае
+        assert!(space_progress_get(&target).is_none());
+    }
+
+    #[test]
+    fn space_cancel_unknown_target_no_panic() {
+        space_cancel("no-such-target-xyz");
+        assert!(space_progress_get("no-such-target-xyz").is_none());
+    }
+
+    // ───────────── удаление ─────────────
+
+    #[test]
+    fn delete_paths_permanent_mixed() {
+        let tree = testkit::tmp_dir("space-delete");
+        std::fs::write(tree.join("a.dat"), vec![7u8; 70]).unwrap();
+        std::fs::create_dir_all(tree.join("dir")).unwrap();
+        std::fs::write(tree.join("dir").join("b.dat"), vec![8u8; 80]).unwrap();
+        let missing = tree.join("nope.dat").to_string_lossy().to_string();
+        let paths: Vec<String> = vec![
+            tree.join("a.dat").to_string_lossy().to_string(),
+            tree.join("dir").to_string_lossy().to_string(), // каталог с содержимым
+            missing.clone(),
+        ];
+        let (ok, freed, errs) = delete_paths_permanent(&paths);
+        assert_eq!(ok, 2);
+        assert!(freed >= 70); // байты файла учтены; каталог — метаданные
+        assert_eq!(errs, vec![missing]);
+        assert!(!tree.join("a.dat").exists());
+        assert!(!tree.join("dir").exists()); // remove_dir_all рекурсивно
+    }
+
+    #[test]
+    fn delete_files_only_regular_files() {
+        let tree = testkit::tmp_dir("space-del-files");
+        std::fs::write(tree.join("a.dat"), vec![1u8; 12]).unwrap();
+        std::fs::create_dir_all(tree.join("dir")).unwrap();
+        let freed = delete_files(&[
+            tree.join("a.dat").to_string_lossy().to_string(),
+            tree.join("dir").to_string_lossy().to_string(), // каталог не удаляется
+            tree.join("nope").to_string_lossy().to_string(), // отсутствующий пропущен
+        ]);
+        assert_eq!(freed, 12);
+        assert!(!tree.join("a.dat").exists());
+        assert!(tree.join("dir").exists());
+    }
+
+    #[test]
+    fn recycle_paths_empty_list_is_false() {
+        // пустой список — штатный отказ без обращения к shell
+        assert!(!recycle_paths(&[]));
+    }
+}
