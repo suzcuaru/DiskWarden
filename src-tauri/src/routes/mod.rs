@@ -32,7 +32,7 @@ use logs::{api_logs_delete, api_logs_export, api_logs_get};
 use maint::{api_maintenance_backup, api_maintenance_backup_delete, api_maintenance_backup_restore, api_maintenance_compact, api_maintenance_get, api_maintenance_summarize};
 use mon::{api_monitor_approve, api_monitor_delete, api_monitors, api_v1_disk, api_v1_disks, api_v1_logs, api_v1_overview, api_v1_pair, api_v1_ping};
 use space::{api_space_cancel, api_space_compress, api_space_delete, api_space_list, api_space_move, api_space_open, api_space_progress, api_space_scan};
-use system::{api_app_exit, api_app_open, api_app_window, api_locales, api_locale_dict, api_open_url, api_pick_folder, api_root, api_settings_get, api_settings_put, api_tray_hide, api_update_check, api_update_install, api_update_status};
+use system::{api_app_exit, api_service_restart, api_service_status, api_app_open, api_app_window, api_locales, api_locale_dict, api_open_url, api_pick_folder, api_root, api_settings_get, api_settings_put, api_tray_hide, api_update_check, api_update_install, api_update_status};
 
 use crate::db::Db;
 use axum::extract::{ConnectInfo, State};
@@ -68,7 +68,7 @@ pub struct AppState {
     pub port: std::sync::Arc<std::sync::atomic::AtomicU16>,
 }
 
-pub const VERSION: &str = "2.7.1";
+pub const VERSION: &str = "2.7.3";
 
 /// Уровень доступа запроса: полный или только просмотр (сеть без пароля).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -148,6 +148,11 @@ pub async fn gate(
     }
 
     let full = peer.ip().is_loopback() || is_authenticated(&st, req.headers());
+    // интерфейс открыт и опрашивает API — служба работает в полном темпе,
+    // а не в щадящем режиме «приложение закрыто»
+    if full && path.starts_with("/api/") {
+        crate::presence::touch();
+    }
     req.extensions_mut().insert(if full { Access::Full } else { Access::ReadOnly });
     if !full && path.starts_with("/api/") && path != "/api/auth/login" && !is_public_read(&method, &path) {
         return (StatusCode::FORBIDDEN, Json(json!({ "error": "только просмотр: введите пароль для полного доступа" }))).into_response();
@@ -236,6 +241,8 @@ fn api_routes() -> Router<SharedState> {
         .route("/disks/{id}/activity", get(api_disk_activity))
         .route("/disks/{id}/analytics", get(api_disk_analytics))
         .route("/settings", get(api_settings_get).put(api_settings_put))
+        .route("/service/status", get(api_service_status))
+        .route("/service/restart", post(api_service_restart))
         .route("/junk/categories", get(api_junk_categories))
         .route("/cleanup/scan", post(api_cleanup_scan))
         .route("/cleanup/run", post(api_cleanup_run))
@@ -354,8 +361,8 @@ mod tests {
     }
 
     #[test]
-    fn version_is_271() {
-        assert_eq!(VERSION, "2.7.1");
+    fn version_is_272() {
+        assert_eq!(VERSION, "2.7.2");
     }
 
     #[tokio::test]
