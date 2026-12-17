@@ -15,6 +15,43 @@ pub mod server;
 /// Имя пайпа службы. Общий IPC: все команды API, не только SMART.
 pub const IPC_PIPE_NAME: &str = r"\\.\pipe\diskwarden-ipc";
 
+/// Обёртка над HANDLE именованного пайпа для std::io::Read/Write —
+/// общий транспорт клиента и службы.
+#[cfg(windows)]
+pub(crate) struct PipeFile(pub(crate) windows::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+unsafe impl Send for PipeFile {}
+
+#[cfg(windows)]
+impl std::io::Read for PipeFile {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let mut n: u32 = 0;
+        unsafe {
+            windows::Win32::Storage::FileSystem::ReadFile(self.0, Some(buf), Some(&mut n), None)?;
+        }
+        Ok(n as usize)
+    }
+}
+
+#[cfg(windows)]
+impl std::io::Write for PipeFile {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let mut n: u32 = 0;
+        unsafe {
+            windows::Win32::Storage::FileSystem::WriteFile(self.0, Some(data), Some(&mut n), None)?;
+        }
+        Ok(n as usize)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        unsafe {
+            windows::Win32::Storage::FileSystem::FlushFileBuffers(self.0)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
+        }
+    }
+}
+
 /// Запрос клиента: HTTP-вызов, перенаправленный в службу.
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
 pub struct IpcRequest {
@@ -73,7 +110,7 @@ pub fn api_get(path: &str) -> Option<serde_json::Value> {
 pub fn api_call(method: &str, path: &str, body: Option<serde_json::Value>) -> Option<serde_json::Value> {
     let body = body.map(|v| v.to_string().into_bytes()).unwrap_or_default();
     let req = IpcRequest::new(method, path, &body);
-    let resp = client::call(&req, 5_000).ok()?;
+    let resp = client::call(&req, 5_000, 90).ok()?;
     let bytes = resp.body().ok()?;
     if bytes.is_empty() {
         return Some(serde_json::Value::Null);

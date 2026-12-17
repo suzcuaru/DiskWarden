@@ -3,7 +3,7 @@
 // Обработчик передаётся колбэком: модуль не зависит от routes (тестируем отдельно).
 
 use super::{frame, IpcRequest, IpcResponse, IPC_PIPE_NAME};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use windows::core::PCWSTR;
@@ -26,23 +26,41 @@ pub type Handler = Arc<dyn Fn(&IpcRequest) -> IpcResponse + Send + Sync>;
 pub fn spawn(handler: Handler) -> Arc<AtomicBool> {
     let stop = Arc::new(AtomicBool::new(false));
     for i in 0..NUM_INSTANCES {
-        let h = handler.clone();
-        let s = stop.clone();
-        std::thread::Builder::new()
-            .name(format!("ipc-{i}"))
-            .spawn(move || instance_loop(h, s))
-            .ok();
+        spawn_instance(handler.clone(), stop.clone(), i);
     }
     stop
 }
 
-/// Число одновременных экземпляров пайпа. Клиент открывает по соединению на вызов;
-/// 4 хватает для «скан + опрос состояния + пара вкладок».
+/// Свободных экземпляров пайпа всегда не меньше четырёх: как только клиент
+/// занимает экземпляр (скан диска держит его минутами), вместо него поднимается
+/// новый — опрос состояния и остальные вкладки не ждут долгого запроса.
 const NUM_INSTANCES: u32 = 4;
+/// Потолок одновременных экземпляров (потоков): защита от утечки.
+const MAX_INSTANCES: u32 = 32;
+static INSTANCES: AtomicU32 = AtomicU32::new(0);
 
-fn instance_loop(handler: Handler, stop: Arc<AtomicBool>) {
+fn spawn_instance(handler: Handler, stop: Arc<AtomicBool>, idx: u32) {
+    if INSTANCES.fetch_add(1, Ordering::SeqCst) >= MAX_INSTANCES {
+        INSTANCES.fetch_sub(1, Ordering::SeqCst);
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name(format!("ipc-{idx}"))
+        .spawn({
+            let stop = stop.clone();
+            move || {
+                instance_loop(handler, &stop);
+                INSTANCES.fetch_sub(1, Ordering::SeqCst);
+            }
+        });
+    if spawned.is_err() {
+        INSTANCES.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn instance_loop(handler: Handler, stop: &Arc<AtomicBool>) {
     while !stop.load(Ordering::SeqCst) {
-        if let Err(e) = serve_one(&handler, &stop) {
+        if let Err(e) = serve_one(&handler, stop) {
             // пайп мог быть сломан клиентом — короткая пауза и пересоздание
             let _ = e;
             if stop.load(Ordering::SeqCst) {
@@ -53,7 +71,7 @@ fn instance_loop(handler: Handler, stop: Arc<AtomicBool>) {
     }
 }
 
-fn serve_one(handler: &Handler, stop: &AtomicBool) -> std::io::Result<()> {
+fn serve_one(handler: &Handler, stop: &Arc<AtomicBool>) -> std::io::Result<()> {
     unsafe {
         let wname: Vec<u16> = IPC_PIPE_NAME.encode_utf16().chain(std::iter::once(0)).collect();
         let sddl: Vec<u16> = IPC_SDDL.encode_utf16().chain(std::iter::once(0)).collect();
@@ -96,6 +114,9 @@ fn serve_one(handler: &Handler, stop: &AtomicBool) -> std::io::Result<()> {
             return Ok(());
         }
 
+        // экземпляр занят клиентом — вместо него поднимаем следующий свободный
+        spawn_instance(handler.clone(), stop.clone(), INSTANCES.load(Ordering::SeqCst));
+
         let res = handle_client(h, handler);
         DisconnectNamedPipe(h).ok();
         CloseHandle(h).ok();
@@ -105,7 +126,7 @@ fn serve_one(handler: &Handler, stop: &AtomicBool) -> std::io::Result<()> {
 
 /// Один клиент: прочитать запрос, выполнить, написать ответ.
 fn handle_client(h: HANDLE, handler: &Handler) -> std::io::Result<()> {
-    let mut file = unsafe { pipe_file(h) };
+    let mut file = super::PipeFile(h);
     let payload = frame::read_frame(&mut file)?;
     let req: IpcRequest = serde_json::from_slice(&payload).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     let resp = handler(&req);
@@ -113,39 +134,6 @@ fn handle_client(h: HANDLE, handler: &Handler) -> std::io::Result<()> {
     frame::write_frame(&mut file, &out)?;
     unsafe { FlushFileBuffers(h).ok() };
     Ok(())
-}
-
-/// Обёртка над HANDLE пайпа для std::io::Read/Write.
-struct PipeFile(HANDLE);
-
-unsafe impl Send for PipeFile {}
-
-impl std::io::Read for PipeFile {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let mut n: u32 = 0;
-        unsafe {
-            windows::Win32::Storage::FileSystem::ReadFile(self.0, Some(buf), Some(&mut n), None)?;
-        }
-        Ok(n as usize)
-    }
-}
-
-impl std::io::Write for PipeFile {
-    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        let mut n: u32 = 0;
-        unsafe {
-            windows::Win32::Storage::FileSystem::WriteFile(self.0, Some(data), Some(&mut n), None)?;
-        }
-        Ok(n as usize)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        unsafe { FlushFileBuffers(self.0).map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e)) }
-    }
-}
-
-unsafe fn pipe_file(h: HANDLE) -> PipeFile {
-    PipeFile(h)
 }
 
 #[cfg(test)]

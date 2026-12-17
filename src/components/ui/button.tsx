@@ -14,6 +14,9 @@ const buttonVariants = cva(
           // на прозрачном фоне (так для глаз удобнее), без заливки
           default:
             "border border-success/50 bg-transparent text-success shadow-xs hover:border-success hover:bg-success/10",
+          // только зелёный текст — без обводки и фона (кнопки в шапке вкладки диска)
+          bare:
+            "bg-transparent text-success shadow-none hover:text-success/80",
         destructive:
           "bg-destructive text-white shadow-xs hover:bg-destructive/90 focus-visible:ring-destructive/20 dark:focus-visible:ring-destructive/40 dark:bg-destructive/60",
         outline:
@@ -54,9 +57,11 @@ function Button({
   return (
     <Comp
       data-slot="button"
-      title={props.title ?? (typeof props["aria-label"] === "string" ? props["aria-label"] : undefined)}
+      
       className={cn(buttonVariants({ variant, size, className }))}
       {...props} disabled={props.disabled || readOnly}
+      // нативные подсказки запрещены (правило проекта): глушим title после spread
+      title={undefined}
     />
   )
 }

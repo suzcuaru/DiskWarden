@@ -105,6 +105,23 @@ pub fn open() -> Connection {
         );
         CREATE INDEX IF NOT EXISTS idx_if_disk ON IndexedFile(diskId);
         CREATE INDEX IF NOT EXISTS idx_if_name ON IndexedFile(name);
+        -- Ф1 контент-индексации (спека docs/SPEC-OCR-INDEX.md §2/§4): источники,
+        -- файлы и полнотекстовый индекс (FTS5, tokenizer=trigram). Legacy-таблицы
+        -- DiskIndex/IndexedFile не трогаем — снос в следующей версии.
+        CREATE TABLE IF NOT EXISTS IdxSource (
+            id TEXT PRIMARY KEY, kind TEXT NOT NULL DEFAULT 'folder', path TEXT UNIQUE NOT NULL,
+            enabled INTEGER NOT NULL DEFAULT 1, auto INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'idle', error TEXT,
+            createdAt INTEGER NOT NULL, lastScanAt INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS IdxFile (
+            id TEXT PRIMARY KEY, sourceId TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL,
+            ext TEXT NOT NULL DEFAULT '', sizeBytes INTEGER NOT NULL DEFAULT 0, modifiedAt INTEGER NOT NULL,
+            state TEXT NOT NULL DEFAULT 'pending', error TEXT, updatedAt INTEGER NOT NULL,
+            UNIQUE(sourceId, path)
+        );
+        CREATE INDEX IF NOT EXISTS idx_idxfile_src ON IdxFile(sourceId);
+        CREATE VIRTUAL TABLE IF NOT EXISTS IdxFts USING fts5(content, fileId UNINDEXED, tokenize='trigram');
         CREATE TABLE IF NOT EXISTS CleanupRule (
             id TEXT PRIMARY KEY, name TEXT NOT NULL, diskId TEXT, path TEXT NOT NULL,
             fileTypes TEXT NOT NULL DEFAULT '*', olderThanDays INTEGER, triggerType TEXT NOT NULL DEFAULT 'schedule',
@@ -153,6 +170,7 @@ pub fn open() -> Connection {
         "ALTER TABLE CleanupRule ADD COLUMN kind TEXT NOT NULL DEFAULT 'files'",
         "ALTER TABLE CleanupRule ADD COLUMN diskIds TEXT NOT NULL DEFAULT '[]'",
         "ALTER TABLE CleanupRule ADD COLUMN junkCategories TEXT NOT NULL DEFAULT '[]'",
+        "ALTER TABLE CleanupRule ADD COLUMN archiveRuleId TEXT",
         "ALTER TABLE DiskHistory ADD COLUMN tempC INTEGER",
         "ALTER TABLE DiskHistory ADD COLUMN lifeP INTEGER",
         // SMART-счётчики для графиков вкладки «История» (2.6.0)
@@ -218,7 +236,10 @@ pub fn get_settings(conn: &Connection) -> SettingsDTO {
         rulesPaused: bool_setting(conn, "rulesPaused", false),
         logRetentionDays: num("logRetentionDays", 30),
         historyIntervalMin: num("historyIntervalMin", 5).clamp(2, 60),
-        pollActivitySec: num("pollActivitySec", 10).clamp(5, 120),
+        pollActivitySec: num("pollActivitySec", 5).clamp(1, 120),
+        serviceBackground: bool_setting(conn, "serviceBackground", true),
+        serviceIdleActivitySec: num("serviceIdleActivitySec", 60).clamp(5, 900),
+        serviceIdleHistoryMin: num("serviceIdleHistoryMin", 15).clamp(5, 180),
         pollTempSec: num("pollTempSec", 60).clamp(5, 600),
         pollStateSec: num("pollStateSec", 15).clamp(5, 120),
         detectRemovable: bool_setting(conn, "detectRemovable", true),
@@ -234,6 +255,12 @@ pub fn get_settings(conn: &Connection) -> SettingsDTO {
         trayItemSettings: bool_setting(conn, "trayItemSettings", true),
         trayItemExit: bool_setting(conn, "trayItemExit", true),
         trayHoverInfo: get_setting(conn, "trayHoverInfo").unwrap_or_else(|| "status".into()),
+        trayDisksMode: {
+            let m = get_setting(conn, "trayDisksMode").unwrap_or_else(|| "all".into());
+            if m == "issues" { m } else { "all".into() }
+        },
+        usageWarnPercent: num("usageWarnPercent", 70).clamp(5, 95),
+        usageCritPercent: num("usageCritPercent", 85).clamp(6, 100),
         language: get_setting(conn, "language").unwrap_or_else(|| "system".into()),
         lanAccess: bool_setting(conn, "lanAccess", false),
         webPort: num("webPort", crate::webaccess::DEFAULT_WEB_PORT).clamp(1024, 65535),
@@ -242,7 +269,18 @@ pub fn get_settings(conn: &Connection) -> SettingsDTO {
         lanUrls: vec![],
         apiEnabled: bool_setting(conn, "apiEnabled", false),
         apiKey: get_setting(conn, "apiKey").unwrap_or_default(),
+        dwm_server: get_setting(conn, "dwmServer").unwrap_or_default(),
+        dwm_port: num("dwmPort", crate::webaccess::DEFAULT_WEB_PORT).clamp(1, 65535),
+        dwm_status: {
+            let srv = get_setting(conn, "dwmServer").unwrap_or_default();
+            if srv.trim().is_empty() {
+                "not_configured".into()
+            } else {
+                get_setting(conn, "dwmStatus").unwrap_or_else(|| "connecting".into())
+            }
+        },
         auto_update_check: bool_setting(conn, "autoUpdateCheck", true),
+        run_as_admin: bool_setting(conn, "run_as_admin", true),
         backup_auto: bool_setting(conn, "backupAuto", true),
         backup_freq: {
             let f = get_setting(conn, "backupFreq").unwrap_or_else(|| "daily".into());
@@ -367,6 +405,7 @@ pub(crate) mod testkit {
             temperature_c: None,
             smart_supported: false,
             health: "good".to_string(),
+            health_cause: None,
             latency_ms: 0.0,
             drive_life: None,
         }
@@ -491,6 +530,7 @@ mod tests {
                 for t in [
                     "DiskHistory", "DiskIndex", "IndexedFile", "CleanupRule", "ArchiveRule",
                     "EventLog", "IgnoredFile", "AppSetting", "DiskHistoryDaily", "EventLogDaily",
+                    "IdxSource", "IdxFile", "IdxFts",
                 ] {
                     let n: i64 = conn
                         .query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1", [t], |r| r.get(0))

@@ -12,9 +12,20 @@ export const LIFE_WARN = 40;
 export const TEMP_WARN = 45;
 export const TEMP_CRIT = 56;
 
-/** Уровень по занятости диска: <70 — норма, 70–84 — внимание, ≥85 — тревога. */
+// Настраиваемые пороги занятости (настройки мониторинга). Живые значения по умолчанию
+// совпадают с исторической шкалой 70/85; крит всегда строго больше «внимания».
+let usageWarnLive = USAGE_OK;
+let usageCritLive = USAGE_WARN;
+
+/** Применить пороги занятости из настроек (жёлтый — warn, красный — crit). */
+export function setUsageThresholds(warn: number, crit: number) {
+  usageWarnLive = Math.min(95, Math.max(5, Math.round(warn)));
+  usageCritLive = Math.min(100, Math.max(Math.round(crit), usageWarnLive + 1));
+}
+
+/** Уровень по занятости диска: ниже «внимания» — норма, от «внимания» — жёлтый, от «тревоги» — красный. */
 export function usageLevel(percent: number): Tone {
-  return percent < USAGE_OK ? "success" : percent < USAGE_WARN ? "warning" : "danger";
+  return percent < usageWarnLive ? "success" : percent < usageCritLive ? "warning" : "danger";
 }
 
 /** Уровень по остатку ресурса: >70 — норма, 40–70 — внимание, <40 — тревога. */

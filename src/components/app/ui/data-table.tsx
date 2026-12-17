@@ -14,15 +14,24 @@ interface DataTableProps {
   className?: string;
 }
 
+/** Липкая шапка таблицы — на ячейках, с непрозрачным фоном и без blur. `position: sticky`
+ *  на <thead> и `backdrop-filter` заставляют WebView2 перерисовывать шапку в каждом кадре
+ *  скролла — она дёргается и подтормаживает. Класс вешается на <table>. */
+export const STICKY_HEAD_CLASS =
+  "[&_thead_th]:sticky [&_thead_th]:top-0 [&_thead_th]:z-10 [&_thead_th]:transform-gpu [&_thead_th]:bg-muted [&_thead_th]:shadow-[0_1px_0_0_var(--border)]";
+
 /**
  * Единая таблица с липкой шапкой и скролл-контейнером (docs/DESIGN.md §6).
  * SMART-таблица, результаты поиска и список перемещённых файлов — один каркас вместо трёх.
  */
 export function DataTable({ id, testId, head, rows, scrollClassName = "app-scroll max-h-96", minWidth = "min-w-[30rem]", className }: DataTableProps) {
   return (
-    <div id={id} data-testid={testId} className={cn("overflow-auto rounded-lg border border-border", scrollClassName, className)}>
-      <table className={cn("w-full border-collapse text-sm", minWidth)}>
-        <thead className="sticky top-0 z-10 bg-muted/90 backdrop-blur">{head}</thead>
+    // dw-table-scroll: вертикальный скроллбар скрыт (правило в globals.css) — overlay-режим
+    // удалён из Chromium 121+, а полоса съедала ~11px: фон липкой шапки не доходил до правой
+    // границы карточки (просьба пользователя). Прокрутка колесом работает, горизонтальная не тронута.
+    <div id={id} data-testid={testId} className={cn("dw-table-scroll overflow-auto rounded-lg border border-border", scrollClassName, className)}>
+      <table className={cn("w-full border-collapse text-sm", STICKY_HEAD_CLASS, minWidth)}>
+        <thead>{head}</thead>
         <tbody>{rows}</tbody>
       </table>
     </div>

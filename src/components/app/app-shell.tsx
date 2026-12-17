@@ -2,16 +2,20 @@
 
 import { useAccess, useReadOnly } from "@/components/app/access";
 import { t, numberLocale , lazy } from "@/lib/i18n";
+import { CustomTooltip } from "./custom-tooltip";
 
 import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { Activity, Archive, Brush, Database, DatabaseZap, HardDrive, LayoutDashboard, MonitorSmartphone, ScrollText, Settings, Minus, Square, X, Lock } from "lucide-react";
 import { toast } from "@/hooks/use-toast";
+import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { fmtBytes } from "@/lib/format";
+import { setUsageThresholds } from "@/lib/levels";
 import { fetchJson } from "@/lib/client-api";
 import { TrayMenu } from "./tray-menu";
 import { UpdatePill } from "./update-pill";
 import { BarSep, ErrorState, Spinner } from "./ui-kit";
+import { NativeTips, NoContextMenu } from "../native-tip";
 import { type SectionId, OverviewSection, DiskSection, CleanupSection, RulesSection, ArchiveSection, IndexSection, LogsSection, SettingsSection } from "./sections";
 import type { StateDTO } from "@/lib/types";
 
@@ -38,10 +42,6 @@ interface QuickCleanResult {
   tasks: { label: string; bytes: number }[];
 }
 
-// монитор DWM считается «онлайн», если его последний подписанный запрос был недавно
-const DWM_ONLINE_MS = 5 * 60 * 1000;
-type DwmMonitor = { id: string; name: string; lastSeenAt: number | null };
-
 /**
  * Каркас приложения: фиксированная высота окна.
  * Шапка (логотип-меню + хлебные крошки) → сайдбар + контент → статус-бар внизу.
@@ -62,6 +62,8 @@ export function AppShell() {
   }, []);
   const [state, setState] = useState<StateDTO | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
+  // служба замолчала уже после загрузки интерфейса — показываем плашку, а не тишина
+  const [serviceIssue, setServiceIssue] = useState<string | null>(null);
   const [section, setSection] = useState<SectionId>("overview");
   const [createRuleDiskId, setCreateRuleDiskId] = useState<string | null>(null);
   const [selectedDiskId, setSelectedDiskId] = useState<string | null>(null);
@@ -134,8 +136,11 @@ export function AppShell() {
     if (data && data.disks) {
       setState(data);
       setLoadFailed(false);
+      setServiceIssue(null);
     } else {
       setLoadFailed(true);
+      const err = data as { error?: unknown } | null;
+      setServiceIssue(data && typeof err?.error === "string" ? err.error : t("Движок DiskWarden не отвечает"));
     }
   }, []);
 
@@ -147,21 +152,9 @@ export function AppShell() {
     return () => clearInterval(t);
   }, [refresh, pollStateMs]);
 
-  // сопряжённые мониторы DWM: их lastSeenAt обновляется при каждом подписанном запросе
-  const [monitors, setMonitors] = useState<DwmMonitor[] | null>(null);
-  useEffect(() => {
-    let alive = true;
-    const load = async () => {
-      const data = await fetchJson<{ monitors: DwmMonitor[] }>("/api/monitors");
-      if (alive) setMonitors(data?.monitors ?? []);
-    };
-    load();
-    const t = setInterval(load, 30000);
-    return () => {
-      alive = false;
-      clearInterval(t);
-    };
-  }, []);
+  // сервер DWM (исходящая связь службы) — статус приходит в настройках /api/state
+  const dwmServer = state?.settings?.dwmServer?.trim() ?? "";
+  const dwmStatus = state?.settings?.dwmStatus ?? "not_configured";
 
   // масштаб текста: 16 ± 5 px, шаг 1 px (настройка «Размер текста»)
   useEffect(() => {
@@ -171,6 +164,11 @@ export function AppShell() {
       document.documentElement.style.fontSize = "";
     };
   }, [state?.settings.textSizeDelta]);
+
+  // пороги занятости из настроек — живая шкала жёлтого/красного (levels.ts)
+  useEffect(() => {
+    setUsageThresholds(state?.settings?.usageWarnPercent ?? 70, state?.settings?.usageCritPercent ?? 85);
+  }, [state?.settings?.usageWarnPercent, state?.settings?.usageCritPercent]);
 
 
   const quickClean = useCallback(async () => {
@@ -221,7 +219,6 @@ export function AppShell() {
   }, []);
 
   const selectedDisk = state?.disks.find((d) => d.id === selectedDiskId) ?? null;
-  const dwmOnline = (monitors ?? []).filter((m) => m.lastSeenAt != null && Date.now() - m.lastSeenAt < DWM_ONLINE_MS).length;
 
   // мост для ядра (панель трея → окно): открыть вкладку/карточку диска независимо
   // от того, что сейчас отрисовано. Раньше show_window_for кликал DOM-элементы
@@ -370,15 +367,33 @@ export function AppShell() {
         <div className="flex min-h-0 min-w-0 flex-1 flex-col">
           <main
           ref={mainRef}
-          className="app-scroll min-h-0 min-w-0 flex-1 overflow-y-auto px-4 py-5 sm:px-6"
+          className="app-scroll min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden py-4 pl-3 pr-3 sm:pl-4 sm:pr-4"
           id="app-main"
         >
+          {state !== null && loadFailed && serviceIssue && (
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-destructive/30 bg-destructive/5 px-4 py-2.5 text-xs" id="app-service-issue" role="alert">
+              <span className="text-muted-foreground">
+                <span className="font-medium text-foreground">{serviceIssue}</span> · {t("показанные данные могли устареть")}
+              </span>
+              <Button
+                id="btn-service-retry"
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  setLoadFailed(false);
+                  void refresh();
+                }}
+              >
+                {t("Повторить")}
+              </Button>
+            </div>
+          )}
           {state === null ? (
             loadFailed ? (
               <div className="mx-auto max-w-xl pt-10" id="app-load-error">
                 <ErrorState
                   id="app-load-error-state"
-                  title={t("Не удалось подключиться к движку DiskWarden")}
+                 
                   description={t("Данные приходят от локальной службы. Убедитесь, что движок запущен, и повторите попытку.")}
                   onRetry={() => {
                     setLoadFailed(false);
@@ -394,7 +409,10 @@ export function AppShell() {
               </div>
             )
           ) : (
-            <div key={section} className={cn("mx-auto max-w-[110rem] animate-in fade-in slide-in-from-bottom-2 duration-200", section === "logs" && "flex h-full flex-col")}>
+            // Появление вкладки: короткий compositor-only фейд (opacity+transform),
+            // без animate-in из tw-animate-css — тот давал лаг первого открытия
+            // и чёрный артефакт при ресайзе панели (см. globals.css .dw-enter).
+            <div key={section} className={cn("dw-enter mx-auto max-w-[110rem]", section === "logs" && "flex h-full flex-col")}>
               {section === "overview" && <OverviewSection state={state} onOpenDisk={openDisk} />}
               {section === "disk" && selectedDiskId && (
                 <DiskSection
@@ -417,6 +435,9 @@ export function AppShell() {
             </div>
           )}
         </main>
+        {/* глобальный хост кастомных подсказок: нативных title в UI быть не должно */}
+        <NativeTips />
+      <NoContextMenu />
 
         {/* статус-бар: упирается в боковую панель; сайдбар тянется до нижнего края экрана */}
         {/* без фона и окантовок — только выровненные элементы статус-бара */}
@@ -432,18 +453,14 @@ export function AppShell() {
                   {t("{n} дисков", { n: state.stats.disks })}
                   {state.stats.networkDisks > 0 && <span className="text-muted-foreground/70">({state.stats.networkDisks} {t("сет.")})</span>}
                 </span>
-                {/* сопряжённые мониторы DWM: точка — есть хотя бы один на связи */}
-                {monitors && monitors.length > 0 && (
+                {/* сервер DWM: служба сама держит связь; точка — статус */}
+                {dwmServer && (
                   <>
                     <BarSep />
-                    <span
-                      className="flex items-center gap-1.5"
-                      id="footer-dwm"
-                      title={t("Подключение к DiskWardenMonitor: {list}", { list: monitors.map((m) => `${m.name} — ${m.lastSeenAt != null && Date.now() - m.lastSeenAt < DWM_ONLINE_MS ? t("онлайн") : t("нет связи")}`).join(", ") })}
-                    >
+                    <span className="flex items-center gap-1.5" id="footer-dwm" aria-label={t("Сервер DWM: {server}", { server: dwmServer })}>
                       <MonitorSmartphone className="h-3 w-3" />
-                      <span aria-hidden="true" className={cn("h-1.5 w-1.5 shrink-0 rounded-full", dwmOnline > 0 ? "bg-success" : "bg-muted-foreground/40")} />
-                      DWM {dwmOnline}/{monitors.length}
+                      <span aria-hidden="true" className={cn("h-1.5 w-1.5 shrink-0 rounded-full", dwmStatus === "connected" ? "bg-success" : dwmStatus.startsWith("error") ? "bg-destructive" : "bg-warning")} />
+                      DWM
                     </span>
                   </>
                 )}
@@ -467,10 +484,12 @@ export function AppShell() {
                   </>
                 )}
                 <BarSep />
-                <span className="hidden items-center gap-1 lg:flex" id="footer-db" title={t("Размер базы данных DiskWarden (диски, правила, журнал, индекс)")}>
-                  <DatabaseZap className="h-3 w-3" />
-                  {fmtBytes(state.stats.dbSizeBytes, 1)}
-                </span>
+                <CustomTooltip side="top" align="end" content={t("Размер базы данных DiskWarden (диски, правила, журнал, индекс)")}>
+                  <span className="hidden items-center gap-1 lg:flex" id="footer-db" aria-label={t("Размер базы данных DiskWarden (диски, правила, журнал, индекс)")}>
+                    <DatabaseZap className="h-3 w-3" />
+                    {fmtBytes(state.stats.dbSizeBytes, 1)}
+                  </span>
+                </CustomTooltip>
               </>
             )}
             {/* версия — в крайнем правом углу статус-бара; слева — значок обновления, если оно доступно */}

@@ -12,17 +12,17 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Checkbox } from "@/components/ui/checkbox";
 import { cn } from "@/lib/utils";
-import { fetchJson, pickFolder } from "@/lib/client-api";
+import { fetchJson, fetchJsonOk, pickFolder } from "@/lib/client-api";
 import { TYPE_PRESETS } from "@/lib/presets";
 import { ruleRunToast } from "@/lib/toasts";
 import { CustomMultiSelect } from "../../custom-tooltip";
 import { CustomSelect, Segmented } from "../../custom-select";
 import { SchedulePicker } from "../../schedule-fields";
-import { Badge, ConfirmOverlay, Dialog, DiskPicker, EmptyState, FormField, LoadingRows, PageHeader, Spinner, SwitchRow, TRIGGER_META } from "../../ui-kit";
+import { Badge, ConfirmOverlay, Dialog, DiskIcon, DiskPicker, EmptyState, FormField, LoadingRows, PageHeader, Spinner, SwitchRow, TRIGGER_META } from "../../ui-kit";
 import { emptyDraft, kindLabel, loadView, RULE_KINDS, RuleDraft, VIEW_KEY } from "./helpers";
 import type { RulesView } from "./helpers";
 import { RuleCard, RuleListRow, RuleTable } from "./rule-cards";
-import type { CleanupRuleDTO, JunkCategoryDef, StateDTO, TriggerType } from "@/lib/types";
+import type { ArchiveRuleDTO, CleanupRuleDTO, JunkCategoryDef, StateDTO, TriggerType } from "@/lib/types";
 interface RulesSectionProps {
   state: StateDTO;
   refresh: () => Promise<void>;
@@ -46,13 +46,18 @@ export function RulesSection({ state, refresh, createDiskId, onConsumedCreate }:
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editing, setEditing] = useState<CleanupRuleDTO | null>(null);
   const [draft, setDraft] = useState<RuleDraft>(emptyDraft);
+  /** модалка выбора диска перед созданием правила (правило собирается в окне очистки) */
+  const [pickOpen, setPickOpen] = useState(false);
+  /** правила архивации этого диска для комбо «перед очисткой» */
+  const [archiveRules, setArchiveRules] = useState<ArchiveRuleDTO[]>([]);
+  /** быстрое создание архив-правила прямо из формы правила очистки */
+  const [quickArchive, setQuickArchive] = useState({ open: false, name: "", sourcePath: "", targetPath: "", fileTypes: "*" });
+  const [quickPicking, setQuickPicking] = useState<"" | "src" | "dst">("");
 
-  // «Создать правило» с карточки диска: открыть диалог сразу с этим диском
+  // «Создать правило» с карточки диска: диск известен — окно очистки сразу с ним
   useEffect(() => {
     if (createDiskId) {
-      setEditing(null);
-      setDraft({ ...emptyDraft, diskId: createDiskId });
-      setDialogOpen(true);
+      openCleanupFor(createDiskId);
       onConsumedCreate?.();
     }
   }, [createDiskId]);
@@ -67,6 +72,13 @@ export function RulesSection({ state, refresh, createDiskId, onConsumedCreate }:
     fetchJson<JunkCategoryDef[]>("/api/junk/categories").then((d) => d && setJunkDefs(d));
   }, []);
 
+  useEffect(() => {
+    if (!dialogOpen) return;
+    let alive = true;
+    fetchJson<ArchiveRuleDTO[]>("/api/archive-rules").then((d) => { if (alive && d) setArchiveRules(d); });
+    return () => { alive = false; };
+  }, [dialogOpen]);
+
   const loadRules = useCallback(async () => {
     const data = await fetchJson<CleanupRuleDTO[]>("/api/rules");
     if (data) setRules(data);
@@ -76,11 +88,22 @@ export function RulesSection({ state, refresh, createDiskId, onConsumedCreate }:
     loadRules();
   }, [loadRules]);
 
+  /** Окно очистки для выбранного диска: отдельное окно Windows (как «Анализ места»),
+      в веб-режиме — вкладка; правило пользователь собирает и сохраняет в нём. */
+  const openCleanupFor = (diskId: string) => {
+    const code = state.disks.find((d) => d.id === diskId)?.code ?? "";
+    void fetchJsonOk("/api/app/cleanup", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ diskCode: code }),
+    }).then((r) => {
+      if (r === null) window.open(`/cleanup.html?disk=${encodeURIComponent(code)}`, "_blank", "noopener,noreferrer");
+    });
+  };
+
   const openCreate = () => {
     setEditing(null);
-    const sys = state.disks.find((d) => d.isSystem) ?? state.disks[0];
-    setDraft({ ...emptyDraft, diskId: state.disks[0]?.id ?? "", diskIds: sys ? [sys.id] : [] });
-    setDialogOpen(true);
+    setPickOpen(true);
   };
 
   const openEdit = (r: CleanupRuleDTO) => {
@@ -104,6 +127,7 @@ export function RulesSection({ state, refresh, createDiskId, onConsumedCreate }:
       scheduleDays: r.scheduleDays ?? [],
       scheduleTime: r.scheduleTime ?? "",
       scheduleMode: (r.scheduleTime ?? "") !== "" ? "time" : "interval",
+      archiveRuleId: r.archiveRuleId ?? "",
     });
     setDialogOpen(true);
   };
@@ -143,6 +167,7 @@ export function RulesSection({ state, refresh, createDiskId, onConsumedCreate }:
         enabled: draft.enabled,
         scheduleDays: isTimed ? draft.scheduleDays : [],
         scheduleTime: isTimed ? draft.scheduleTime : "",
+        archiveRuleId: draft.archiveRuleId === "" ? null : draft.archiveRuleId,
       };
       const res = await fetchJson<{ ok?: boolean; error?: string }>(editing ? `/api/rules/${editing.id}` : "/api/rules", {
         method: editing ? "PUT" : "POST",
@@ -400,8 +425,8 @@ export function RulesSection({ state, refresh, createDiskId, onConsumedCreate }:
               <>
                 <FormField id="rule-path" label={t("Папка")} hint={t("Какая папка очищается. Для сетевых ресурсов используйте UNC-путь, например \\\\NAS-HOME\\Media\\Downloads")} hintId="rule-path-hint" htmlFor="rule-path-input">
                   <div className="flex items-center gap-2">
-                    <Input id="rule-path-input" value={draft.path} onChange={(e) => setDraft({ ...draft, path: e.target.value })} placeholder={t("\\\\NAS-HOME\\Media\\Downloads или C:\\Temp")} className="font-mono text-xs" />
-                    <Button id="rule-path-browse" variant="outline" size="icon" disabled={pickingPath} title={t("Выбрать папку в проводнике")} aria-label={t("Выбрать папку")} onClick={async () => { setPickingPath(true); try { const picked = await pickFolder(); if (picked) setDraft({ ...draft, path: picked }); } finally { setPickingPath(false); } }}>
+                    <Input id="rule-path-input" value={draft.path} onChange={(e) => setDraft({ ...draft, path: e.target.value.split(',').map((s) => s.trim()).filter(Boolean).join(',') })} placeholder={t("\\\\NAS-HOME\\Media\\Downloads или C:\\Temp,C:\\Logs")} className="font-mono text-xs" />
+                    <Button id="rule-path-browse" variant="outline" size="icon" disabled={pickingPath} aria-label={t("Выбрать папку")} onClick={async () => { setPickingPath(true); try { const picked = await pickFolder(); if (picked) setDraft({ ...draft, path: picked }); } catch { toast({ title: t("Не удалось открыть диалог выбора папки"), variant: "destructive" }); } finally { setPickingPath(false); } }}>
                       {pickingPath ? <Spinner className="h-4 w-4" /> : <FolderOpen className="h-4 w-4" />}
                     </Button>
                   </div>
@@ -455,6 +480,26 @@ export function RulesSection({ state, refresh, createDiskId, onConsumedCreate }:
                 {t("Правило будет запускаться только вручную — кнопкой «Запустить» в карточке.")}</div>
             )}
 
+            {/* архивация перед очисткой: комбинация правил (по просьбе пользователя) */}
+            <FormField id="rule-archive" label={t("Архивация перед очисткой")} hint={t("Перед удалением файлы сначала переносятся по выбранному правилу архивации. Список — правила этого диска.")} hintId="rule-archive-hint" htmlFor="rule-archive-select">
+              <div className="flex items-center gap-2">
+                <CustomSelect
+                  id="rule-archive-select"
+                  value={draft.archiveRuleId}
+                  onChange={(v) => setDraft({ ...draft, archiveRuleId: v })}
+                  options={[
+                    { value: "", label: t("(без архивации)") },
+                    ...archiveRules
+                      .filter((a) => (a.deviceKey ?? "").toUpperCase() === draft.diskId.toUpperCase() || a.sourcePath.toUpperCase().startsWith(`${draft.diskId.toUpperCase()}:\\`))
+                      .map((a) => ({ value: a.id, label: a.name })),
+                  ]}
+                />
+                <Button id="rule-archive-add" variant="outline" size="icon" onClick={() => setQuickArchive({ open: true, name: "", sourcePath: draft.diskId ? `${draft.diskId.toUpperCase()}:\\` : "", targetPath: "", fileTypes: "*" })}>
+                  <Plus className="h-4 w-4" />
+                </Button>
+              </div>
+            </FormField>
+
             <div className="space-y-3 pt-1" id="rule-flags">
               {draft.kind === "files" && (
                 <>
@@ -465,6 +510,111 @@ export function RulesSection({ state, refresh, createDiskId, onConsumedCreate }:
               <SwitchRow id="rule-enabled" mutedLabel label={t("Правило включено")} checked={draft.enabled} onChange={(v) => setDraft({ ...draft, enabled: v })} />
             </div>
           </div>
+        </div>
+      </Dialog>
+      {/* быстрое правило архивации: создать не выходя из формы очистки */}
+      <Dialog
+        open={quickArchive.open}
+        onOpenChange={(o) => setQuickArchive((q) => ({ ...q, open: o }))}
+        id="rule-quick-archive-dialog"
+        testId="rule-quick-archive-dialog"
+        closeId="btn-rule-quick-archive-close"
+        title={t("Новое правило архивации")}
+        description={t("Правило создаётся для этого диска; остальные настройки — во вкладке «Архивация».")}
+        size="lg"
+        footer={
+          <div className="flex justify-end gap-2">
+            <Button id="btn-rule-quick-archive-cancel" variant="outline" onClick={() => setQuickArchive((q) => ({ ...q, open: false }))}>{t("Отмена")}</Button>
+            <Button
+              id="btn-rule-quick-archive-save"
+              onClick={async () => {
+                if (!quickArchive.name.trim() || !quickArchive.sourcePath.trim() || !quickArchive.targetPath.trim()) {
+                  toast({ title: t("Заполните имя, источник и назначение") });
+                  return;
+                }
+                const res = await fetchJson<{ ok?: boolean; id?: string; error?: string }>("/api/archive-rules", {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({
+                    name: quickArchive.name.trim(),
+                    sourcePath: quickArchive.sourcePath.trim(),
+                    targetPath: quickArchive.targetPath.trim(),
+                    fileTypes: quickArchive.fileTypes.trim() || "*",
+                    deviceKey: draft.diskId,
+                    enabled: true,
+                  }),
+                });
+                if (!res?.ok || !res.id) {
+                  toast({ title: res?.error ?? t("Ошибка создания правила архивации") });
+                  return;
+                }
+                const id = res.id;
+                setArchiveRules((prev) => [...prev, {
+                  id,
+                  name: quickArchive.name.trim(),
+                  sourcePath: quickArchive.sourcePath,
+                  targetPath: quickArchive.targetPath,
+                  fileTypes: quickArchive.fileTypes || "*",
+                  deviceKey: draft.diskId,
+                  enabled: true,
+                } as ArchiveRuleDTO]);
+                setDraft((d) => ({ ...d, archiveRuleId: id }));
+                setQuickArchive((q) => ({ ...q, open: false }));
+                toast({ title: t("Правило архивации создано") });
+              }}
+            >
+              {t("Создать")}
+            </Button>
+          </div>
+        }
+      >
+        <div className="space-y-3">
+          <FormField id="quick-archive-name" label={t("Название")} htmlFor="rule-archive-name">
+            <Input id="rule-archive-name" value={quickArchive.name} onChange={(e) => setQuickArchive((q) => ({ ...q, name: e.target.value }))} />
+          </FormField>
+          <FormField id="quick-archive-source" label={t("Откуда архивировать")} htmlFor="rule-archive-src">
+            <div className="flex gap-2">
+              <Input id="rule-archive-src" value={quickArchive.sourcePath} onChange={(e) => setQuickArchive((q) => ({ ...q, sourcePath: e.target.value }))} />
+              <Button id="rule-archive-src-browse" variant="outline" size="icon" disabled={quickPicking !== ""} onClick={async () => { setQuickPicking("src"); try { const p = await pickFolder(); if (p) setQuickArchive((q) => ({ ...q, sourcePath: p })); } catch { toast({ title: t("Не удалось открыть диалог выбора папки"), variant: "destructive" }); } finally { setQuickPicking(""); } }}><FolderOpen className="h-4 w-4" /></Button>
+            </div>
+          </FormField>
+          <FormField id="quick-archive-target" label={t("Куда архивировать")} htmlFor="rule-archive-dst">
+            <div className="flex gap-2">
+              <Input id="rule-archive-dst" value={quickArchive.targetPath} onChange={(e) => setQuickArchive((q) => ({ ...q, targetPath: e.target.value }))} />
+              <Button id="rule-archive-dst-browse" variant="outline" size="icon" disabled={quickPicking !== ""} onClick={async () => { setQuickPicking("dst"); try { const p = await pickFolder(); if (p) setQuickArchive((q) => ({ ...q, targetPath: p })); } catch { toast({ title: t("Не удалось открыть диалог выбора папки"), variant: "destructive" }); } finally { setQuickPicking(""); } }}><FolderOpen className="h-4 w-4" /></Button>
+            </div>
+          </FormField>
+          <FormField id="quick-archive-types" label={t("Типы файлов")} hint={t("Например: *.docx, *.xlsx или * — все файлы")} hintId="quick-archive-types-hint" htmlFor="rule-archive-types-input">
+            <Input id="rule-archive-types-input" value={quickArchive.fileTypes} onChange={(e) => setQuickArchive((q) => ({ ...q, fileTypes: e.target.value }))} />
+          </FormField>
+        </div>
+      </Dialog>
+
+      {/* выбор диска перед созданием правила: сначала модалка, затем открывается
+          окно очистки с выбранным диском — правило собирается и сохраняется там */}
+      <Dialog
+        open={pickOpen}
+        onOpenChange={setPickOpen}
+        id="rule-pick-disk"
+        title={t("Выберите диск для правила")}
+        description={t("Окно очистки откроется с выбранным диском")}
+        size="sm"
+        bodyClassName="p-2"
+      >
+        <div className="flex flex-col gap-1.5">
+          {state.disks.map((d) => (
+            <button
+              key={d.id}
+              type="button"
+              id={`rule-pick-${d.id}`}
+              className="flex items-center gap-2.5 rounded-lg border border-transparent px-2.5 py-1.5 text-left transition-colors hover:border-success/50 hover:bg-success/10"
+              onClick={() => { setPickOpen(false); openCleanupFor(d.id); }}
+            >
+              <DiskIcon kind={d.kind} className="h-4 w-4 shrink-0 text-info" />
+              <span className="min-w-0 flex-1 truncate text-sm">{d.name || d.code}</span>
+              <span className="shrink-0 text-xs text-muted-foreground">{d.code}</span>
+            </button>
+          ))}
         </div>
       </Dialog>
     </div>

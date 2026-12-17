@@ -33,6 +33,21 @@ pub struct SpaceScan {
     pub scanned_at: i64,
     /// скан остановлен кнопкой «Отменить» — результат частичный
     pub cancelled: bool,
+    /// суммарные размеры по типам файлов (расширениям) — для сегментированной
+    /// полосы занятости; отсортированы по размеру, не больше 32 записей
+    pub ext_stats: Vec<ExtStat>,
+}
+
+/// Размер и число файлов одного расширения (нижний регистр, без точки).
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtStat {
+    /// расширение без точки («dll»); пустая строка — файлы без расширения
+    pub ext: String,
+    /// суммарный размер, байт
+    pub bytes: i64,
+    /// число файлов
+    pub files: i64,
 }
 
 /// Живой прогресс анализа тома (прогресс-бар с процентами и кнопка «Отменить»).
@@ -55,6 +70,34 @@ pub struct SpaceProgress {
 
 static SPACE_PROGRESS: Mutex<Option<std::collections::HashMap<String, SpaceProgress>>> = Mutex::new(None); // ключ: target тома
 static SPACE_CANCEL: Mutex<Option<std::collections::HashMap<String, std::sync::Arc<AtomicBool>>>> = Mutex::new(None);
+/// Отмена, запрошенная ДО того, как анализ тома зарегистрировал свой флаг (target → момент запроса):
+/// scan_space снимает запись в самом начале, иначе «Отменить» терялся бы.
+static SPACE_CANCEL_EARLY: Mutex<Option<std::collections::HashMap<String, std::time::Instant>>> = Mutex::new(None);
+
+/// Частичный срез идущего анализа: окно открывается сразу и показывает структуру,
+/// а размеры появляются в дереве вживую, по мере обхода (ключ — target тома).
+#[derive(Clone)]
+pub struct SpacePartial {
+    pub dirs: Vec<DirStat>,
+    pub files: i64,
+    pub bytes: i64,
+}
+static SPACE_PARTIAL: Mutex<Option<std::collections::HashMap<String, SpacePartial>>> = Mutex::new(None);
+
+/// Снимок частичных размеров для /api/space/browse; None — анализ не идёт и кэша нет.
+pub fn space_partial_get(target: &str) -> Option<SpacePartial> {
+    SPACE_PARTIAL
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(target).cloned())
+}
+
+fn space_partial_clear(target: &str) {
+    if let Some(m) = SPACE_PARTIAL.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+        m.remove(target);
+    }
+}
 
 /// Прогресс анализа по target тома; None — анализ не идёт.
 pub fn space_progress_get(target: &str) -> Option<SpaceProgress> {
@@ -68,15 +111,30 @@ pub fn space_progress_get(target: &str) -> Option<SpaceProgress> {
 
 /// Попросить текущий анализ тома остановиться (кнопка «Отменить»).
 pub fn space_cancel(target: &str) {
-    let m = SPACE_CANCEL.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(f) = m.as_ref().and_then(|m| m.get(target)) {
-        f.store(true, Ordering::Relaxed);
+    let registered = {
+        let m = SPACE_CANCEL.lock().unwrap_or_else(|p| p.into_inner());
+        match m.as_ref().and_then(|m| m.get(target)) {
+            Some(f) => {
+                f.store(true, Ordering::Relaxed);
+                true
+            }
+            None => false,
+        }
+    };
+    if !registered {
+        // анализ ещё не успел зарегистрировать свой флаг — запомним просьбу, он снимет её в начале
+        SPACE_CANCEL_EARLY
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_or_insert_with(std::collections::HashMap::new)
+            .insert(target.to_string(), std::time::Instant::now());
     }
 }
 
 fn space_progress_clear(target: &str) {
     SPACE_PROGRESS.lock().unwrap_or_else(|p| p.into_inner()).as_mut().map(|m| m.remove(target));
     SPACE_CANCEL.lock().unwrap_or_else(|p| p.into_inner()).as_mut().map(|m| m.remove(target));
+    SPACE_CANCEL_EARLY.lock().unwrap_or_else(|p| p.into_inner()).as_mut().map(|m| m.remove(target));
 }
 
 /// Полный обход тома: агрегирует размер и число файлов по каждой папке
@@ -87,10 +145,21 @@ pub fn scan_space(disk: &RealDisk) -> SpaceScan {
     let t0 = std::time::Instant::now();
     let root = PathBuf::from(&disk.target);
     let mut agg: std::collections::HashMap<String, (i64, i64)> = std::collections::HashMap::new();
+    let mut exts: std::collections::HashMap<String, (i64, i64)> = std::collections::HashMap::new();
     let mut files = 0i64;
     let mut scanned_bytes = 0i64;
     let used = (disk.total_bytes - disk.free_bytes).max(1);
     let cancel = std::sync::Arc::new(AtomicBool::new(false));
+    // «Отменить» могли нажать раньше, чем обход зарегистрировал свой флаг, — уважаем эту просьбу
+    // (свежую: старше 10 с записи не считаем, чтобы не отменять следующий скан)
+    {
+        let mut early = SPACE_CANCEL_EARLY.lock().unwrap_or_else(|p| p.into_inner());
+        let fresh = early
+            .as_mut()
+            .and_then(|s| s.remove(&disk.target))
+            .map_or(false, |at| at.elapsed() < std::time::Duration::from_secs(10));
+        cancel.store(fresh, Ordering::Relaxed);
+    }
     {
         let mut m = SPACE_CANCEL.lock().unwrap_or_else(|p| p.into_inner());
         m.get_or_insert_with(std::collections::HashMap::new).insert(disk.target.clone(), cancel.clone());
@@ -110,13 +179,19 @@ pub fn scan_space(disk: &RealDisk) -> SpaceScan {
             false
         }
     };
-    let mut cancelled = false;
+    // отмена, пришедшая до регистрации флага (ранний «Отменить»): обход даже не начинается;
+    // отмена, пришедшая после того как обход завершился сам, готовый результат не помечает
+    let mut cancelled = cancel.load(Ordering::Relaxed);
     let mut last_tick = std::time::Instant::now();
+    let mut last_partial = std::time::Instant::now();
     for e in WalkDir::new(&root)
         .into_iter()
         .filter_entry(|e| !skip_name(e))
         .filter_map(|e| e.ok())
     {
+        if cancelled {
+            break;
+        }
         if !e.file_type().is_file() {
             continue;
         }
@@ -124,6 +199,19 @@ pub fn scan_space(disk: &RealDisk) -> SpaceScan {
         let sz = md.len() as i64;
         files += 1;
         scanned_bytes += sz;
+        // типы файлов для сегментированной полосы занятости (#space-usage-bar)
+        {
+            let name = e.file_name().to_string_lossy().to_lowercase();
+            // расширение без точки; пустая строка — файлы без расширения;
+            // хвост «.tar.gz» учитывается по последнему расширению («gz»)
+            let ext = match name.rsplit_once('.') {
+                Some((_, x)) if !x.is_empty() && x.len() <= 16 && x.chars().all(|c| c.is_ascii_alphanumeric()) => x.to_string(),
+                _ => String::new(),
+            };
+            let ee = exts.entry(ext).or_insert((0, 0));
+            ee.0 += sz;
+            ee.1 += 1;
+        }
         // начисляем размер папке самого файла и всем предкам вплоть до корня тома
         let mut cur = e.path().to_path_buf();
         loop {
@@ -156,6 +244,22 @@ pub fn scan_space(disk: &RealDisk) -> SpaceScan {
                 // по байтам относительно занятого объёма; пока не готово — не выше 99
                 p.percent = (scanned_bytes as f64 * 100.0 / used as f64).min(99.0);
             }
+            drop(m);
+            // раз в секунду отдаём накопленные размеры в «живое» дерево (/browse читает их,
+            // пока полный результат ещё не готов) — пользователь видит, как растут цифры
+            if last_partial.elapsed().as_millis() >= 1000 {
+                last_partial = std::time::Instant::now();
+                let mut dirs: Vec<DirStat> = agg
+                    .iter()
+                    .map(|(p, (s, f))| DirStat { p: p.clone(), s: *s, f: *f })
+                    .collect();
+                dirs.sort_by(|a, b| a.p.cmp(&b.p));
+                SPACE_PARTIAL
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get_or_insert_with(std::collections::HashMap::new)
+                    .insert(disk.target.clone(), SpacePartial { dirs, files, bytes: scanned_bytes });
+            }
         }
     }
     {
@@ -170,11 +274,20 @@ pub fn scan_space(disk: &RealDisk) -> SpaceScan {
         }
     }
     space_progress_clear(&disk.target);
+    space_partial_clear(&disk.target);
     let mut dirs: Vec<DirStat> = agg
         .into_iter()
         .map(|(p, (s, f))| DirStat { p, s, f })
         .collect();
     dirs.sort_by(|a, b| a.p.cmp(&b.p));
+    // типы файлов: крупные сверху, не больше 32 записей — остальное фронтенд
+    // сложит в «Прочее»
+    let mut ext_stats: Vec<ExtStat> = exts
+        .into_iter()
+        .map(|(ext, (bytes, files))| ExtStat { ext, bytes, files })
+        .collect();
+    ext_stats.sort_by(|a, b| b.bytes.cmp(&a.bytes).then(a.ext.cmp(&b.ext)));
+    ext_stats.truncate(32);
     SpaceScan {
         disk_id: disk.id.clone(),
         target: disk.target.clone(),
@@ -185,6 +298,7 @@ pub fn scan_space(disk: &RealDisk) -> SpaceScan {
         duration_ms: t0.elapsed().as_millis() as i64,
         scanned_at: now_ms(),
         cancelled,
+        ext_stats,
     }
 }
 /// Непосредственные дети папки из кэша анализа (только папки; файлы отдаёт list).
@@ -315,6 +429,7 @@ mod tests {
             duration_ms: 5,
             scanned_at: 0,
             cancelled: false,
+            ext_stats: Vec::new(),
         };
         let kids = space_children(&scan, r"C:\");
         assert_eq!(kids.len(), 2);
@@ -396,6 +511,20 @@ mod tests {
         }
         // прогресс и флаг отмены очищены в любом случае
         assert!(space_progress_get(&target).is_none());
+    }
+
+    #[test]
+    fn early_cancel_is_honoured_by_next_scan() {
+        // «Отменить» нажали до регистрации флага скана — просьба не теряется
+        let dir = crate::db::testkit::tmp_dir("space-early-cancel");
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.to_str().unwrap().to_string();
+        let disk = crate::db::testkit::fake_disk("early-cancel-disk", "Q:", &target, "local");
+        space_cancel(&disk.target);
+        let scan = scan_space(&disk);
+        assert!(scan.cancelled);
+        assert_eq!(scan.files, 0);
+        space_progress_clear(&disk.target);
     }
 
     #[test]

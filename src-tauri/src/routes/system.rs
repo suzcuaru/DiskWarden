@@ -21,7 +21,7 @@ pub(crate) async fn api_settings_get(State(st): State<SharedState>, Extension(ac
 
 pub(crate) async fn api_settings_put(State(st): State<SharedState>, body: Option<Json<Value>>) -> Response {
     let Json(body) = body.unwrap_or(Json(json!({})));
-    let mut conn = st.db.0.lock().unwrap_or_else(|p| p.into_inner());
+    let conn = st.db.0.lock().unwrap_or_else(|p| p.into_inner());
     let b = |k: &str| body.get(k).and_then(|v| v.as_bool());
     let n = |k: &str| body.get(k).and_then(|v| v.as_f64());
     // Настройка autostart хранится здесь; саму задачу планировщика создаёт
@@ -38,6 +38,12 @@ pub(crate) async fn api_settings_put(State(st): State<SharedState>, body: Option
     if let Some(v) = b("notifyFreeSpace") { db::set_setting(&conn, "notifyFreeSpace", &v.to_string()); }
     if let Some(v) = n("logRetentionDays") { db::set_setting(&conn, "logRetentionDays", &v.round().clamp(1.0, 365.0).to_string()); }
     if let Some(v) = n("historyIntervalMin") { db::set_setting(&conn, "historyIntervalMin", &v.round().clamp(2.0, 60.0).to_string()); }
+    // пороги занятости для шкалы интерфейса (жёлтый/красный) и состав дисков панели трея
+    if let Some(v) = n("usageWarnPercent") { db::set_setting(&conn, "usageWarnPercent", &(v.round().clamp(5.0, 95.0) as i64).to_string()); }
+    if let Some(v) = n("usageCritPercent") { db::set_setting(&conn, "usageCritPercent", &(v.round().clamp(6.0, 100.0) as i64).to_string()); }
+    if let Some(v) = body.get("trayDisksMode").and_then(|x| x.as_str()) {
+        db::set_setting(&conn, "trayDisksMode", if v == "issues" { "issues" } else { "all" });
+    }
     // обновления и обслуживание базы
     if let Some(v) = b("autoUpdateCheck") { db::set_setting(&conn, "autoUpdateCheck", &v.to_string()); }
     if let Some(v) = b("backupAuto") { db::set_setting(&conn, "backupAuto", &v.to_string()); }
@@ -57,9 +63,25 @@ pub(crate) async fn api_settings_put(State(st): State<SharedState>, body: Option
     if let Some(v) = n("dbCompactMb") { db::set_setting(&conn, "dbCompactMb", &(v.round().clamp(10.0, 1_000_000.0) as i64).to_string()); }
     // периоды опроса метрик: сохраняем и сразу применяем к фоновым потокам
     if let Some(v) = n("pollActivitySec") {
-        let v = v.round().clamp(5.0, 120.0) as u64;
+        let v = v.round().clamp(1.0, 120.0) as u64;
         db::set_setting(&conn, "pollActivitySec", &v.to_string());
         crate::activity::set_interval(v);
+    }
+    // фоновая служба: сбор данных при закрытом приложении и экономные интервалы
+    if let Some(v) = b("serviceBackground") {
+        db::set_setting(&conn, "serviceBackground", &v.to_string());
+        crate::presence::set_background(v);
+        // тип запуска (авто/по требованию) меняет сама служба — у неё есть права
+        let _ = crate::svcctl::set_start_type(v);
+    }
+    if let Some(v) = n("serviceIdleActivitySec") {
+        let v = v.round().clamp(5.0, 900.0) as u64;
+        db::set_setting(&conn, "serviceIdleActivitySec", &v.to_string());
+        crate::activity::set_idle_interval(v);
+    }
+    if let Some(v) = n("serviceIdleHistoryMin") {
+        let v = v.round().clamp(5.0, 180.0);
+        db::set_setting(&conn, "serviceIdleHistoryMin", &v.to_string());
     }
     if let Some(v) = n("pollTempSec") {
         let v = v.round().clamp(5.0, 600.0) as u64;
@@ -83,6 +105,13 @@ pub(crate) async fn api_settings_put(State(st): State<SharedState>, body: Option
     if let Some(v) = b("lanAccess") { db::set_setting(&conn, "lanAccess", &v.to_string()); }
     if let Some(v) = n("webPort") { db::set_setting(&conn, "webPort", &v.round().clamp(1024.0, 65535.0).to_string()); }
     if let Some(v) = b("apiEnabled") { db::set_setting(&conn, "apiEnabled", &v.to_string()); }
+    // сервер DWM: приложению достаточно адреса — связь держит служба
+    if let Some(v) = body.get("dwmServer").and_then(|v| v.as_str()) {
+        let v = v.trim();
+        db::set_setting(&conn, "dwmServer", v);
+        db::set_setting(&conn, "dwmStatus", if v.is_empty() { "not_configured" } else { "connecting" });
+    }
+    if let Some(v) = n("dwmPort") { db::set_setting(&conn, "dwmPort", &v.round().clamp(1.0, 65535.0).to_string()); }
     if let Some(v) = body.get("webPassword").and_then(|v| v.as_str()) {
         // смена пароля завершает все открытые сеансы
         st.sessions.clear();
@@ -218,7 +247,7 @@ pub(crate) async fn api_app_open(State(st): State<SharedState>, body: Option<Jso
         return (StatusCode::NO_CONTENT).into_response();
     }
     #[cfg(not(feature = "gui"))]
-    let _ = (section, disk);
+    let _ = (st, section, disk);
     err("приложение недоступно", StatusCode::SERVICE_UNAVAILABLE)
 }
 /// Управление главным окном из шапки (она же строка заголовка):
@@ -258,6 +287,8 @@ pub(crate) async fn api_app_exit(State(st): State<SharedState>) -> Response {
         app.exit(0);
         return (StatusCode::NO_CONTENT).into_response();
     }
+    #[cfg(not(feature = "gui"))]
+    let _ = st;
     err("приложение недоступно", StatusCode::SERVICE_UNAVAILABLE)
 }
 
@@ -273,6 +304,19 @@ pub(crate) async fn api_tray_hide(State(st): State<SharedState>, body: Option<Js
     let _ = (st, body);
     (StatusCode::NO_CONTENT).into_response()
 }
+/// Состояние службы Windows «Служба DiskWarden» (вкладка настроек «Служба»).
+pub(crate) async fn api_service_status() -> Response {
+    Json(crate::svcctl::status()).into_response()
+}
+
+/// Перезапустить службу. Служба не может перезапустить сама себя: отвечаем 202
+/// и запускаем процесс-помощник `--restart-service` — он остановит службу
+/// и поднимет её снова.
+pub(crate) async fn api_service_restart() -> Response {
+    let ok = crate::svcctl::spawn_restart_helper();
+    (StatusCode::ACCEPTED, Json(json!({ "ok": ok }))).into_response()
+}
+
 pub(crate) async fn api_root() -> Response {
     Json(json!({ "message": "Hello, world!" })).into_response()
 }

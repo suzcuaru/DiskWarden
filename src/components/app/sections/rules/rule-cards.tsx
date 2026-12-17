@@ -24,7 +24,7 @@ export function RuleCard({ rule, running, onRun, onEdit, onDelete, onToggle, jun
       title={<span className="truncate">{rule.name}</span>}
       subtitle={
         rule.kind === "files" ? (
-          <span className="truncate font-mono" title={rule.path}>{rule.path}</span>
+          <span className="truncate font-mono">{rule.path}</span>
         ) : (
           <span className="truncate">
             {kindLabel(rule.kind)} · {rule.diskIds.length === 0 ? t("Все локальные диски") : rule.diskIds.map((id) => diskLabel(id, disks)).join(", ")}
@@ -96,7 +96,7 @@ function LastRunCell({ rule, withResult }: { rule: CleanupRuleDTO; withResult?: 
   return (
     <span
       className="inline-flex flex-col leading-tight"
-      title={rule.lastRunResult ? `${t("Последний запуск:")} ${rule.lastRunResult}` : undefined}
+     
     >
       <span className="tabular-nums">{fmtDateTime(rule.lastRunAt)}</span>
       <span className="text-[10px] text-muted-foreground/70">
@@ -132,7 +132,7 @@ export function RuleListRow({ rule, running, onRun, onEdit, onDelete, onToggle, 
       <Switch id={`rule-switch-${rule.id}`} checked={rule.enabled} onCheckedChange={onToggle} aria-label={t("Включено: {v1}", { v1: (rule.name) })} />
       <div className="min-w-0">
         <div className="truncate text-sm font-semibold leading-tight">{rule.name}</div>
-        <div className="truncate text-[11px] text-muted-foreground" title={ruleTarget(rule, disks)}>{ruleTarget(rule, disks)}</div>
+        <div className="truncate text-[11px] text-muted-foreground">{ruleTarget(rule, disks)}</div>
       </div>
       <span className="hidden min-w-0 sm:block" data-testid="trigger-chip">
         <Badge variant="neutral" icon={trigger.icon}>{triggerValue}</Badge>
@@ -201,7 +201,7 @@ export function RuleTable({ rules, disks, runningId, onRun, onEdit, onDelete, on
                   </td>
                   <td className="max-w-64 px-3 py-2">
                     <div className="truncate text-xs font-semibold">{r.name}</div>
-                    <div className="truncate text-[11px] text-muted-foreground" title={ruleTarget(r, disks)}>{ruleTarget(r, disks)}</div>
+                    <div className="truncate text-[11px] text-muted-foreground">{ruleTarget(r, disks)}</div>
                   </td>
                   <td className="px-3 py-2">
                     <Badge variant="neutral" icon={trg.icon}>{trg.value}</Badge>

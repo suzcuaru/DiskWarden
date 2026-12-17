@@ -23,6 +23,12 @@ export interface ActivityPoint {
   u?: number;
 }
 
+/** Точка температуры из сэмплера активности (мс, °C) — плотные данные за последние сутки. */
+export interface TempPoint {
+  t: number;
+  v: number;
+}
+
 export interface DiskDTO {
   id: string;
   code: string;
@@ -40,6 +46,8 @@ export interface DiskDTO {
   usagePercent: number;
   smartSupported: boolean;
   health: Health;
+  /** Показатель, из-за которого статус «Внимание/Критично»: имя SMART-атрибута, «Температура», «Занятость». */
+  healthCause?: string | null;
   isSystem: boolean;
   temperatureC: number | null; // °C, null если недоступна (сетевые тома)
   latencyMs: number;
@@ -97,6 +105,12 @@ export interface SettingsDTO {
   pollTempSec: number;
   /** период опроса /api/state (занятость, место), с */
   pollStateSec: number;
+  /** служба продолжает собирать данные, пока приложение закрыто */
+  serviceBackground: boolean;
+  /** период замеров активности при закрытом приложении (щадящий режим), с */
+  serviceIdleActivitySec: number;
+  /** период записи занятости при закрытом приложении (щадящий режим), мин */
+  serviceIdleHistoryMin: number;
   /** определять съёмные носители (флешки, внешние USB) */
   detectRemovable: boolean;
   watchNetworkChanges: boolean;
@@ -114,6 +128,12 @@ export interface SettingsDTO {
   trayItemExit: boolean;
   /** что показывать при наведении на значок трея */
   trayHoverInfo: "status" | "disks" | "none";
+  /** какие диски показывать в панели трея: все или только проблемные + системный */
+  trayDisksMode: "all" | "issues";
+  /** порог занятости «внимание» (жёлтый), % */
+  usageWarnPercent: number;
+  /** порог занятости «тревога» (красный), % */
+  usageCritPercent: number;
   /** "system" или код языка (ru, en, код пользовательского словаря) */
   language: string;
   /** интерфейс доступен из локальной сети */
@@ -126,8 +146,15 @@ export interface SettingsDTO {
   apiEnabled: boolean;
   /** пустой, если нет полного доступа */
   apiKey: string;
+  /** адрес сервера DWM (IP или host[:port]) */
+  dwmServer: string;
+  dwmPort: number;
+  /** not_configured | connecting | connected | error: … */
+  dwmStatus: string;
   /** проверять обновления автоматически (раз в час) */
   autoUpdateCheck: boolean;
+  /* запускать с правами админа (SMART, все диски) */
+  runAsAdmin: boolean;
   /** резервные копии базы по расписанию */
   backupAuto: boolean;
   backupFreq: "daily" | "weekly";
@@ -143,6 +170,17 @@ export interface SettingsDTO {
   dbCompactAuto: boolean;
   /** порог автоматического сжатия, МБ */
   dbCompactMb: number;
+}
+
+/** Состояние службы DiskWarden (Windows Service Control Manager). */
+export interface ServiceStatus {
+  installed: boolean;
+  running: boolean;
+  /** stopped | startPending | stopPending | running | paused | unknown */
+  state: string;
+  /** auto | manual | disabled | unknown */
+  startType: string;
+  exitCode: number;
 }
 
 export interface MaintenanceDTO {
@@ -200,6 +238,8 @@ export interface CleanupRuleDTO {
   /** ["*"] — все локальные диски */
   diskIds: string[];
   junkCategories: string[];
+  /** архив-правило, выполняемое перед очисткой */
+  archiveRuleId?: string | null;
   /** дни недели 0=Пн..6=Вс (пусто — каждый день) */
   scheduleDays: number[];
   /** «ЧЧ:ММ» — раз в день в это время; null — интервальный режим */
@@ -339,4 +379,69 @@ export interface IndexSearchDTO {
   total: number;
   truncated: boolean;
   results: IndexedFileDTO[];
+}
+
+// ───────────── OCR-индексация и полнотекстовый поиск (SPEC-OCR-INDEX §8.1) ─────────────
+
+/** Источник индексации (GET /api/index/sources). id — строковый, времена — epoch ms. */
+export interface IndexSourceDTO {
+  id: string;
+  kind: "disk" | "folder";
+  path: string;
+  enabled: boolean;
+  auto: boolean;
+  status: "idle" | "scanning" | "unavailable";
+  error: string | null;
+  createdAt: number;
+  lastScanAt: number | null;
+  files: number;
+  pending: number;
+  done: number;
+  failed: number;
+  ocrPending: number;
+}
+
+/** Прогресс задачи индексации (GET /api/index/job?id=). */
+export interface IndexJobDTO {
+  ok: boolean;
+  done: boolean;
+  phase: "scan" | "extract";
+  filesDone: number;
+  filesTotal: number;
+  currentPath: string | null;
+  errors: number;
+  summary?: { filesIndexed: number; durationSec: number } | null;
+}
+
+/** Глобальное состояние индекса (GET /api/index/status). */
+export interface IndexStatusDTO {
+  scanning: boolean;
+  totals: { files: number; pending: number; done: number; failed: number; ocrPending: number };
+}
+
+/** Совпадение полнотекстового поиска; snippet содержит маркеры <mark>…</mark>. */
+export interface IndexHitDTO {
+  fileId: string;
+  name: string;
+  path: string;
+  ext: string;
+  sizeBytes: number;
+  modifiedAt: number;
+  snippet: string;
+  score: number;
+  kind: "text";
+}
+
+/** Ответ полнотекстового поиска (GET /api/index/full-search). */
+export interface IndexFullSearchDTO {
+  total: number;
+  results: IndexHitDTO[];
+}
+
+/** OCR-пак (GET /api/index/ocr-pack). */
+export interface OcrPackDTO {
+  installed: boolean;
+  version: string | null;
+  path: string | null;
+  missing: string[];
 }

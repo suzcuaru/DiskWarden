@@ -9,7 +9,7 @@
 //    сервер отклоняет повторные nonce (анти-replay) и устаревшие метки времени.
 #![allow(dead_code)]
 
-use ed25519_dalek::{Signer, Verifier};
+use ed25519_dalek::Verifier;
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -300,6 +300,7 @@ pub fn list_monitors(conn: &Connection) -> Vec<MonitorKey> {
 mod tests {
     use super::*;
     use axum::http::{HeaderMap, HeaderValue};
+    use ed25519_dalek::Signer;
     use rusqlite::Connection;
 
     fn mem_conn() -> Connection {

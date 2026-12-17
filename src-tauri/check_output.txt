@@ -1,0 +1,41 @@
+﻿cargo :    Compiling diskwarden v2.7.3 (C:\Users\Suzuc\Documents\vs_code\DiskWarden\src-tauri)
+строка:1 знак:1
++ cargo check 2>&1 | Out-File -Encoding utf8 check_output.txt
++ ~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (   Compiling di...rden\src-tauri):String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+error: failed to run custom build command for `diskwarden v2.7.3 (C:\Users\Suzuc\Documents\vs_code\DiskWarden\src-tauri
+)`
+
+Caused by:
+  process didn't exit successfully: `C:\Users\Suzuc\Documents\vs_code\DiskWarden\src-tauri\target\debug\build\diskwarde
+n/58125af7c9551f6e\out\build_script_build` (exit code: 101)
+  --- stdout
+  cargo:rerun-if-changed=C:\Users\Suzuc\Documents\vs_code\DiskWarden\src-tauri\../src/locales/languages.json
+  cargo:rerun-if-env-changed=TAURI_CONFIG
+  cargo:rustc-check-cfg=cfg(desktop)
+  cargo:rustc-cfg=desktop
+  cargo:rustc-check-cfg=cfg(mobile)
+  cargo:rerun-if-changed=C:\Users\Suzuc\Documents\vs_code\DiskWarden\src-tauri\tauri.conf.json
+  cargo:rustc-env=TAURI_ANDROID_PACKAGE_NAME_APP_NAME=desktop
+  cargo:rustc-env=TAURI_ANDROID_PACKAGE_NAME_PREFIX=app_diskwarden
+  cargo:rustc-check-cfg=cfg(dev)
+  cargo:rustc-cfg=dev
+  cargo:PERMISSION_FILES_PATH=C:\Users\Suzuc\Documents\vs_code\DiskWarden\src-tauri\target\debug\build\diskwarden/c7601
+136510c47da\out\app-manifest\__app__-permission-files
+  cargo:rerun-if-changed=C:\Users\Suzuc\Documents\vs_code\DiskWarden\src-tauri\capabilities
+  cargo:rerun-if-env-changed=REMOVE_UNUSED_COMMANDS
+  cargo:rustc-env=TAURI_ENV_TARGET_TRIPLE=x86_64-pc-windows-gnu
+  cargo:rerun-if-changed=..\out
+  package.metadata does not exist
+  cargo:rustc-link-arg-bins=C:\Users\Suzuc\Documents\vs_code\DiskWarden\src-tauri\target\debug\build\diskwarden/c760113
+6510c47da\out\libresource.a
+
+  --- stderr
+  Final verdict: crate has binaries: true
+
+  thread 'main' (17556) panicked at build.rs:156:35:
+  build error: ╨Я╤А╨╛╤Ж╨╡╤Б╤Б ╨╜╨╡ ╨╝╨╛╨╢╨╡╤В ╨┐╨╛╨╗╤Г╤З╨╕╤В╤М ╨┤╨╛╤Б╤В╤Г╨┐ ╨║ ╤Д╨░╨╣╨╗╤Г, ╤В╨░╨║ ╨║╨░╨║ ╤Н╤В╨╛╤В ╤Д╨░╨
+╣╨╗ ╨╖╨░╨╜╤П╤В ╨┤╤А╤Г╨│╨╕╨╝ ╨┐╤А╨╛╤Ж╨╡╤Б╤Б╨╛╨╝. (os error 32)
+  note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace

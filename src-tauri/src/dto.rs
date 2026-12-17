@@ -45,6 +45,7 @@ pub struct DiskDTO {
     pub usagePercent: f64,
     pub smartSupported: bool,
     pub health: String,
+    pub healthCause: Option<String>,
     pub isSystem: bool,
     pub temperatureC: Option<i64>,
     pub latencyMs: f64,
@@ -83,6 +84,12 @@ pub struct SettingsDTO {
     pub historyIntervalMin: i64,
     /// период сэмплирования скорости дисков, с
     pub pollActivitySec: i64,
+    /// служба собирает данные и при закрытом приложении (фоновый режим)
+    pub serviceBackground: bool,
+    /// период сэмплирования скорости дисков без открытого приложения (экономный режим), с
+    pub serviceIdleActivitySec: i64,
+    /// период замеров занятости/SMART без открытого приложения (экономный режим), мин
+    pub serviceIdleHistoryMin: i64,
     /// период обновления SMART/температуры (TTL кэша), с
     pub pollTempSec: i64,
     /// период опроса /api/state интерфейсом (занятость, место), с
@@ -101,6 +108,12 @@ pub struct SettingsDTO {
     pub trayItemSettings: bool,
     pub trayItemExit: bool,
     pub trayHoverInfo: String,
+    /// какие диски показывать в панели трея: "all" или только "issues" (проблемные + системный)
+    pub trayDisksMode: String,
+    /// порог занятости «внимание» (жёлтый), % — шкала отображения интерфейса
+    pub usageWarnPercent: i64,
+    /// порог занятости «тревога» (красный), %
+    pub usageCritPercent: i64,
     /// "system" или код языка (ru, en или код пользовательского файла)
     pub language: String,
     /// интерфейс доступен из локальной сети
@@ -115,8 +128,16 @@ pub struct SettingsDTO {
     pub apiEnabled: bool,
     /// ключ API (пустой, если у запроса нет полного доступа)
     pub apiKey: String,
+    /// адрес (IP или host[:port]) сервера DWM — задаётся в настройках приложения
+    pub dwm_server: String,
+    /// порт сервера DWM (если не указан в адресе)
+    pub dwm_port: i64,
+    /// состояние связи службы с сервером DWM: not_configured/connecting/connected/error
+    pub dwm_status: String,
     /// проверять обновления автоматически (раз в час)
     pub auto_update_check: bool,
+    /// запускать клиент с правами администратора (для SMART на всех дисках)
+    pub run_as_admin: bool,
     /// резервные копии базы по расписанию
     pub backup_auto: bool,
     /// "daily" | "weekly"
@@ -193,6 +214,9 @@ pub struct CleanupRuleDTO {
     /// категории мусора для kind = "junk" (пусто — безопасный набор)
     #[serde(default)]
     pub junkCategories: Vec<String>,
+    /// архив-правило, выполняемое перед очисткой (по просьбе пользователя)
+    #[serde(default)]
+    pub archiveRuleId: Option<String>,
 }
 
 fn default_rule_kind() -> String {
@@ -321,6 +345,97 @@ pub struct IndexSearchDTO {
     pub results: Vec<IndexedFileDTO>,
 }
 
+// ── Ф1 контент-индексации (спека docs/SPEC-OCR-INDEX.md §8.1 — контракт фиксирован) ──
+
+/// Источник индексации + счётчики по его файлам (GET /api/index/sources).
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexSourceDTO {
+    pub id: String,
+    pub kind: String, // "disk" | "folder"
+    pub path: String,
+    pub enabled: bool,
+    pub auto: bool,
+    pub status: String, // "idle" | "scanning" | "unavailable"
+    pub error: Option<String>,
+    pub created_at: i64,
+    pub last_scan_at: Option<i64>,
+    pub files: i64,
+    pub pending: i64,
+    pub done: i64,
+    pub failed: i64,
+    pub ocr_pending: i64,
+}
+
+/// Итог завершённого скана (GET /api/index/job?id=, поле summary).
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexJobSummaryDTO {
+    pub files_indexed: i64,
+    pub duration_sec: f64,
+}
+
+/// Прогресс job'а скана (GET /api/index/job?id=) — контракт 8.1.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexJobDTO {
+    pub ok: bool,
+    pub done: bool,
+    pub phase: String, // "scan" | "extract"
+    pub files_done: i64,
+    pub files_total: i64,
+    pub current_path: String,
+    pub errors: i64,
+    pub summary: Option<IndexJobSummaryDTO>,
+}
+
+/// Один результат полнотекстового поиска (GET /api/index/full-search).
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexFullSearchResultDTO {
+    pub file_id: String,
+    pub name: String,
+    pub path: String,
+    pub ext: String,
+    pub size_bytes: i64,
+    pub modified_at: i64,
+    /// фрагмент с маркерами <mark>…</mark> (фронт рендерит как элементы)
+    pub snippet: String,
+    pub score: f64,
+    pub kind: String, // "text" (OCR — Ф2)
+}
+
+/// Ответ GET /api/index/full-search — контракт 8.1.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FullSearchDTO {
+    pub total: i64,
+    pub results: Vec<IndexFullSearchResultDTO>,
+}
+
+/// OCR-пак (Ф2, спека §1/§6/§8): статус надстройки + sidecar llama-server.
+/// Базовые поля 8.1 (installed/version/path/missing) не меняются, расширение минимально.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OcrPackDTO {
+    pub installed: bool,
+    pub version: Option<String>,
+    pub path: Option<String>,
+    pub missing: Vec<String>,
+    /// предупреждение для карточки пака: RAM при инференсе ~0.9 ГБ (§6)
+    pub ram_warning_gb: f64,
+    /// sidecar llama-server сейчас работает
+    pub running: bool,
+    /// фактический порт sidecar на 127.0.0.1 (None — не запущен)
+    pub port: Option<u16>,
+    /// "ok" | "missing" (пак неполный) | "not-installed"
+    pub status: String,
+    /// человеческое пояснение статуса: чего не хватает
+    pub message: Option<String>,
+    /// тумблер OCR: пак участвует в сканах и в автозапуске sidecar
+    pub enabled: bool,
+}
+
 // ── внутреннее представление реального диска (живое перечисление) ──
 // Serialize/Deserialize нужны для передачи сетевых томов от клиента службе:
 // служба (LocalSystem) не видит net use из пользовательской сессии.
@@ -342,6 +457,10 @@ pub struct RealDisk {
     pub temperature_c: Option<i64>,
     pub smart_supported: bool,
     pub health: String,
+    /// Из-за чего статус «Внимание/Критично»: имя SMART-атрибута, «Температура», «Занятость».
+    /// serde(default): старый клиент может прислать JSON без поля по IPC.
+    #[serde(default)]
+    pub health_cause: Option<String>,
     pub latency_ms: f64,
     pub drive_life: Option<DriveLifeDTO>,
 }

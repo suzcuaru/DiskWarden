@@ -11,7 +11,7 @@ import { cn } from "@/lib/utils";
 import { fmtBytes, fmtTime } from "@/lib/format";
 import { fetchJson } from "@/lib/client-api";
 import { CustomSelect, Segmented } from "../custom-select";
-import { HourHeatmapGrid, type HeatCell } from "./heatmap";
+import { MonthHeatmapGrid, type MonthCell } from "./heatmap";
 import { CAT_META, ConfirmOverlay, DataTable, EmptyState, PageHeader, Panel, Spinner, Th } from "../ui-kit";
 import type { SelectOption } from "../custom-select";
 import type { LogDTO, StateDTO } from "@/lib/types";
@@ -227,35 +227,61 @@ export function LogsSection({ state, refresh }: LogsSectionProps) {
     return () => clearInterval(t);
   }, [load]);
 
-  // карта событий строится из уже загруженного журнала — без новых запросов
-  const heatDays = range === "today" ? 1 : range === "week" ? 7 : 14;
-  const eventCells = useMemo(() => {
+  // месячная карта событий: отдельный запрос на 30 дней — не зависит от фильтров списка
+  const [heatLogs, setHeatLogs] = useState<LogDTO[] | null>(null);
+  const loadHeat = useCallback(async () => {
+    const from = String(Date.now() - 29 * 86400000);
+    const data = await fetchJson<{ logs: LogDTO[] }>(`/api/logs?from=${from}&limit=500`);
+    if (data) setHeatLogs(data.logs);
+  }, []);
+
+  useEffect(() => {
+    loadHeat();
+    const t = setInterval(loadHeat, 15000);
+    return () => clearInterval(t);
+  }, [loadHeat]);
+
+  const month = useMemo(() => {
     const nowMs = Date.now();
     const today = new Date();
     today.setHours(0, 0, 0, 0);
-    const start = today.getTime() - (heatDays - 1) * 86400000;
-    const buckets = Array.from({ length: heatDays }, () => Array.from({ length: 24 }, () => ({ n: 0, error: 0, warning: 0, success: 0, info: 0 })));
-    for (const log of logs ?? []) {
-      if (log.createdAt < start || log.createdAt > nowMs) continue;
+    const start0 = today.getTime() - 29 * 86400000; // первый из 30 дней (сегодня — последний)
+    const buckets = new Map<number, { n: number; error: number; warning: number; success: number; info: number }>();
+    for (const log of heatLogs ?? []) {
+      if (log.createdAt < start0 || log.createdAt > nowMs) continue;
       const d = new Date(log.createdAt);
       const dayStart = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
-      const day = Math.floor((dayStart - start) / 86400000);
-      if (day < 0 || day >= heatDays) continue;
-      const b = buckets[day][d.getHours()];
+      const b = buckets.get(dayStart) ?? { n: 0, error: 0, warning: 0, success: 0, info: 0 };
       b.n += 1;
       if (log.severity in b) (b as unknown as Record<string, number>)[log.severity] += 1;
+      buckets.set(dayStart, b);
     }
-    const max = Math.max(1, ...buckets.flat().map((b) => b.n));
-    return buckets.flatMap((row, di) => row.map((b, hi) => {
-      const tone: HeatCell["tone"] = b.error > 0 ? "danger" : b.warning > 0 ? "warning" : b.success > 0 ? "success" : b.n > 0 ? "info" : "muted";
-      const labelDate = new Date(start + di * 86400000 + hi * 3600000);
-      const when = `${labelDate.toLocaleDateString(numberLocale)}, ${String(hi).padStart(2, "0")}:00`;
-      const label = b.n === 0
+    const max = Math.max(1, ...[...buckets.values()].map((b) => b.n));
+    // сетка выравнивается по понедельнику, как карта контрибуций GitHub
+    const dow = (new Date(start0).getDay() + 6) % 7;
+    const gridStart = start0 - dow * 86400000;
+    const weeks = Math.ceil((30 + dow) / 7);
+    const cells: (MonthCell | null)[] = [];
+    const monthLabels: (string | null)[] = Array.from({ length: weeks }, () => null);
+    let lastMonth = -1;
+    for (let i = 0; i < weeks * 7; i++) {
+      const dayMs = gridStart + i * 86400000;
+      const d = new Date(dayMs);
+      if (dayMs >= start0 && d.getMonth() !== lastMonth) {
+        monthLabels[Math.floor(i / 7)] = d.toLocaleDateString(numberLocale, { month: "short" });
+        lastMonth = d.getMonth();
+      }
+      if (dayMs < start0 || dayMs > today.getTime()) { cells.push(null); continue; }
+      const b = buckets.get(dayMs);
+      const tone: MonthCell["tone"] = !b || b.n === 0 ? "muted" : b.error > 0 ? "danger" : b.warning > 0 ? "warning" : b.success > 0 ? "success" : "info";
+      const when = d.toLocaleDateString(numberLocale);
+      const label = !b || b.n === 0
         ? `${when} — ${t("Нет данных")}`
         : `${when} — ${t("событий:")} ${b.n}` + (b.error ? ` · ${t("Ошибка")}: ${b.error}` : "") + (b.warning ? ` · ${t("Внимание")}: ${b.warning}` : "");
-      return { day: di, hour: hi, label, tone, intensity: b.n / max };
-    }));
-  }, [logs, heatDays, numberLocale]);
+      cells.push({ day: when, label, tone, intensity: b ? b.n / max : 0 });
+    }
+    return { cells, weeks, monthLabels };
+  }, [heatLogs, numberLocale]);
 
   const clearLogs = async () => {
     setClearing(true);
@@ -342,16 +368,16 @@ export function LogsSection({ state, refresh }: LogsSectionProps) {
         </span>
       </div>
 
-      {/* карта активности: тот же журнал, сжатый по часам и дням */}
+      {/* карта событий: последний месяц по дням, тон — самый серьёзный уровень за день */}
       <Panel
         id="logs-heatmap"
         title={t("Карта событий")}
         hintId="hint-logs-heatmap"
-        hint={t("События выбранного периода по часам и дням. Цвет — самый серьёзный уровень за час, яркость — количество записей.")}
+        hint={t("События за последние 30 дней по дням. Цвет — самый серьёзный уровень за день, яркость — количество записей.")}
         icon={<CalendarDays className="h-4 w-4 text-info" />}
         bodyClassName="space-y-2"
       >
-        <HourHeatmapGrid id="logs-heatmap-grid" cells={eventCells} days={heatDays} />
+        <MonthHeatmapGrid id="logs-heatmap-grid" cells={month.cells} weeks={month.weeks} monthLabels={month.monthLabels} />
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-muted-foreground">
           <span className="inline-flex items-center gap-1"><span className="h-2 w-2 rounded-[2px] bg-info" />{t("Сведения")}</span>
           <span className="inline-flex items-center gap-1"><span className="h-2 w-2 rounded-[2px] bg-success" />{t("Норма")}</span>
@@ -403,11 +429,11 @@ export function LogsSection({ state, refresh }: LogsSectionProps) {
                       <td
                         className="whitespace-nowrap px-3 py-2 pl-4 font-mono text-[11px] text-muted-foreground tabular-nums"
                         style={{ boxShadow: `inset 3px 0 0 ${SEV_STRIPE[log.severity] ?? "var(--muted)"}` }}
-                        title={log.severity}
+                       
                       >
                         {fmtTime(log.createdAt)}
                       </td>
-                      <td className="truncate px-2 py-2 text-xs text-muted-foreground" title={CAT_META[log.category]?.label ?? log.category}>
+                      <td className="truncate px-2 py-2 text-xs text-muted-foreground">
                         {CAT_META[log.category]?.label ?? log.category}
                       </td>
                       <td className="w-full max-w-0 px-3 py-2 text-xs">

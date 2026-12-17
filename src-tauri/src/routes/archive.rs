@@ -31,7 +31,7 @@ pub(crate) async fn api_archive_post(State(st): State<SharedState>, body: Option
     let (Some(name), Some(src), Some(dst)) = (t("name"), t("sourcePath"), t("targetPath")) else {
         return bad("Укажите название, источник и приёмник");
     };
-    let mut conn = st.db.0.lock().unwrap_or_else(|p| p.into_inner());
+    let conn = st.db.0.lock().unwrap_or_else(|p| p.into_inner());
     let id = db::new_id();
     // расписание: дни недели (0=Пн..6=Вс) и время «ЧЧ:ММ» (пусто — интервальный режим)
     let arch_days: Vec<i64> = body
@@ -74,7 +74,7 @@ pub(crate) async fn api_archive_post(State(st): State<SharedState>, body: Option
 
 pub(crate) async fn api_archive_put(State(st): State<SharedState>, Path(id): Path<String>, body: Option<Json<Value>>) -> Response {
     let Json(body) = body.unwrap_or(Json(json!({})));
-    let mut conn = st.db.0.lock().unwrap_or_else(|p| p.into_inner());
+    let conn = st.db.0.lock().unwrap_or_else(|p| p.into_inner());
     let exists: bool = conn.query_row("SELECT 1 FROM ArchiveRule WHERE id=?1", [&id], |_| Ok(true)).unwrap_or(false);
     if !exists {
         return not_found("Правило архивации не найдено");
@@ -128,7 +128,7 @@ pub(crate) async fn api_archive_put(State(st): State<SharedState>, Path(id): Pat
 }
 
 pub(crate) async fn api_archive_delete(State(st): State<SharedState>, Path(id): Path<String>) -> Response {
-    let mut conn = st.db.0.lock().unwrap_or_else(|p| p.into_inner());
+    let conn = st.db.0.lock().unwrap_or_else(|p| p.into_inner());
     let name: Option<String> = conn.query_row("SELECT name FROM ArchiveRule WHERE id=?1", [&id], |r| r.get(0)).ok();
     let Some(name) = name else {
         return not_found("Правило архивации не найдено");

@@ -1,101 +1,82 @@
 "use client";
-
+// История занятого места: одна ось (ГБ/ТБ с круглыми делениями), время — от первой
+// точки периода до «сейчас», маркер последнего замера. Ось, сетка и подсказка —
+// общие с графиками вкладки диска (sections/disk/charts), чтобы всё выглядело одинаково.
 import { t, numberLocale } from "@/lib/i18n";
-
 import { useId } from "react";
-import { Area, AreaChart, CartesianGrid, Line, ResponsiveContainer, Tooltip as RTooltip, XAxis, YAxis } from "recharts";
+import { Area, AreaChart, ReferenceDot, ResponsiveContainer, Tooltip as RTooltip, XAxis, YAxis } from "recharts";
+import { AXIS_CLASS, AXIS_TICK, byteAxis, Grid, stamp, tipContent, useXFormat } from "./sections/disk/charts";
 import type { HistoryPoint } from "@/lib/types";
 
-export function HistoryChart({ points, range, height = 260 }: { points: HistoryPoint[]; range: "day" | "week" | "month"; height?: number }) {
-  const gradId = useId().replace(/[:]/g, "");
+type Range = "day" | "week" | "month";
+const RANGE_MS: Record<Range, number> = { day: 86_400_000, week: 7 * 86_400_000, month: 30 * 86_400_000 };
+const GIB = 1024 ** 3;
 
-  const hasTemp = points.some((p) => p.tempC != null);
-  const data = points.map((p) => ({
-    t: p.t,
-    v: p.used / 1024 ** 3,
-    c: p.tempC ?? null,
-  }));
-
-  const fmtX = (t: number) =>
-    range === "day"
-      ? new Date(t).toLocaleTimeString(numberLocale, { hour: "2-digit", minute: "2-digit" })
-      : new Date(t).toLocaleDateString(numberLocale, { day: "2-digit", month: "2-digit" });
-
-  const fmtY = (gb: number) => {
-    if (gb >= 1024) {
-      const tb = gb / 1024;
-      return t("{v1} ТБ", { v1: (tb.toFixed(tb >= 100 ? 1 : 2)) });
-    }
-    return gb >= 10 ? t("{v1} ГБ", { v1: (Math.round(gb)) }) : t("{v1} ГБ", { v1: (gb.toFixed(1)) });
-  };
-
+export function HistoryChart({ points, range, height = 260 }: { points: HistoryPoint[]; range: Range; height?: number }) {
+  const gradId = useId().replace(/[^a-zA-Z0-9]/g, "");
+  // окно времени: от первой точки периода до «сейчас» — правый край неподвижен,
+  // новые точки дорисовываются справа, а не растягивают весь график
+  const now = Date.now();
+  const visible = points.filter((p) => p.t >= now - RANGE_MS[range]);
+  const start = visible.length ? Math.max(visible[0].t, now - RANGE_MS[range]) : now - RANGE_MS[range];
+  const [lo, hi] = visible.length
+    ? [Math.min(...visible.map((p) => p.used)), Math.max(...visible.map((p) => p.used))]
+    : [0, 1024 ** 3];
+  const axis = byteAxis(lo, hi);
+  const last = visible[visible.length - 1];
+  const data = visible.map((p) => ({ t: p.t, used: p.used, tempC: p.tempC ?? null }));
+  const fmtBytes = (b: number) => (b >= GIB ? axis.fmt(b) : `${Math.round(b / 1024 ** 2).toLocaleString(numberLocale)} ${t("МБ")}`);
+  const Tip = tipContent<(typeof data)[number]>((p) => stamp(p.t), (p) => [
+    { color: "var(--chart-1)", label: t("Занято:"), value: fmtBytes(p.used) },
+    ...(p.tempC != null ? [{ color: "var(--warning)", label: t("Температура:"), value: `${p.tempC} °C` }] : []),
+  ]);
   return (
     <div className="w-full" data-testid="history-chart" style={{ height }}>
       {/* debounce + стабильный гуттер скролла контейнера предотвращают «дёрганье» вкладки при перерисовке */}
       <ResponsiveContainer width="100%" height="100%" debounce={200}>
-        <AreaChart data={data} margin={{ top: 8, right: hasTemp ? 8 : 8, bottom: 0, left: 4 }}>
+        <AreaChart data={data} margin={{ top: 12, right: 16, bottom: 0, left: 4 }}>
           <defs>
             <linearGradient id={`hist-${gradId}`} x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stopColor="var(--chart-1)" stopOpacity={0.4} />
-              <stop offset="100%" stopColor="var(--chart-1)" stopOpacity={0.02} />
+              <stop offset="0%" stopColor="var(--chart-1)" stopOpacity={0.42} />
+              <stop offset="100%" stopColor="var(--chart-1)" stopOpacity={0.03} />
             </linearGradient>
           </defs>
-          <CartesianGrid strokeDasharray="3 3" stroke="currentColor" className="text-border" vertical={false} />
+          <Grid />
           <XAxis
             dataKey="t"
             type="number"
             scale="time"
-            domain={["dataMin", "dataMax"]}
-            tickFormatter={fmtX}
-            tick={{ fontSize: 11, fill: "currentColor" }}
-            className="text-muted-foreground"
+            domain={[start, now]}
+            tickFormatter={useXFormat(range)}
+            tick={AXIS_TICK}
+            className={AXIS_CLASS}
             tickLine={false}
             axisLine={false}
-            minTickGap={40}
+            minTickGap={48}
           />
           <YAxis
-            yAxisId="gb"
-            tickFormatter={fmtY}
-            tick={{ fontSize: 11, fill: "currentColor" }}
-            className="text-muted-foreground"
+            domain={[axis.lo, axis.hi]}
+            ticks={axis.ticks}
+            tickFormatter={axis.fmt}
+            tick={AXIS_TICK}
+            className={AXIS_CLASS}
             tickLine={false}
             axisLine={false}
-            width={56}
-            domain={["auto", "auto"]}
+            width={64}
           />
-          {hasTemp && (
-            <YAxis
-              yAxisId="temp"
-              orientation="right"
-              tickFormatter={(c: number) => `${c}°`}
-              tick={{ fontSize: 11, fill: "currentColor" }}
-              className="text-muted-foreground"
-              tickLine={false}
-              axisLine={false}
-              width={34}
-              domain={[0, 90]}
-            />
-          )}
-          <RTooltip
-            cursor={{ stroke: "var(--chart-1)", strokeOpacity: 0.3 }}
-            content={({ active, payload }) => {
-              if (!active || !payload?.length) return null;
-              const p = payload[0].payload as { t: number; v: number; c: number | null };
-              return (
-                <div className="rounded-lg border border-border bg-popover px-3 py-2 text-xs shadow-xl">
-                  <div className="font-medium">{fmtX(p.t)}  · {new Date(p.t).toLocaleDateString(numberLocale, { day: "2-digit", month: "2-digit" })}</div>
-                  <div className="mt-1 text-muted-foreground">{t("Занято:")}{" "}<span className="font-semibold text-foreground">{fmtY(p.v)}</span></div>
-                  {p.c != null && (
-                    <div className="text-muted-foreground">{t("Температура:")}{" "}<span className="font-semibold text-warning">{p.c} °C</span></div>
-                  )}
-                </div>
-              );
-            }}
+          <RTooltip cursor={{ stroke: "var(--chart-1)", strokeOpacity: 0.3 }} content={<Tip />} />
+          <Area
+            type="monotone"
+            dataKey="used"
+            stroke="var(--chart-1)"
+            strokeWidth={2}
+            fill={`url(#hist-${gradId})`}
+            dot={false}
+            activeDot={{ r: 4, fill: "var(--chart-1)", stroke: "var(--background)", strokeWidth: 2 }}
+            isAnimationActive={false}
           />
-          <Area yAxisId="gb" type="monotone" dataKey="v" stroke="var(--chart-1)" strokeWidth={2} fill={`url(#hist-${gradId})`} dot={false} activeDot={{ r: 4, fill: "var(--chart-1)" }} isAnimationActive={false} />
-          {hasTemp && (
-            <Line yAxisId="temp" type="monotone" dataKey="c" stroke="var(--warning)" strokeWidth={1.6} dot={false} connectNulls isAnimationActive={false} />
-          )}
+          {/* последний замер — точкой: видно, где заканчивается ряд */}
+          {last && <ReferenceDot x={last.t} y={last.used} r={4} fill="var(--chart-1)" stroke="var(--background)" strokeWidth={2} isFront />}
         </AreaChart>
       </ResponsiveContainer>
     </div>

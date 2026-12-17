@@ -79,6 +79,7 @@ pub(crate) fn main_headless() {
             nonces: Default::default(),
             port: Default::default(),
         });
+        crate::dwm::spawn(state.clone());
         match routes::serve(state).await {
             Ok(port) => {
                 let url = format!("http://127.0.0.1:{port}/");
@@ -112,8 +113,16 @@ pub(crate) fn main_headless() {
     }
 }
 
-/// Папка интерфейса для службы: служба статикой не занимается (клиент
-/// раздаёт свою), поэтому пустой путь — только чтобы заполнить AppState.
+/// Папка интерфейса для службы: установленная `ui/` рядом с exe (её отдаёт
+/// встроенный сервер при включённом доступе из локальной сети).
 pub fn ui_dir_for_service() -> std::path::PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let ui = dir.join("ui");
+            if ui.is_dir() {
+                return ui;
+            }
+        }
+    }
     std::path::PathBuf::new()
 }

@@ -10,7 +10,7 @@ edition = "2021"
 # с веб-интерфейсом и фоновый движок (служба/сервер без GUI, Linux и пр.).
 [features]
 default = ["gui"]
-gui = ["dep:tauri", "dep:tauri-plugin-autostart", "dep:tauri-plugin-single-instance", "dep:tauri-plugin-notification", "dep:rfd"]
+gui = ["dep:tauri", "dep:tauri-plugin-single-instance", "dep:tauri-plugin-notification", "dep:rfd"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -19,7 +19,6 @@ serde = { version = "1", features = ["derive"] }
 
 [dependencies]
 tauri = { version = "2", features = ["tray-icon", "image-png"], optional = true }
-tauri-plugin-autostart = { version = "2", optional = true }
 tauri-plugin-single-instance = { version = "2", optional = true }
 tauri-plugin-notification = { version = "2", optional = true }
 
@@ -39,6 +38,8 @@ walkdir = "2"
 rfd = { version = "0.15", optional = true }
 sha2 = "0.10"
 zip = "0.6"
+# OCR (Ф2): HTTP к sidecar llama-server — только http://127.0.0.1, поэтому без TLS-стека
+ureq = { version = "2", default-features = false }
 ed25519-dalek = "2"
 rand_core = { version = "0.6", features = ["getrandom"] }
 

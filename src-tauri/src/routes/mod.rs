@@ -22,23 +22,28 @@ mod system;
 use archive::{api_archive_delete, api_archive_get, api_archive_post, api_archive_preview, api_archive_put, api_archive_run, api_dup_delete, api_dup_ignore, api_dup_ignored, api_dup_scan, api_dup_unignore};
 use auth::{api_access, api_access_apikey, api_admin_reset, api_auth_login, api_auth_logout, is_authenticated, is_public_read};
 use cleanup::{api_cleanup_progress, api_cleanup_quick, api_cleanup_run, api_cleanup_scan, api_junk_categories, api_rule_delete, api_rule_put, api_rule_run, api_rules_get, api_rules_post};
-use disks::{api_disk_activity, api_disk_analytics, api_disk_details, api_state};
+use disks::{api_disk_activity, api_disk_analytics, api_disk_details, api_disk_temps, api_state};
 use dto::settings_dto;
 pub use dto::settings_dto as settings_dto_pub;
 
 pub(crate) use dto::db_size_bytes;
 use index::{api_index_get, api_index_put, api_index_reveal, api_index_scan, api_index_search};
+use index::{
+    api_idx_full_search, api_idx_job, api_idx_ocr_pack, api_idx_ocr_pack_install, api_idx_ocr_pack_remove,
+    api_idx_rescan, api_idx_sources_delete, api_idx_sources_get, api_idx_sources_patch, api_idx_sources_post,
+    api_idx_status, api_idx_stop,
+};
 use logs::{api_logs_delete, api_logs_export, api_logs_get};
 use maint::{api_maintenance_backup, api_maintenance_backup_delete, api_maintenance_backup_restore, api_maintenance_compact, api_maintenance_get, api_maintenance_summarize};
 use mon::{api_monitor_approve, api_monitor_delete, api_monitors, api_v1_disk, api_v1_disks, api_v1_logs, api_v1_overview, api_v1_pair, api_v1_ping};
-use space::{api_space_cancel, api_space_compress, api_space_delete, api_space_list, api_space_move, api_space_open, api_space_progress, api_space_scan};
+use space::{api_space_browse, api_space_cancel, api_space_compress, api_space_delete, api_space_list, api_space_move, api_space_open, api_space_progress, api_space_scan};
 use system::{api_app_exit, api_service_restart, api_service_status, api_app_open, api_app_window, api_locales, api_locale_dict, api_open_url, api_pick_folder, api_root, api_settings_get, api_settings_put, api_tray_hide, api_update_check, api_update_install, api_update_status};
 
 use crate::db::Db;
 use axum::extract::{ConnectInfo, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post, put};
+use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use serde_json::json;
 use std::path::PathBuf;
@@ -239,6 +244,7 @@ fn api_routes() -> Router<SharedState> {
         .route("/state", get(api_state))
         .route("/disks/{id}", get(api_disk_details))
         .route("/disks/{id}/activity", get(api_disk_activity))
+        .route("/disks/{id}/temps", get(api_disk_temps))
         .route("/disks/{id}/analytics", get(api_disk_analytics))
         .route("/settings", get(api_settings_get).put(api_settings_put))
         .route("/service/status", get(api_service_status))
@@ -260,14 +266,26 @@ fn api_routes() -> Router<SharedState> {
         .route("/duplicates/ignored", get(api_dup_ignored))
         .route("/duplicates/ignore", post(api_dup_ignore))
         .route("/duplicates/unignore", post(api_dup_unignore))
-        .route("/index", get(api_index_get))
-        .route("/index/search", get(api_index_search))
+        .route("/index", get(api_index_get)) // DEPRECATED (legacy)
+        .route("/index/search", get(api_index_search)) // DEPRECATED (legacy)
         .route("/index/reveal", post(api_index_reveal))
+        // Ф1 контент-индексации (спека §8, контракт 8.1)
+        .route("/index/sources", get(api_idx_sources_get).post(api_idx_sources_post))
+        .route("/index/sources/{id}", patch(api_idx_sources_patch).delete(api_idx_sources_delete))
+        .route("/index/sources/{id}/rescan", post(api_idx_rescan))
+        .route("/index/job", get(api_idx_job))
+        .route("/index/stop", post(api_idx_stop))
+        .route("/index/status", get(api_idx_status))
+        .route("/index/full-search", get(api_idx_full_search))
+        .route("/index/ocr-pack", get(api_idx_ocr_pack))
+        .route("/index/ocr-pack/install", post(api_idx_ocr_pack_install))
+        .route("/index/ocr-pack/remove", post(api_idx_ocr_pack_remove))
         .route("/pick-folder", post(api_pick_folder))
         .route("/open-url", post(api_open_url))
         .route("/update/check", get(api_update_check))
         .route("/update/install", post(api_update_install))
         .route("/update/status", get(api_update_status))
+        .route("/space/browse", post(api_space_browse))
         .route("/space/scan", post(api_space_scan))
         .route("/space/progress", get(api_space_progress))
         .route("/space/cancel", post(api_space_cancel))
@@ -361,8 +379,8 @@ mod tests {
     }
 
     #[test]
-    fn version_is_272() {
-        assert_eq!(VERSION, "2.7.2");
+    fn version_is_current() {
+        assert_eq!(VERSION, "2.7.3");
     }
 
     #[tokio::test]

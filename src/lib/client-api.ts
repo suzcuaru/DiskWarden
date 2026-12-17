@@ -1,14 +1,25 @@
 "use client";
 
 // Безопасный fetch: не роняет страницу при обрыве соединения / hot-reload
-/** Нативный диалог выбора папки на машине с ядром; null — пользователь закрыл окно. */
+/** Нативный диалог выбора папки на машине с ядром; null — пользователь закрыл окно.
+    Обрыв связи с ядром/недоступный endpoint бросает исключение: «кнопка молча
+    не работает» недопустима — вызывающий код показывает тост. */
 export async function pickFolder(): Promise<string | null> {
-  const r = await fetchJson<{ path: string | null }>("/api/pick-folder", {
+  const r = await fetchJsonStrict<{ path: string | null }>("/api/pick-folder", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: "{}",
   });
   return r?.path ?? null;
+}
+
+/** Строгий fetch: ошибка сети или ответ не 2xx — исключение (для действий,
+    где «молча не сработало» недопустимо). */
+export async function fetchJsonStrict<T = unknown>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, init);
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const text = await res.text();
+  return (text ? JSON.parse(text) : {}) as T;
 }
 
 /** Открыть внешнюю ссылку в браузере по умолчанию (ядро разрешает только GitHub проекта). */

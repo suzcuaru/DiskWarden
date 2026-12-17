@@ -1,7 +1,7 @@
 "use client";
 
-// Секция «Настройки»: пять подразделов (общие, сеть, мониторинг, данные,
-// о программе), изменения сохраняются сразу.
+// Секция «Настройки»: шесть подразделов (общие, сеть, мониторинг, данные,
+// служба, о программе), изменения сохраняются сразу.
 
 import { useI18n, t } from "@/lib/i18n";
 
@@ -18,8 +18,9 @@ import { fetchJson, fetchJsonOk, openUrl } from "@/lib/client-api";
 import { ConfirmOverlay } from "../../ui-kit";
 import { PathChip, Section } from "./bits";
 import type { UpdState } from "./bits";
-import { MonitorsPanel } from "./monitors-panel";
+import { cn } from "@/lib/utils";
 import { BackupPanel } from "./backup-panel";
+import { ServicePanel } from "./service-panel";
 import type { SettingsDTO, StateDTO } from "@/lib/types";
 interface SettingsSectionProps {
   state: StateDTO;
@@ -27,7 +28,7 @@ interface SettingsSectionProps {
 }
 
 /** Подразделы настроек: переключатель в шапке вкладки. */
-type SettingsView = "general" | "network" | "monitoring" | "data" | "about";
+type SettingsView = "general" | "network" | "monitoring" | "data" | "service" | "about";
 const GH_REPO_URL = "https://github.com/suzcuaru/DiskWarden";
 const SPONSOR_URL = "https://github.com/sponsors/suzcuaru";
 export function SettingsSection({ state, refresh }: SettingsSectionProps) {
@@ -158,6 +159,7 @@ export function SettingsSection({ state, refresh }: SettingsSectionProps) {
               { value: "network", label: t("Сеть и доступ") },
               { value: "monitoring", label: t("Мониторинг") },
               { value: "data", label: t("Данные") },
+              { value: "service", label: t("Служба") },
               { value: "about", label: t("О программе") },
             ]}
           />
@@ -218,6 +220,17 @@ export function SettingsSection({ state, refresh }: SettingsSectionProps) {
               checked={s.notifyFreeSpace}
               busy={savingKey === "notifyFreeSpace"}
               onChange={(v) => patch("notifyFreeSpace", { notifyFreeSpace: v })}
+            />
+          </Section>
+
+          <Section id="settings-general-admin" title={t("Права администратора")}>
+            <SettingSwitch
+              id="setting-run-as-admin"
+              label={t("Запуск от имени администратора")}
+              hint={t("При включении программа запрашивает права админа при старте. Выключение позволит запускать программу без UAC запроса, но будут видны только локальные диски")}
+              checked={s.runAsAdmin}
+              busy={savingKey === "run_as_admin"}
+              onChange={(v) => patch("runAsAdmin", { runAsAdmin: v })}
             />
           </Section>
 
@@ -431,7 +444,7 @@ export function SettingsSection({ state, refresh }: SettingsSectionProps) {
                 <Input
                   id="setting-poll-activity"
                   type="number"
-                  min={5}
+                  min={1}
                   max={120}
                   value={s.pollActivitySec}
                   onChange={(e) => setLocal({ ...s, pollActivitySec: Number(e.target.value) })}
@@ -484,8 +497,105 @@ export function SettingsSection({ state, refresh }: SettingsSectionProps) {
             </div>
           </Section>
 
-          <Section id="settings-monitoring-monitors" title={t("Мониторы")}>
-            <MonitorsPanel />
+          <Section id="settings-monitoring-thresholds" title={t("Пороги занятости")}>
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                {t("Жёлтый — «внимание»")}{" "}{" "}<InfoHint id="hint-setting-usage-warn" content={t("Занятость выше порога считается «вниманием»: жёлтые бейджи, бары и кольца. Дефолт 70 %.")} />
+              </div>
+              <div className="flex items-center gap-2">
+                {savingKey === "usageWarnPercent" && <Spinner className="h-3 w-3" />}
+                <Input
+                  id="setting-usage-warn"
+                  type="number"
+                  min={5}
+                  max={95}
+                  value={s.usageWarnPercent}
+                  onChange={(e) => setLocal({ ...s, usageWarnPercent: Number(e.target.value) })}
+                  onBlur={() => patch("usageWarnPercent", { usageWarnPercent: s.usageWarnPercent })}
+                  className="h-8 w-20 text-xs"
+                  aria-label={t("Порог занятости «внимание», проценты")}
+                />
+                <span className="w-8 text-[11px] text-muted-foreground">{t("%")}</span>
+              </div>
+            </div>
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                {t("Красный — «тревога»")}{" "}{" "}<InfoHint id="hint-setting-usage-crit" content={t("Занятость от этого порога считается «тревогой»: красные бейджи, бары и кольца. Должен быть выше жёлтого. Дефолт 85 %.")} />
+              </div>
+              <div className="flex items-center gap-2">
+                {savingKey === "usageCritPercent" && <Spinner className="h-3 w-3" />}
+                <Input
+                  id="setting-usage-crit"
+                  type="number"
+                  min={6}
+                  max={100}
+                  value={s.usageCritPercent}
+                  onChange={(e) => setLocal({ ...s, usageCritPercent: Number(e.target.value) })}
+                  onBlur={() => patch("usageCritPercent", { usageCritPercent: s.usageCritPercent })}
+                  className="h-8 w-20 text-xs"
+                  aria-label={t("Порог занятости «тревога», проценты")}
+                />
+                <span className="w-8 text-[11px] text-muted-foreground">{t("%")}</span>
+              </div>
+            </div>
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                {t("Диски в панели трея")}{" "}{" "}<InfoHint id="hint-setting-tray-disks" content={t("Какие диски показывать в панели трея: все подряд или только системный и проблемные.")} />
+              </div>
+              <div className="flex items-center gap-2">
+                {savingKey === "trayDisksMode" && <Spinner className="h-3 w-3" />}
+                <Segmented
+                  id="setting-tray-disks-mode"
+                  value={s.trayDisksMode}
+                  onChange={(v) => patch("trayDisksMode", { trayDisksMode: v })}
+                  ariaLabel={t("Состав дисков панели трея")}
+                  options={[
+                    { value: "all", label: t("Все диски") },
+                    { value: "issues", label: t("Системный и проблемные") },
+                  ]}
+                />
+              </div>
+            </div>
+          </Section>
+
+          <Section id="settings-monitoring-monitors" title={t("Сервер DWM")}>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex min-w-0 flex-1 items-center gap-1.5 text-xs text-muted-foreground">
+                {t("IP-адрес сервера DWM (или host:port)")}
+                <InfoHint id="hint-setting-dwm" content={t("Служба сама подключается к серверу DWM и передаёт ему данные и команды управления — даже когда приложение закрыто. Здесь указывается только адрес.")} />
+              </div>
+              <div className="flex items-center gap-2">
+                {savingKey === "dwmServer" && <Spinner className="h-3 w-3" />}
+                <Input
+                  id="setting-dwm-server"
+                  value={s.dwmServer}
+                  onChange={(e) => setLocal({ ...s, dwmServer: e.target.value })}
+                  onBlur={() => patch("dwmServer", { dwmServer: s.dwmServer })}
+                  placeholder={t("например, 192.168.1.10:8477")}
+                  className="h-8 w-52 text-xs"
+                  aria-label={t("IP-адрес сервера DWM")}
+                />
+              </div>
+            </div>
+            <div className="flex items-center justify-between gap-3 text-xs">
+              <span className="text-muted-foreground">{t("Связь с DWM")}</span>
+              <span className="flex items-center gap-1.5" data-testid="dwm-status">
+                <span
+                  aria-hidden="true"
+                  className={cn(
+                    "h-1.5 w-1.5 shrink-0 rounded-full",
+                    s.dwmStatus === "connected" ? "bg-success" : s.dwmServer.trim() ? "bg-warning" : "bg-muted-foreground/40",
+                  )}
+                />
+                {s.dwmStatus === "connected"
+                  ? t("Подключено")
+                  : s.dwmStatus.startsWith("error")
+                    ? `${t("Нет связи")}${s.dwmStatus.length > 6 ? ` — ${s.dwmStatus.slice(7)}` : ""}`
+                    : s.dwmServer.trim()
+                      ? t("Подключение…")
+                      : t("Сервер не указан")}
+              </span>
+            </div>
           </Section>
         </div>
       )}
@@ -560,6 +670,13 @@ export function SettingsSection({ state, refresh }: SettingsSectionProps) {
                 {t("Сбросить данные")}</Button>
             </div>
           </Section>
+        </div>
+      )}
+
+      {/* ── Служба: состояние, фоновый сбор данных ── */}
+      {view === "service" && (
+        <div className="mx-auto w-full max-w-4xl space-y-8" id="settings-tab-service">
+          <ServicePanel settings={s} savingKey={savingKey} patch={patch} />
         </div>
       )}
 

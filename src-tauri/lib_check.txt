@@ -1,0 +1,7 @@
+﻿cargo : error: no library targets found in package `diskwarden`
+строка:1 знак:1
++ cargo check --lib 2>&1 | Out-File -Encoding utf8 lib_check.txt
++ ~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (error: no libra...ge `diskwarden`:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 

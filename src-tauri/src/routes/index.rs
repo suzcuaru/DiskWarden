@@ -1,4 +1,9 @@
 // Индексация дисков (/api/index*) и поиск по индексу.
+// DEPRECATED-часть (GET /api/index, PUT /api/index/{diskId}, POST .../scan,
+// GET /api/index/search) — legacy по именам файлов, спека §8: UI больше не
+// ходит, оставить компилироваться, снос в следующей версии.
+// Новая часть (Ф1 контент-индексации) — /api/index/sources, /job, /stop,
+// /status, /full-search, /ocr-pack по docs/SPEC-OCR-INDEX.md §8/8.1.
 
 use crate::db;
 use crate::dto::*;
@@ -14,6 +19,8 @@ use std::collections::HashMap;
 use super::dto::{find_disk, index_dto_for};
 use super::{bad, err, not_found, SharedState};
 
+/// DEPRECATED (legacy, спека §8): список индексации по именам файлов.
+/// UI больше не ходит; удалить в следующей версии.
 pub(crate) async fn api_index_get(State(st): State<SharedState>) -> Response {
     let conn = st.db.0.lock().unwrap_or_else(|p| p.into_inner());
     let disks = crate::disks::enumerate();
@@ -21,9 +28,10 @@ pub(crate) async fn api_index_get(State(st): State<SharedState>) -> Response {
     Json(list).into_response()
 }
 
+/// DEPRECATED (legacy, спека §8): тумблер индексации диска по именам.
 pub(crate) async fn api_index_put(State(st): State<SharedState>, Path(disk_id): Path<String>, body: Option<Json<Value>>) -> Response {
     let Json(body) = body.unwrap_or(Json(json!({})));
-    let mut conn = st.db.0.lock().unwrap_or_else(|p| p.into_inner());
+    let conn = st.db.0.lock().unwrap_or_else(|p| p.into_inner());
     let disks = crate::disks::enumerate();
     let Some(d) = find_disk(&disks, &disk_id).cloned() else {
         return not_found("Диск не найден");
@@ -51,6 +59,7 @@ pub(crate) async fn api_index_put(State(st): State<SharedState>, Path(disk_id): 
     Json(index_dto_for(&conn, &d)).into_response()
 }
 
+/// DEPRECATED (legacy, спека §8): синхронный скан имён на диске (без прогресса).
 pub(crate) async fn api_index_scan(State(st): State<SharedState>, Path(disk_id): Path<String>) -> Response {
     // долго: выполняем вне блокировки БД до записи результатов
     let disks = crate::disks::enumerate();
@@ -159,6 +168,7 @@ pub(crate) async fn api_index_reveal(body: Option<Json<Value>>) -> Response {
     }
     Json(json!({ "ok": true })).into_response()
 }
+/// DEPRECATED (legacy, спека §8): поиск по именам файлов (LIKE-префильтр).
 pub(crate) async fn api_index_search(State(st): State<SharedState>, Query(q): Query<HashMap<String, String>>) -> Response {
     let query = q.get("q").cloned().unwrap_or_default().trim().to_string();
     let disk_id = q.get("diskId").cloned().unwrap_or_default();
@@ -238,4 +248,175 @@ pub(crate) async fn api_index_search(State(st): State<SharedState>, Query(q): Qu
     let results: Vec<IndexedFileDTO> = scored.into_iter().take(limit).map(|s| s.dto).collect();
     let truncated = total > results.len() as i64;
     Json(IndexSearchDTO { query, total, truncated, results }).into_response()
+}
+
+// ───────────────────────── Ф1: контент-индексация (спека §8/8.1) ─────────────────────────
+
+/// GET /api/index/sources — список источников + счётчики (контракт 8.1).
+pub(crate) async fn api_idx_sources_get(State(st): State<SharedState>) -> Response {
+    let conn = st.db.0.lock().unwrap_or_else(|p| p.into_inner());
+    Json(ops::idx_sources_list(&conn)).into_response()
+}
+
+/// POST /api/index/sources {kind, path} → {ok, id}. Букву сетевого диска в UNC
+/// конвертирует клиент (§10); здесь — нормализация пути и запрет дубликата.
+pub(crate) async fn api_idx_sources_post(State(st): State<SharedState>, body: Option<Json<Value>>) -> Response {
+    let Json(body) = body.unwrap_or(Json(json!({})));
+    let kind = body.get("kind").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+    let path = body.get("path").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+    let conn = st.db.0.lock().unwrap_or_else(|p| p.into_inner());
+    match ops::idx_source_create(&conn, &kind, &path) {
+        Ok(id) => Json(json!({ "ok": true, "id": id })).into_response(),
+        Err(e) => bad(&e),
+    }
+}
+
+/// PATCH /api/index/sources/{id} {enabled?, auto?} — тумблеры; enabled=false
+/// приостанавливает участие источника в сканах. Ответ — обновлённый DTO.
+pub(crate) async fn api_idx_sources_patch(
+    State(st): State<SharedState>,
+    Path(id): Path<String>,
+    body: Option<Json<Value>>,
+) -> Response {
+    let Json(body) = body.unwrap_or(Json(json!({})));
+    let enabled = body.get("enabled").and_then(|v| v.as_bool());
+    let auto = body.get("auto").and_then(|v| v.as_bool());
+    let conn = st.db.0.lock().unwrap_or_else(|p| p.into_inner());
+    match ops::idx_source_patch(&conn, &id, enabled, auto) {
+        Some(dto) => Json(dto).into_response(),
+        None => not_found("Источник не найден"),
+    }
+}
+
+/// DELETE /api/index/sources/{id} → {ok}: источник + его IdxFile + IdxFts.
+pub(crate) async fn api_idx_sources_delete(State(st): State<SharedState>, Path(id): Path<String>) -> Response {
+    let conn = st.db.0.lock().unwrap_or_else(|p| p.into_inner());
+    if ops::idx_source_delete(&conn, &id) {
+        Json(json!({ "ok": true })).into_response()
+    } else {
+        not_found("Источник не найден")
+    }
+}
+
+/// POST /api/index/sources/{id}/rescan → {ok, jobId}: полный перескан как job
+/// (единоразово один активный job на ядро).
+pub(crate) async fn api_idx_rescan(State(st): State<SharedState>, Path(id): Path<String>) -> Response {
+    if ops::idx_active_job().is_some() {
+        return err("Сканирование уже выполняется", StatusCode::CONFLICT);
+    }
+    {
+        let conn = st.db.0.lock().unwrap_or_else(|p| p.into_inner());
+        let (enabled, status): (i64, String) = match conn
+            .query_row("SELECT enabled, status FROM IdxSource WHERE id=?1", [&id], |r| Ok((r.get(0)?, r.get(1)?)))
+        {
+            Ok(v) => v,
+            Err(_) => return not_found("Источник не найден"),
+        };
+        if enabled == 0 {
+            return bad("Источник отключён — включите его перед сканом");
+        }
+        if status == "scanning" {
+            return err("Источник уже сканируется", StatusCode::CONFLICT);
+        }
+        let _ = conn.execute("UPDATE IdxSource SET status='scanning', error=NULL WHERE id=?1", [&id]);
+    }
+    match ops::idx_scan_start(id.clone()) {
+        Ok(job_id) => Json(json!({ "ok": true, "jobId": job_id })).into_response(),
+        Err(e) => {
+            let conn = st.db.0.lock().unwrap_or_else(|p| p.into_inner());
+            let _ = conn.execute("UPDATE IdxSource SET status='idle' WHERE id=?1", [&id]);
+            err(&e, StatusCode::CONFLICT)
+        }
+    }
+}
+
+/// GET /api/index/job?id= — прогресс job'а (образец: /api/cleanup/progress?id=).
+pub(crate) async fn api_idx_job(Query(q): Query<HashMap<String, String>>) -> Response {
+    let id = q.get("id").cloned().unwrap_or_default();
+    match ops::idx_job_get(&id) {
+        Some(j) => Json(j).into_response(),
+        None => Json(json!({ "done": true })).into_response(),
+    }
+}
+
+/// POST /api/index/stop → {ok}: флаг в активном job, воркер проверяет между файлами.
+pub(crate) async fn api_idx_stop() -> Response {
+    if let Some(id) = ops::idx_active_job() {
+        ops::idx_job_stop(&id);
+    }
+    Json(json!({ "ok": true })).into_response()
+}
+
+/// GET /api/index/status → {scanning, totals:{files,pending,done,failed,ocrPending}}.
+pub(crate) async fn api_idx_status(State(st): State<SharedState>) -> Response {
+    let conn = st.db.0.lock().unwrap_or_else(|p| p.into_inner());
+    let scanning: i64 = conn
+        .query_row("SELECT COUNT(*) FROM IdxSource WHERE status='scanning'", [], |r| r.get(0))
+        .unwrap_or(0);
+    let (files, pending, done, failed, ocr_pending): (i64, i64, i64, i64, i64) = conn
+        .query_row(
+            "SELECT COUNT(*), \
+             COALESCE(SUM(state='pending'),0), COALESCE(SUM(state='text_done'),0), \
+             COALESCE(SUM(state='failed'),0), COALESCE(SUM(state IN ('ocr_skipped','ocr_pending')),0) \
+             FROM IdxFile",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .unwrap_or_default();
+    Json(json!({
+        "scanning": scanning > 0,
+        "totals": {
+            "files": files,
+            "pending": pending,
+            "done": done,
+            "failed": failed,
+            "ocrPending": ocr_pending,
+        }
+    }))
+    .into_response()
+}
+
+/// GET /api/index/full-search?q&limit&offset&sourceId? — FTS5 + доранжирование,
+/// сниппеты с маркерами <mark></mark> (контракт 8.1).
+pub(crate) async fn api_idx_full_search(State(st): State<SharedState>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let query = q.get("q").cloned().unwrap_or_default();
+    let limit = q.get("limit").and_then(|v| v.parse::<i64>().ok()).unwrap_or(50);
+    let offset = q.get("offset").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+    let source_id = q.get("sourceId").cloned().unwrap_or_default();
+    let conn = st.db.0.lock().unwrap_or_else(|p| p.into_inner());
+    Json(ops::idx_search(&conn, &query, limit, offset, &source_id)).into_response()
+}
+
+/// GET /api/index/ocr-pack — статус пака + sidecar (Ф2, контракт 8.1 + расширение).
+pub(crate) async fn api_idx_ocr_pack(State(st): State<SharedState>) -> Response {
+    let conn = st.db.0.lock().unwrap_or_else(|p| p.into_inner());
+    Json(ops::ocr_pack::status_dto(&conn)).into_response()
+}
+
+/// POST /api/index/ocr-pack/install {zipPath, enabled?} → {ok, version}:
+/// распаковка GGUF + llama-server.exe в %ProgramData%\DiskWarden\ocr-pack\,
+/// проверка имён/магий/SHA-256 (PACK.json), сброс ocr_skipped → переизвлечение.
+/// Без zipPath, но с {enabled} — только переключение тумблера OCR.
+pub(crate) async fn api_idx_ocr_pack_install(State(st): State<SharedState>, body: Option<Json<Value>>) -> Response {
+    let Json(body) = body.unwrap_or(Json(json!({})));
+    let zip_path = body.get("zipPath").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+    let enabled = body.get("enabled").and_then(|v| v.as_bool());
+    if zip_path.trim().is_empty() && enabled.is_none() {
+        return bad("Укажите zipPath (или enabled для переключения тумблера OCR)");
+    }
+    let conn = st.db.0.lock().unwrap_or_else(|p| p.into_inner());
+    match ops::ocr_pack::pack_install(&conn, &zip_path, enabled) {
+        Ok(version) => Json(json!({ "ok": true, "version": version })).into_response(),
+        Err(e) => bad(&e),
+    }
+}
+
+/// POST /api/index/ocr-pack/remove → {ok}: остановка sidecar + удаление файлов пака,
+/// ocr_pending → ocr_skipped.
+pub(crate) async fn api_idx_ocr_pack_remove(State(st): State<SharedState>) -> Response {
+    let conn = st.db.0.lock().unwrap_or_else(|p| p.into_inner());
+    match ops::ocr_pack::pack_remove(&conn) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => bad(&e),
+    }
 }

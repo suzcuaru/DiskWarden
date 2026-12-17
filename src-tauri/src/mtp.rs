@@ -248,6 +248,7 @@ pub fn enumerate() -> Vec<RealDisk> {
             temperature_c: None,
             smart_supported: false,
             health: "unknown".into(),
+            health_cause: None,
             latency_ms: 0.0,
             drive_life: None,
         });
@@ -317,7 +318,7 @@ fn walk(
             continue;
         }
         let staged_name = unique_name(staging, &name);
-        let item_variant: VARIANT = unsafe { item.cast::<windows::core::IUnknown>() }
+        let item_variant: VARIANT = item.cast::<windows::core::IUnknown>()
             .map_err(|e| e.to_string())?
             .into();
         unsafe { dest.CopyHere(&item_variant, &VARIANT::from(16i32)) }.map_err(|e| e.to_string())?;

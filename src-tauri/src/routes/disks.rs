@@ -140,7 +140,7 @@ pub(crate) async fn api_disk_details(State(st): State<SharedState>, Path(id): Pa
     Json(details).into_response()
 }
 /// Текущая скорость чтения/записи тома (живой график во вкладке диска).
-pub(crate) async fn api_disk_activity(Path(id): Path<String>) -> Response {
+pub(crate) async fn api_disk_activity(Path(id): Path<String>, Query(q): Query<HashMap<String, String>>) -> Response {
     let d = crate::disks::enumerate().into_iter().find(|d| d.id == id);
     let Some(d) = d else {
         return not_found("Диск не найден");
@@ -148,7 +148,24 @@ pub(crate) async fn api_disk_activity(Path(id): Path<String>) -> Response {
     if d.kind != "local" {
         return (StatusCode::OK, Json(json!({ "points": [] }))).into_response();
     }
-    let points = crate::activity::points_for(&d.code.to_uppercase());
+    // since (мс) — только новые точки: график опрашивает службу каждую секунду
+    let since = q.get("since").and_then(|s| s.parse::<i64>().ok());
+    let points = crate::activity::points_since(&d.code.to_uppercase(), since);
+    (StatusCode::OK, Json(json!({ "points": points }))).into_response()
+}
+
+/// Плотные точки температуры из сэмплера активности (последние сутки) —
+/// график температуры вкладки диска («привязать температуру к нагрузке»).
+pub(crate) async fn api_disk_temps(Path(id): Path<String>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let d = crate::disks::enumerate().into_iter().find(|d| d.id == id);
+    let Some(d) = d else {
+        return not_found("Диск не найден");
+    };
+    if d.kind != "local" {
+        return (StatusCode::OK, Json(json!({ "points": [] }))).into_response();
+    }
+    let since = q.get("since").and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+    let points = crate::activity::temps_since(&d.code.to_uppercase(), since);
     (StatusCode::OK, Json(json!({ "points": points }))).into_response()
 }
 

@@ -10,6 +10,8 @@ mod archive;
 mod cleanup;
 mod dups;
 mod index;
+pub mod ocr_pack;
+mod ocr_index;
 pub mod profiles;
 mod space;
 
@@ -17,6 +19,7 @@ pub use archive::{archive_preview, archive_run, archive_run_with};
 pub use cleanup::*;
 pub use dups::*;
 pub use index::*;
+pub use ocr_index::*;
 pub use space::*;
 
 use std::fs;

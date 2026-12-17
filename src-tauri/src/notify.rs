@@ -39,7 +39,7 @@ fn tick(app: &tauri::AppHandle) {
     if !s.notifyProblems && !s.notifyFreeSpace {
         return;
     }
-    let mut prev = STATE
+    let prev = STATE
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .take()

@@ -195,7 +195,7 @@ export function BackupPanel({
             {info.backups.map((b) => (
               <div key={b.name} className="flex flex-wrap items-center gap-2 px-3 py-1.5 text-xs" data-testid="backup-row">
                 <Archive className="h-3.5 w-3.5 shrink-0 text-info" />
-                <span className="min-w-0 flex-1 truncate font-mono" title={b.name}>{b.name}</span>
+                <span className="min-w-0 flex-1 truncate font-mono">{b.name}</span>
                 <span className="tabular-nums text-muted-foreground">{fmtBytes(b.size)}</span>
                 <span className="hidden text-[11px] text-muted-foreground sm:inline">{fmtAt(b.at)}</span>
                 <Button id={`btn-backup-restore-${b.name}`} variant="outline" size="sm" className="h-7 gap-1 px-2" disabled={busy !== null} onClick={() => setRestoreName(b.name)}>

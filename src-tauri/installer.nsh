@@ -1,96 +1,41 @@
 ﻿; ─────────────────────────────────────────────────────────────────────────────
-; Пользовательские хуки NSIS-установщика DiskWarden
+; Пользовательские хуки NSIS-установщика DiskWarden (GUI-приложение).
 ; (tauri.conf.json → bundle.windows.nsis.installerHooks).
 ;
-; Файл хранится в UTF-8 С BOM: так makensis определяет кодировку на любой
-; версии NSIS 3 (без BOM чтение UTF-8 зависит от версии makensis — 3.13,
-; которой собирает Tauri, читает правильно; проверено).
-; LangString в хуках недоступен (языки шаблона объявляются позже хуков),
-; поэтому тексты сообщений — сразу на двух языках.
+; Файл хранится в UTF-8 С БОМ: так makensis определяет кодировку на любой
+; версии NSIS 3. LangString в хуках недоступен (языки шаблона объявляются
+; позже хуков), поэтому сообщения — сразу на двух языках.
 ;
-; Поддерживаемые ОС (подробности — docs/WINDOWS-COMPAT.md):
-;   Windows 10/11, Windows Server 2016+         — обычная установка, с окном;
-;   Windows 8/8.1, Windows Server 2012/2012 R2  — установка БЕЗ ОКНА ($LegacyOS):
-;       программа работает через веб-интерфейс в браузере. Окно невозможно:
-;       WebView2 там не новее 109 (Chromium 109), а интерфейс собран на
-;       Tailwind v4 (oklch/color-mix — Chromium 111+);
-;   Windows 7 / Server 2008 R2 и старше         — отказ: exe не загрузится
-;       (нужны системные функции Windows 8: WaitOnAddress, ProcessPrng, WinRT).
+; Поддерживаемые ОС:
+;   Windows 10/11, Windows Server 2016+ — установка с окном и службой;
+;   Windows 8/8.1, Server 2012/2012 R2   — окно невозможно (WebView2 109 /
+;       Chromium 109 не тянет Tailwind v4); установщик предлагает запустить
+;       лежащий рядом DiskWarden-Service-Setup-*.exe (служба + веб + настройки);
+;   Windows 7 / Server 2008 R2 и старше — не поддерживаются: exe не грузится
+;       (Rust std требует Windows 8+), служба туда тоже не ставится.
 ;
-; Сам exe на Legacy грузится: в его таблице импорта нет ни одной функции
-; новее Windows 8. Но там нет Visual C++ Runtime — ставим его при необходимости.
+; Режим обновления: приложение скачивает Setup в %ProgramData%\DiskWarden\update\,
+; кладёт маркер update.flag и запускает установщик тихо (/UPDATE /S).
+; PREINSTALL закрывает работающий экземпляр; POSTINSTALL удаляет папку update и
+; запускает новую версию. Ключ /HEADLESS ставит маркер headless.flag и запускает
+; программу без окна (--headless --open).
 ;
-; Режим обновления: приложение само скачивает Setup из последнего GitHub-релиза
-; в %ProgramData%\DiskWarden\update\, кладёт там маркер update.flag и запускает
-; установщик тихо (/UPDATE /S). По маркеру:
-;   PREINSTALL  — закрывается работающий экземпляр (разблокировать файлы);
-;   POSTINSTALL — удаляется мусор от обновления (папка update вместе со
-;                 скачанным Setup и маркером) и запускается новая версия.
-;
-; Вариант «без интерфейса» (headless): установщик запущен с ключом /HEADLESS —
-; пишется маркер headless.flag (программа по нему всегда стартует без окна,
-; только веб-интерфейс) и сразу запускается свежая версия с --open, которая
-; открывает браузер с веб-интерфейсом. Пример тихой установки без GUI:
-;   DiskWarden-Setup-2.6.0.exe /S /HEADLESS
-;
-; Миграция базы выполняется штатно при старте программы, журнал чистится
-; по своему сроку хранения — установщик данные не трогает.
-; Обычная установка (без ключей) не запускает приложение и ничего не удаляет.
+; Обычная установка на Win10+ ставит службу DiskWardenService (--install-service):
+; клиент работает тонким окном, движок и DWM-агент живут в службе.
 ; ─────────────────────────────────────────────────────────────────────────────
 
-; ${GetOptions} — разбор ключей командной строки (в шаблоне Tauri уже используется)
 !include "FileFunc.nsh"
 !include "LogicLib.nsh"
+!include "WinVer.nsh"
 !include "x64.nsh"
-; Языки установщика подключаются через tauri.conf.json → nsis.languages и
-; customLanguageFiles (файлы генерируются build.rs из languages.json).
-; WinVer.nsh мог уже подключить шаблон Tauri — не включаем повторно
-!ifmacrodef _WinVerAtLeast
-!else
-  !include "WinVer.nsh"
-!endif
 
-!define DW_OS_UNSUPPORTED "DiskWarden требует Windows 8 / Windows Server 2012 или новее (окно программы — Windows 10 / Windows Server 2016 или новее).$\r$\n$\r$\nЭта версия Windows (7, Server 2008 R2) не поддерживается.$\r$\n$\r$\nDiskWarden requires Windows 8 / Windows Server 2012 or later (the application window requires Windows 10 / Windows Server 2016 or later)."
-
-!define DW_LEGACY_INFO "DiskWarden установлен.$\r$\n$\r$\nНа этой версии Windows (8/8.1, Windows Server 2012/2012 R2) программа работает без окна: веб-интерфейс открывается в браузере, его адрес программа покажет при запуске.$\r$\n$\r$\nБраузеры этой системы (Internet Explorer, Edge 109) отображают интерфейс неправильно. Чтобы работать с другого компьютера, запустите от имени администратора:$\r$\n    DiskWarden.exe --lan on$\r$\nи откройте в современном браузере адрес, который выведет команда.$\r$\n$\r$\nDiskWarden is installed. On this Windows version it runs without a window: the web interface opens in a browser."
-
-; 1 = Windows 8/8.1 или Windows Server 2012/2012 R2: ставим без окна
-Var LegacyOS
-
-; ───────────────────────── Legacy: без окна ─────────────────────────
-
-; Снять выделение с секции WebView2 (webview2.nsh): на Legacy окно не
-; используется, а бутстраппер Evergreen там может оборвать установку
-; (выход с ошибкой → Abort).
-!macro DW_SKIP_WEBVIEW2
-  StrCpy $0 0
-  dw_skip_webview:
-    ClearErrors
-    SectionGetFlags $0 $1
-    IfErrors dw_skip_webview_done
-    SectionGetText $0 $2
-    StrCmp $2 "WebView2" 0 dw_skip_webview_next
-    IntOp $1 $1 & 0xFFFFFFFE
-    SectionSetFlags $0 $1
-    Goto dw_skip_webview_done
-  dw_skip_webview_next:
-    IntOp $0 $0 + 1
-    Goto dw_skip_webview
-  dw_skip_webview_done:
-!macroend
-
-; Visual C++ Runtime (ucrtbase.dll): в Windows 10+ есть в системе, в 8/8.1 и
-; Server 2012/2012 R2 — нет; без него exe не запускается («ucrtbase.dll не
-; найден»). Проверяем наличие для разрядности самого exe и при отсутствии
-; ставим официальный распространяемый пакет (нужен интернет).
-; Вызывать после копирования файлов: разрядность берётся из DiskWarden.exe.
-; Ссылка — на пакет Visual Studio 2022 (vs/17): последний пакет от Visual Studio
-; 2026 (aka.ms/vc14/...) поддерживает только Windows 10+ и на Legacy не встанет.
+; Visual C++ Runtime (ucrtbase.dll): проверяем для разрядности установленного
+; exe и при отсутствии ставим официальный пакет VS 2022 (vs/17 — последний для Win8/2012).
 !macro DW_ENSURE_VC_RUNTIME
   System::Call 'kernel32::GetBinaryTypeW(w "$INSTDIR\DiskWarden.exe", *i .R1) i .R2'
   StrCpy $R3 ""
   ${If} $R1 == 6
-    ; SCS_64BIT_BINARY. Установщик 32-битный: System32 для него — это SysWOW64,
+    ; SCS_64BIT_BINARY. Установщик 32-битный: System32 для него — SysWOW64,
     ; настоящий System32 виден как Sysnative.
     ${If} ${RunningX64}
       ${IfNot} ${FileExists} "$WINDIR\Sysnative\ucrtbase.dll"
@@ -137,30 +82,81 @@ Var LegacyOS
   ${EndIf}
 !macroend
 
-; ───────────────────────── проверка ОС ─────────────────────────
-
-; Минимальная ОС — Windows 8 / Server 2012. Проверка — отдельная скрытая
-; секция, а не хук PREINSTALL: хуки вызываются внутри Section Install, а
-; Section WebView2 (webview2.nsh) объявлена раньше. Этот файл включается до
-; неё, поэтому секция выполняется первой.
+; ───────────────────────── проверка ОС и компонентов ─────────────────────────
+; Отдельная скрытая секция, а не хук PREINSTALL: хуки вызываются внутри
+; Section Install, а Section WebView2 (webview2.nsh) объявлена раньше. Этот файл
+; включается до неё, поэтому проверка выполняется первой — до копирования файлов.
 Section "-DiskWardenOSCheck"
-  ${IfNot} ${AtLeastWin8}
-    ; в тихом режиме окно не показываем — только код возврата
+  ; разрядность: собираем только x64
+  ${IfNot} ${RunningX64}
     ${IfNot} ${Silent}
-      MessageBox MB_ICONSTOP|MB_OK "${DW_OS_UNSUPPORTED}"
+      MessageBox MB_ICONSTOP|MB_OK "DiskWarden требует 64-разрядную Windows (x64).$\r$\n$\r$\nDiskWarden requires 64-bit Windows (x64)."
     ${EndIf}
     SetErrorLevel 2
     Quit
-  ${ElseIfNot} ${AtLeastWin10}
-    StrCpy $LegacyOS 1
-    !insertmacro DW_SKIP_WEBVIEW2
+  ${EndIf}
+
+  ; ОС ниже Windows 10: окно не работает. Предлагаем установить как службу.
+  ${IfNot} ${AtLeastWin10}
+    ; ищем соседний установщик службы (DiskWarden-Service-Setup-<версия>.exe)
+    StrCpy $R7 ""
+    FindFirst $R8 $R9 "$EXEDIR\DiskWarden-Service-Setup-*.exe"
+    ${If} $R8 != ""
+      FindClose $R8
+      StrCpy $R7 "$EXEDIR\$R9"
+    ${Else}
+      FindClose $R8
+    ${EndIf}
+
+    ${If} $R7 == ""
+      ${IfNot} ${Silent}
+        MessageBox MB_ICONSTOP|MB_OK "DiskWarden (окно и служба) требует Windows 10/11 или Windows Server 2016+ (x64).$\r$\n$\r$\nНа Windows 8/8.1 и Windows Server 2012/2012 R2 окно невозможно. Установите DiskWarden как службу: положите рядом с этим установщиком DiskWarden-Service-Setup-<версия>.exe и запустите его — он сразу предложит настроить веб-доступ, пароль, API для DWM и сервер DWM.$\r$\n$\r$\nDiskWarden window requires Windows 10/11 (x64). On Windows 8/Server 2012 use DiskWarden-Service-Setup-<version>.exe (service + web/DWM settings)."
+      ${EndIf}
+      SetErrorLevel 2
+      Quit
+    ${EndIf}
+
+    ${If} ${Silent}
+      ExecWait '"$R7" /S' $R0
+      ${If} $R0 != 0
+        SetErrorLevel 1
+      ${Else}
+        SetErrorLevel 0
+      ${EndIf}
+      Quit
+    ${EndIf}
+
+    MessageBox MB_YESNO|MB_ICONQUESTION "На этой версии Windows окно DiskWarden недоступно (нужна Windows 10/11).$\r$\n$\r$\nУстановить DiskWarden как службу? Запустится $R9: там можно сразу задать доступ к веб-интерфейсу из сети, пароль, API для DWM и сервер DWM, после чего всё заработает без окна.$\r$\n$\r$\nThe window is unavailable on this Windows version. Install DiskWarden as a service? $R9 will start and let you configure web access, password, DWM API and DWM server." IDYES dw_run_service
+    SetErrorLevel 1
+    Quit
+
+  dw_run_service:
+    ExecWait '"$R7"' $R0
+    ${If} $R0 != 0
+      SetErrorLevel 1
+    ${Else}
+      SetErrorLevel 0
+    ${EndIf}
+    Quit
   ${EndIf}
 SectionEnd
 
 !macro NSIS_HOOK_PREINSTALL
+  ; Установленная версия: читаем из ключа, куда пишет установщик Tauri
+  ; (SHCTX, 64-битное представление реестра). Если пользователь запустил
+  ; установщик вручную, страница переустановки Tauri уже показала версию и
+  ; предложила обновить; этот вопрос — запасной вариант.
+  SetRegView 64
+  ReadRegStr $R8 HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\DiskWarden" "DisplayVersion"
+  ${If} $R8 != ""
+  ${AndIf} $ExistingVersion == ""
+    ${IfNot} ${Silent}
+      MessageBox MB_YESNO|MB_ICONQUESTION "Обнаружена установленная версия DiskWarden: $R8.$\r$\nОбновить до версии ${VERSION}?" IDYES +2
+      Quit
+    ${EndIf}
+  ${EndIf}
   ; закрывает только экземпляры по имени образа; если программа не запущена —
   ; код ошибки просто игнорируется (снимаем со стека, чтобы не портить стек NSIS).
-  ; Sleep даёт Windows время отпустить файлы.
   nsExec::Exec 'taskkill /F /IM DiskWarden.exe /T'
   Pop $0
   Sleep 1500
@@ -175,18 +171,14 @@ SectionEnd
   ; $PROGRAMDATA в NSIS нет как константы — читаем переменную окружения
   ReadEnvStr $0 "PROGRAMDATA"
 
-  ; Legacy: Visual C++ Runtime (файлы уже скопированы — разрядность exe известна)
-  ${If} $LegacyOS == 1
-    !insertmacro DW_ENSURE_VC_RUNTIME
-  ${EndIf}
+  ; Visual C++ Runtime (обычно уже есть на Win10+, но проверяем всегда)
+  !insertmacro DW_ENSURE_VC_RUNTIME
 
   ; что делать после установки: "" (ничего) | "update" | "headless"
   StrCpy $1 ""
   ${If} ${FileExists} "$0\DiskWarden\update\update.flag"
     StrCpy $1 "update"
   ${EndIf}
-  ClearErrors
-  ; ключ /UPDATE — CLI-команда обновления: тот же режим, что маркер update.flag
   ClearErrors
   ${GetOptions} $CMDLINE "/UPDATE" $R0
   ${IfNot} ${Errors}
@@ -210,21 +202,16 @@ SectionEnd
     StrCpy $1 "headless"
   ${EndIf}
 
-  ; GUI-клиент получает данные от службы по пайпу — без неё он показывает
-  ; «Не удалось подключиться к движку». Ставим службу для обычного оконного
-  ; режима на Modern; в Legacy и при /HEADLESS работает один процесс без службы.
-  ; Установщик perMachine — права администратора уже есть.
-  ${If} $LegacyOS != 1
-    ${If} $1 != "headless"
-      ExecWait '"$INSTDIR\DiskWarden.exe" --install-service' $R6
-      ${If} $R6 != 0
-        DetailPrint "DiskWardenService: не удалось установить (код $R6)"
-        ${IfNot} ${Silent}
-          MessageBox MB_ICONEXCLAMATION|MB_OK "Не удалось установить службу DiskWardenService (код $R6). Без неё приложение не сможет показывать данные."
-        ${EndIf}
-      ${Else}
-        DetailPrint "DiskWardenService: установлена и запущена"
+  ; Клиент получает данные от службы по пайпу. Без службы он не работает.
+  ${If} $1 != "headless"
+    ExecWait '"$INSTDIR\DiskWarden.exe" --install-service' $R6
+    ${If} $R6 != 0
+      DetailPrint "DiskWardenService: не удалось установить (код $R6)"
+      ${IfNot} ${Silent}
+        MessageBox MB_ICONEXCLAMATION|MB_OK "Не удалось установить службу DiskWardenService (код $R6). Без неё приложение не сможет показывать данные.$\r$\n$\r$\nCould not install DiskWardenService (code $R6)."
       ${EndIf}
+    ${Else}
+      DetailPrint "DiskWardenService: установлена и запущена"
     ${EndIf}
   ${EndIf}
 
@@ -234,19 +221,7 @@ SectionEnd
     ; запускаем обновлённую программу
     Exec '"$INSTDIR\DiskWarden.exe"'
   ${ElseIf} $1 == "headless"
-    ${If} $LegacyOS == 1
-      ; на Legacy браузер системы интерфейс не отображает — не открываем его
-      Exec '"$INSTDIR\DiskWarden.exe" --headless'
-    ${Else}
-      ; запускаем без окна; программа сама откроет браузер с веб-интерфейсом
-      Exec '"$INSTDIR\DiskWarden.exe" --headless --open'
-    ${EndIf}
-  ${EndIf}
-
-  ; Legacy, обычная установка: объяснить, что окна не будет
-  ${If} $LegacyOS == 1
-    ${IfNot} ${Silent}
-      MessageBox MB_ICONINFORMATION|MB_OK "${DW_LEGACY_INFO}"
-    ${EndIf}
+    ; запускаем без окна; программа сама откроет браузер с веб-интерфейсом
+    Exec '"$INSTDIR\DiskWarden.exe" --headless --open'
   ${EndIf}
 !macroend

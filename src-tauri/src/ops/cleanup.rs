@@ -537,6 +537,30 @@ pub fn clean_junk(conn: &Conn, cats: &[String], disks: &[RealDisk]) -> (i64, i64
 }
 
 pub fn run_cleanup_rule(conn: &Conn, rule_id: &str, reason: &str) -> Option<(i64, i64)> {
+    // правило может требовать АРХИВАЦИЮ перед очисткой (archiveRuleId → ArchiveRule):
+    // сначала переносим файлы по архив-правилу, затем выполняем саму очистку
+    let archive_id: Option<String> = conn
+        .query_row("SELECT archiveRuleId FROM CleanupRule WHERE id=?1", [rule_id], |r| r.get::<_, String>(0))
+        .ok()
+        .filter(|s: &String| !s.is_empty());
+    if let Some(archive_id) = archive_id {
+        let exists: bool = conn
+            .query_row("SELECT COUNT(*) FROM ArchiveRule WHERE id=?1", [&archive_id], |r| r.get::<_, i64>(0))
+            .map(|n| n > 0)
+            .unwrap_or(false);
+        if exists {
+            let ok = crate::ops::archive_run(conn, &archive_id).is_some();
+            crate::db::log_event(
+                conn,
+                "archive",
+                if ok { "success" } else { "warning" },
+                &format!("Архивация перед очисткой (правило {rule_id}, {reason}): {}", if ok { "выполнена" } else { "не выполнена" }),
+                None,
+            );
+        } else {
+            crate::db::log_event(conn, "cleanup", "warning", &format!("Архив-правило {archive_id} не найдено — очистка выполнена без архивации"), None);
+        }
+    }
     // виды правил, не связанные с одной папкой: мусор и отчёт о дубликатах
     let special: Option<(String, String, String, String)> = conn
         .query_row(

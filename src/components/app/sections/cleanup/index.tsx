@@ -59,16 +59,26 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
   const [scanError, setScanError] = useState<string | null>(null);
   const [progress, setProgress] = useState<{ percent: number; label: string; files: number } | null>(null);
 
-  /** Опрос прогресса задачи; scale — доля пути, которую занимает этот этап (дубликаты ищутся параллельно). */
+  /** Опрос прогресса задачи; scale — доля пути, которую занимает этот этап (дубликаты ищутся параллельно).
+      Запросы не накладываются: пока предыдущий не вернулся, тик пропускается. */
   const pollProgress = (jobId: string, scale = 1) => {
+    let inFlight = false;
     const poll = async () => {
-      const p = await fetchJsonOk<{ step?: number; total?: number; files?: number; bytes?: number; label?: string }>(`/api/cleanup/progress?id=${jobId}`);
-      if (p && typeof p.step === "number" && typeof p.total === "number" && p.total > 0) {
-        setProgress({ percent: Math.min(99, Math.round((p.step / p.total) * 100 * scale)), label: p.label ?? "", files: p.files ?? 0 });
+      if (inFlight) return;
+      inFlight = true;
+      try {
+        const p = await fetchJsonOk<{ step?: number; total?: number; files?: number; bytes?: number; label?: string }>(`/api/cleanup/progress?id=${jobId}`);
+        if (p && typeof p.step === "number" && typeof p.total === "number" && p.total > 0) {
+          setProgress({ percent: Math.min(99, Math.round((p.step / p.total) * 100 * scale)), label: p.label ?? "", files: p.files ?? 0 });
+        }
+      } catch {
+        /* служба перезапускается — следующий тик догонит */
+      } finally {
+        inFlight = false;
       }
     };
     void poll();
-    return setInterval(poll, 400);
+    return setInterval(() => void poll(), 400);
   };
 
   // по умолчанию выбран только системный диск
@@ -673,7 +683,7 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
                       сбивала с толку (полупустое кольцо выглядело как ошибка) */}
                   <CleanRing fraction={result && result.bytes > 0 ? 1 : 0} label={fmtBytes(result?.bytes ?? 0)} sub={result ? `${result.files.toLocaleString(numberLocale)} ${plural(result.files, "файл", "файла", "файлов")}` : ""} />
                   {result && result.target > 0 && (
-                    <div className="text-[11px] text-muted-foreground tabular-nums" title={t("Найдено при проверке может отличаться: файлы появляются и исчезают между проверкой и очисткой, часть занята другими программами")}>
+                    <div className="text-[11px] text-muted-foreground tabular-nums">
                       {t("Найдено при проверке: {v1}", { v1: fmtBytes(result.target) })}
                     </div>
                   )}
@@ -906,7 +916,7 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
                                               })
                                             }
                                           />
-                                          <span className="min-w-0 truncate text-foreground/70" title={f.p}>{f.p}</span>
+                                          <span className="min-w-0 truncate text-foreground/70">{f.p}</span>
                                           <span className="shrink-0 text-muted-foreground tabular-nums">{fmtBytes(f.s)}</span>
                                         </label>
                                       ))}
@@ -947,7 +957,7 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
                         return (
                           <div key={g.id} className="rounded-lg border border-border p-2.5" id={`dup-group-${g.id}`}>
                             <div className="flex items-center justify-between gap-2">
-                              <span className="truncate text-sm font-medium" title={g.fileName}>{g.fileName}</span>
+                              <span className="truncate text-sm font-medium">{g.fileName}</span>
                               <span className="shrink-0 text-xs font-medium text-warning tabular-nums">{g.files.length} {plural(g.files.length, "копия", "копии", "копий")} · {fmtBytes(g.wastedBytes)}</span>
                             </div>
                             <div className="mt-1.5 space-y-0.5">
@@ -957,14 +967,14 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
                                   <button
                                     type="button"
                                     id={`dup-ignore-${g.id}-${fi}`}
-                                    title={t("Не удалять и пропускать при следующем скане")}
+                                   
                                     aria-label={t("Не удалять и пропускать при следующем скане")}
                                     className="shrink-0 rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
                                     onClick={() => void ignoreDuplicate(f.path)}
                                   >
                                     <EyeOff className="h-3.5 w-3.5" />
                                   </button>
-                                  <span className="min-w-0 flex-1 truncate font-mono" title={f.path}>{f.path}</span>
+                                  <span className="min-w-0 flex-1 truncate font-mono">{f.path}</span>
                                   <span className="hidden shrink-0 text-muted-foreground/70 sm:inline">{fmtDateTime(f.modifiedAt)}</span>
                                   <span className="shrink-0 font-mono text-muted-foreground tabular-nums">{fmtBytes(f.size)}</span>
                                   {f.modifiedAt === newest && <Badge variant="success" className="shrink-0 px-1.5 py-0.5 text-[10px]">{t("новейшая")}</Badge>}
@@ -979,7 +989,7 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
                           <div className="text-xs font-medium text-muted-foreground">{t("Игнорируемые файлы ({v1})", { v1: ignoredPaths.length })}</div>
                           {ignoredPaths.map((p) => (
                             <div key={p} className="flex items-center gap-2 text-[11px]">
-                              <span className="min-w-0 flex-1 truncate font-mono text-muted-foreground/70" title={p}>{p}</span>
+                              <span className="min-w-0 flex-1 truncate font-mono text-muted-foreground/70">{p}</span>
                               <button
                                 type="button"
                                 id={`dup-unignore-${ignoredPaths.indexOf(p)}`}

@@ -7,7 +7,9 @@ use std::sync::Arc;
 pub fn spawn(db: std::sync::Arc<Db>) {
     let db_clone = Arc::clone(&db);
     std::thread::spawn(move || loop {
-        tick(&db_clone);
+        // паника в витке не должна останавливать движок: она попадает в panic.log
+        // (хук в init_core), замок базы восстанавливается, следующий виток — как обычно
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tick(&db_clone)));
         std::thread::sleep(std::time::Duration::from_secs(30));
     });
     // авто-проверка обновлений (настройка autoUpdateCheck, по умолчанию вкл.):
@@ -44,7 +46,7 @@ pub struct CleanupRule {
 }
 
 pub fn tick(db: &Db) {
-    let mut conn = db.0.lock().unwrap();
+    let mut conn = db.0.lock().unwrap_or_else(|p| p.into_inner());
     let now = now_ms();
     let paused = get_setting(&conn, "rulesPaused").map(|v| v == "true").unwrap_or(false);
 
@@ -62,10 +64,13 @@ pub fn tick(db: &Db) {
 
 /// 1) Замеры занятости: каждые historyIntervalMin минут
 fn tick_occupancy(conn: &mut rusqlite::Connection, now: i64) {
-    let interval_min: i64 = get_setting(conn, "historyIntervalMin")
+    // без открытого приложения служба проверяет диски реже (экономный режим)
+    let online = crate::presence::client_online();
+    let interval_min: i64 = get_setting(conn, if online { "historyIntervalMin" } else { "serviceIdleHistoryMin" })
         .and_then(|v| v.parse().ok())
-        .unwrap_or(5)
-        .clamp(2, 60);
+        .filter(|v| *v > 0)
+        .unwrap_or(if online { 5 } else { 15 })
+        .clamp(2, 180);
 
     let last_hist: i64 = conn
         .query_row("SELECT COALESCE(MAX(recordedAt),0) FROM DiskHistory", [], |r| r.get(0))
@@ -167,7 +172,7 @@ fn is_rule_due(rule: &CleanupRule, now: i64) -> bool {
 }
 
 /// Выполнить правило очистки
-fn execute_cleanup_rule(conn: &mut rusqlite::Connection, rule: &CleanupRule, now: i64) {
+fn execute_cleanup_rule(conn: &mut rusqlite::Connection, rule: &CleanupRule, _now: i64) {
     let kind = rule.kind.as_deref().unwrap_or("files");
     let disk_ids = rule.disk_ids.as_deref().unwrap_or_default();
 

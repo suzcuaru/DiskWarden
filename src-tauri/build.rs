@@ -7,7 +7,6 @@ use std::path::Path;
 #[derive(serde::Deserialize, Clone)]
 struct LangDef {
     code: String,
-    name: String,
     nsis: String,
 }
 
@@ -90,8 +89,8 @@ fn generate_languages() {
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_else(|| {
             vec![
-                LangDef { code: "ru".into(), name: "Русский".into(), nsis: "Russian".into() },
-                LangDef { code: "en".into(), name: "English".into(), nsis: "English".into() },
+                LangDef { code: "ru".into(), nsis: "Russian".into() },
+                LangDef { code: "en".into(), nsis: "English".into() },
             ]
         });
 

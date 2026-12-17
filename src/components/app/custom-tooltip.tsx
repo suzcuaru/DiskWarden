@@ -13,6 +13,9 @@ interface CustomTooltipProps {
   content: React.ReactNode;
   children: React.ReactNode;
   className?: string;
+  /** Инлайн-стили на обёртке-триггере: например, position/left/width, когда
+      триггер сам является позиционированным сегментом (полоса занятости). */
+  style?: React.CSSProperties;
   side?: "top" | "bottom" | "left" | "right";
   /** align="end" — прижать подсказку к правому краю триггера (не вылезает за экран у правых элементов) */
   align?: "center" | "end";
@@ -27,7 +30,7 @@ const MARGIN = 8; // отступ от краёв окна
  * Закрывается при уходе курсора, при клике (открытие панелей/модалок) и при Esc.
  * Не открывается, пока на экране открыта модалка/оверлей ([data-overlay]).
  */
-export function CustomTooltip({ id, content, children, className, side = "top", align = "center" }: CustomTooltipProps) {
+export function CustomTooltip({ id, content, children, className, style: triggerStyle, side = "top", align = "center" }: CustomTooltipProps) {
   const triggerRef = useRef<HTMLSpanElement>(null);
   const openTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const closeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -193,6 +196,7 @@ export function CustomTooltip({ id, content, children, className, side = "top", 
       data-testid={id}
       ref={triggerRef}
       className={cn("group/tt relative inline-flex items-center outline-none", className)}
+      style={triggerStyle}
       onMouseEnter={openSoon}
       onMouseLeave={() => {
         suppressRef.current = false;

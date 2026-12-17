@@ -3,7 +3,7 @@
 // данные от службы по пайпу и сюда не обращается.
 
 #[cfg(windows)]
-pub use crate::smart_core::{smart_for, DiskSmart};
+pub use crate::smart_core::smart_for;
 
 /// Не-Windows: SMART через WMI/IOCTL недоступен — всегда «данных нет».
 #[cfg(not(windows))]

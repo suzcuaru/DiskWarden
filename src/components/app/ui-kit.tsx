@@ -13,7 +13,7 @@ import { ProgressBar } from "./ui/progress-bar";
 import { RingProgress } from "./ui/ring-progress";
 import { SwitchRow } from "./ui/switch-row";
 import { ConfirmDialog } from "./ui/confirm-dialog";
-import { usageLevel, lifeLevel, tempLevelTone, toneText, toneFill, USAGE_WARN, USAGE_CRIT, TEMP_WARN, TEMP_CRIT, type Tone } from "@/lib/levels";
+import { usageLevel, lifeLevel, tempLevelTone, toneText, toneFill, TEMP_WARN, TEMP_CRIT, type Tone } from "@/lib/levels";
 
 // ─────────────── Реэкспорт дизайн-системы: единая точка импорта для секций ───────────────
 
@@ -66,7 +66,7 @@ export function RingGaugeCenter({ percent, total, used, size = 112 }: { percent:
         stroke={11}
         arcClassName={toneText[tone]}
         testId="ring-gauge-center"
-        center={<span className={cn("text-lg font-bold leading-none tabular-nums", toneText[tone])}>{percent.toFixed(0)} %</span>}
+        center={<span className={cn("text-2xl font-semibold tracking-tight leading-none tabular-nums", toneText[tone])}>{percent.toFixed(0)}<span className="align-top text-sm font-medium text-muted-foreground"> %</span></span>}
       />
       <div className="max-w-full text-center text-[10px] leading-tight tabular-nums">
         <span className="font-medium text-muted-foreground">{used}</span>{" "}
@@ -168,7 +168,11 @@ export function PageHeader({ id, actions, testId }: PageHeaderProps) {
         window.dispatchEvent(new Event("dw-dbl"));
       }}
     >
-      {actions && <div className="ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-1.5 sm:gap-2">{actions}</div>}
+      {actions && (
+        // размер текста кнопок шапки единый — как у белых (text-xs); расстояние
+        // держим только между группами зелёных и белых элементов (просьба пользователя)
+        <div className="ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-1.5 sm:gap-2 [&_button]:text-xs">{actions}</div>
+      )}
     </div>
   );
   return bar ? createPortal(content, bar) : content;
@@ -439,13 +443,15 @@ export const HEALTH_META: Record<Health, { label: string; badge: string; dot: st
   unknown: { label: (() => t("SMART недоступен")), badge: "border-border bg-muted text-muted-foreground", dot: "bg-slate-400" },
 });
 
-/** Состояние здоровья: по просьбе пользователя — только цветной крупный текст, без панели-чипа. */
-export function HealthBadge({ health, className }: { health: Health; className?: string }) {
+/** Состояние здоровья: по просьбе пользователя — только цветной крупный текст, без панели-чипа.
+    cause — имя показателя вместо слова «Внимание/Критично» (какой SMART-атрибут или метрика испортила здоровье). */
+export function HealthBadge({ health, cause, className }: { health: Health; cause?: string | null; className?: string }) {
   const m = HEALTH_META[health];
   const tone = health === "healthy" ? "text-success" : health === "warning" ? "text-warning" : health === "critical" ? "text-destructive" : "text-muted-foreground";
+  const label = (health === "warning" || health === "critical") && cause ? cause : m.label;
   return (
     <span className={cn("text-sm font-semibold", tone, className)} data-testid={`health-badge-${health}`}>
-      {m.label}
+      {label}
     </span>
   );
 }
@@ -467,17 +473,14 @@ export function tempLevel(tempC: number): { badge: string; dot: string; note: st
 export function TemperatureBadge({ tempC, className }: { tempC: number; className?: string }) {
   const level = tempLevel(tempC);
   return (
-    <CustomTooltip
-      id={`temp-hint-${tempC}`}
-      content={<>{t("Температура носителя (SMART-атрибут 194):")}{" "}<b>{tempC}  °C </b>  — {level.note}{t(". Обновляется движком при опросе дисков.")}</>}
+    <span
+      className={cn("text-sm font-semibold leading-none tabular-nums", toneText[tempLevelTone(tempC)], className)}
+      data-testid="temperature-badge"
+      aria-label={t("Температура {v1} градусов Цельсия", { v1: (tempC) })}
+     
     >
-      <span
-        className={cn("text-sm font-semibold leading-none tabular-nums", toneText[tempLevelTone(tempC)], className)}
-        data-testid="temperature-badge"
-        aria-label={t("Температура {v1} градусов Цельсия", { v1: (tempC) })}
-      >
-        {tempC} °C</span>
-    </CustomTooltip>
+      {tempC} °C
+    </span>
   );
 }
 
@@ -502,8 +505,8 @@ export type AlertLevel = "warning" | "critical" | null;
 export function diskAlertLevel(disk: { health: Health; usagePercent: number; temperatureC: number | null }): AlertLevel {
   const usage = disk.usagePercent;
   const temp = disk.temperatureC;
-  if (disk.health === "critical" || usage >= USAGE_CRIT || (temp !== null && temp >= TEMP_CRIT)) return "critical";
-  if (disk.health === "warning" || usage >= USAGE_WARN || (temp !== null && temp >= TEMP_WARN)) return "warning";
+  if (disk.health === "critical" || usageLevel(usage) === "danger" || (temp !== null && temp >= TEMP_CRIT)) return "critical";
+  if (disk.health === "warning" || usageLevel(usage) === "warning" || (temp !== null && temp >= TEMP_WARN)) return "warning";
   return null;
 }
 
@@ -622,7 +625,11 @@ export function DiskPicker({ id, label, disks, value, onChange }: { id: string; 
               type="button"
               id={`${id}-${d.code}`}
               aria-pressed={on}
-              onClick={() => toggle(d.id)}
+              onClick={(e) => {
+                // выделение чипа — только Ctrl+клик (ставит и снимает); ПКМ не используется
+                if (!e.ctrlKey && !e.metaKey) return;
+                toggle(d.id);
+              }}
               className={cn(
                 "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs transition-colors",
                 on ? "border-success/50 bg-success/10 text-success" : "border-border bg-muted/30 text-muted-foreground hover:bg-accent hover:text-foreground"

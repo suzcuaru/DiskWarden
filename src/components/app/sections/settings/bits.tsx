@@ -38,7 +38,7 @@ export function PathChip({ id, label, value }: { id: string; label: string; valu
   return (
     <div id={id} className="flex items-center justify-between gap-2 rounded-xl border border-border bg-muted/25 px-3 py-2">
       <span className="shrink-0 text-xs text-muted-foreground">{label}</span>
-      <code className={cn("truncate font-mono text-[11px] text-foreground/80")} title={value}>{value}</code>
+      <code className={cn("truncate font-mono text-[11px] text-foreground/80")}>{value}</code>
     </div>
   );
 }

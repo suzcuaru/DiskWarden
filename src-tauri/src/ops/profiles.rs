@@ -119,7 +119,7 @@ pub fn list() -> Vec<Profile> {
                 continue;
             }
             let sub = format!(r"{profile_list}\{sid}");
-            let sub_wide: Vec<u16> = sub.encode_utf16().chain(std::iter::once(0)).collect();
+            let _sub_wide: Vec<u16> = sub.encode_utf16().chain(std::iter::once(0)).collect();
             let mut image_buf = [0u16; 1024];
             let mut cb = ((image_buf.len() * 2) as u32) - 2;
             let mut dtype = REG_VALUE_TYPE::default();

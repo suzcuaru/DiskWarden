@@ -69,7 +69,7 @@ pub(crate) async fn api_logs_get(State(st): State<SharedState>, Query(q): Query<
 }
 
 pub(crate) async fn api_logs_delete(State(st): State<SharedState>) -> Response {
-    let mut conn = st.db.0.lock().unwrap_or_else(|p| p.into_inner());
+    let conn = st.db.0.lock().unwrap_or_else(|p| p.into_inner());
     let deleted = conn.execute("DELETE FROM EventLog", []).unwrap_or(0) as i64;
     db::log_event(&conn, "system", "info", &format!("Журнал очищен вручную — удалено {deleted} записей"), None);
     Json(json!({ "ok": true, "deleted": deleted })).into_response()

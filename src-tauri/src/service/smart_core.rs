@@ -808,7 +808,7 @@ pub fn set_ttl(sec: u64) {
 pub fn smart_for(letter: &str) -> DiskSmart {
     let letter = letter.trim_end_matches(':').to_uppercase();
     let ttl = TTL_SEC.load(std::sync::atomic::Ordering::SeqCst);
-    let mut guard = CACHE.lock().unwrap_or_else(|p| p.into_inner());
+    let guard = CACHE.lock().unwrap_or_else(|p| p.into_inner());
     if let Some((t, m)) = &*guard {
         if t.elapsed().as_secs() < ttl {
             if let Some(s) = m.get(&format!("{letter}:")) {

@@ -257,11 +257,11 @@ export function ArchiveSection({ state, refresh }: ArchiveSectionProps) {
             >
               <div className="space-y-3">
                 <div className="flex min-w-0 items-center gap-2 text-xs" id={`archive-paths-${r.id}`}>
-                  <Badge variant="neutral" className="min-w-0 font-mono" title={r.sourcePath}>
+                  <Badge variant="neutral" className="min-w-0 font-mono">
                     <span className="truncate">{r.sourcePath}</span>
                   </Badge>
                   <ArrowRight className="h-3.5 w-3.5 shrink-0 text-success" />
-                  <Badge variant="accent" className="min-w-0 font-mono" title={r.targetPath}>
+                  <Badge variant="accent" className="min-w-0 font-mono">
                     <span className="truncate">{r.targetPath}</span>
                   </Badge>
                 </div>
@@ -474,7 +474,7 @@ export function ArchiveSection({ state, refresh }: ArchiveSectionProps) {
                     <tr key={f.fromPath} className="border-t border-border">
                       <td className="max-w-40 truncate px-2.5 py-1.5 font-medium">{f.name}</td>
                       <td className="px-2.5 py-1.5 text-right font-mono text-muted-foreground tabular-nums">{fmtBytes(f.size)}</td>
-                      <td className="hidden max-w-48 truncate px-2.5 py-1.5 font-mono text-muted-foreground/80 sm:table-cell" title={f.toPath}>{f.toPath}</td>
+                      <td className="hidden max-w-48 truncate px-2.5 py-1.5 font-mono text-muted-foreground/80 sm:table-cell">{f.toPath}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -512,7 +512,7 @@ export function ArchiveSection({ state, refresh }: ArchiveSectionProps) {
           <FormField label={t("Источник")} hint={draft.scheduleMode === "onconnect" ? t("Папка на устройстве; пусто — вся память телефона или корень флешки") : t("Папка, из которой перемещаются файлы")} hintId="archive-source-hint" htmlFor="archive-source-input">
             <div className="flex items-center gap-2">
               <Input id="archive-source-input" value={draft.sourcePath} onChange={(e) => setDraft({ ...draft, sourcePath: e.target.value })} placeholder={draft.scheduleMode === "onconnect" ? t("DCIM/Camera") : "\\NAS-HOME\\Media\\Downloads"} className="font-mono text-xs" />
-              <Button id="archive-source-browse" variant="outline" size="icon" disabled={pickingField !== null || draft.scheduleMode === "onconnect"} title={t("Выбрать папку в проводнике")} aria-label={t("Выбрать папку")} onClick={async () => { setPickingField("source"); try { const picked = await pickFolder(); if (picked) setDraft((d) => ({ ...d, sourcePath: picked })); } finally { setPickingField(null); } }}>
+              <Button id="archive-source-browse" variant="outline" size="icon" disabled={pickingField !== null || draft.scheduleMode === "onconnect"} aria-label={t("Выбрать папку")} onClick={async () => { setPickingField("source"); try { const picked = await pickFolder(); if (picked) setDraft((d) => ({ ...d, sourcePath: picked })); } finally { setPickingField(null); } }}>
                 {pickingField === "source" ? <Spinner className="h-4 w-4" /> : <FolderOpen className="h-4 w-4" />}
               </Button>
             </div>
@@ -520,7 +520,7 @@ export function ArchiveSection({ state, refresh }: ArchiveSectionProps) {
           <FormField label={t("Приёмник")} hint={t("Корень архива; внутри создаются Год\\Месяц\\День + index.MD")} hintId="archive-target-hint" htmlFor="archive-target-input">
             <div className="flex items-center gap-2">
               <Input id="archive-target-input" value={draft.targetPath} onChange={(e) => setDraft({ ...draft, targetPath: e.target.value })} placeholder="\\NAS-HOME\Archive" className="font-mono text-xs" />
-              <Button id="archive-target-browse" variant="outline" size="icon" disabled={pickingField !== null} title={t("Выбрать папку в проводнике")} aria-label={t("Выбрать папку")} onClick={async () => { setPickingField("target"); try { const picked = await pickFolder(); if (picked) setDraft((d) => ({ ...d, targetPath: picked })); } finally { setPickingField(null); } }}>
+              <Button id="archive-target-browse" variant="outline" size="icon" disabled={pickingField !== null} aria-label={t("Выбрать папку")} onClick={async () => { setPickingField("target"); try { const picked = await pickFolder(); if (picked) setDraft((d) => ({ ...d, targetPath: picked })); } finally { setPickingField(null); } }}>
                 {pickingField === "target" ? <Spinner className="h-4 w-4" /> : <FolderOpen className="h-4 w-4" />}
               </Button>
             </div>

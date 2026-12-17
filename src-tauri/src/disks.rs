@@ -1,7 +1,6 @@
 // Реальные диски системы: логические тома через Win32 API, метаданные носителя
 // (модель, тип SSD/HDD/NVMe) через WMI, температура — см. smart.rs.
 use crate::dto::RealDisk;
-use crate::smart;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Instant;
@@ -335,6 +334,26 @@ pub fn enumerate() -> Vec<RealDisk> {
         } else {
             "healthy".to_string()
         };
+        // причина статуса: имя показателя, который «испортил» здоровье, — показывается
+        // в интерфейсе вместо слов «Внимание/Критично» (по просьбе пользователя)
+        let health_cause = if health == "critical" || health == "warning" {
+            let (t_lim, u_lim) = if health == "critical" { (75, 98.0) } else { (65, 93.0) };
+            if temperature.unwrap_or(0) >= t_lim {
+                Some("Температура".to_string())
+            } else if usage_pct >= u_lim {
+                Some("Занятость".to_string())
+            } else {
+                // SMART: сначала критичный атрибут, затем предупреждение
+                smart
+                    .attrs
+                    .iter()
+                    .find(|a| a.status == "critical")
+                    .or_else(|| smart.attrs.iter().find(|a| a.status == "caution"))
+                    .map(|a| a.name.clone())
+            }
+        } else {
+            None
+        };
 
         let name = if is_net {
             let short = target
@@ -377,6 +396,7 @@ pub fn enumerate() -> Vec<RealDisk> {
             temperature_c: temperature,
             smart_supported,
             health,
+            health_cause,
             latency_ms: (latency * 10.0).round() / 10.0,
             drive_life: if is_net { None } else { smart.drive_life },
         });
@@ -447,6 +467,7 @@ pub fn enumerate() -> Vec<RealDisk> {
             temperature_c: None,
             smart_supported: false,
             health: "unknown".into(),
+            health_cause: None,
             latency_ms: 0.0,
             drive_life: None,
         });

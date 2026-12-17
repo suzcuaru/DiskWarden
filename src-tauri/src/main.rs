@@ -28,6 +28,7 @@ mod client_shell;
 mod db;
 mod disks;
 mod dto;
+mod dwm;
 mod engine;
 mod headless;
 #[cfg(windows)]
@@ -46,6 +47,7 @@ mod mtp;
 mod notify;
 mod ops;
 mod os_support;
+mod presence;
 mod routes;
 #[cfg(windows)]
 pub mod service_host;
@@ -53,6 +55,7 @@ pub mod service_host;
 #[path = "service/smart_core.rs"]
 mod smart_core;
 mod smart;
+mod svcctl;
 mod update;
 mod webaccess;
 #[cfg(all(windows, feature = "gui"))]
@@ -68,6 +71,7 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "gui")]
 use std::sync::Arc;
 
 // API модулей для внешних вызовов
@@ -90,25 +94,71 @@ pub fn set_poll_ttl(sec: u64) {
     let _ = sec;
 }
 
+/// Паники — в panic.log рядом с базей. Файл, а не EventLog: паника может
+/// случиться при удержанном замке базы. Затем стандартный вывод в stderr.
+fn install_panic_logger() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let payload = info.payload();
+        let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = payload.downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "паника без сообщения".to_string()
+        };
+        let thread = std::thread::current();
+        let line = format!(
+            "{}\t{}\t{}\t{}\n",
+            chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
+            thread.name().unwrap_or("-"),
+            info.location().map(|l| l.to_string()).unwrap_or_default(),
+            msg.replace('\n', " ")
+        );
+        if let Some(dir) = db::data_dir() {
+            let path = dir.join("panic.log");
+            // файл не растёт бесконечно: больше 1 МБ — начинаем заново
+            if std::fs::metadata(&path).map(|m| m.len() > 1_048_576).unwrap_or(false) {
+                let _ = std::fs::remove_file(&path);
+            }
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+                use std::io::Write;
+                let _ = f.write_all(line.as_bytes());
+            }
+        }
+        previous(info);
+    }));
+}
+
 /// Общая инициализация ядра для режимов с backend (служба, headless):
 /// настройки-интервалы, сброс зависшей индексации. Клиент её НЕ вызывает —
 /// он не работает с базей напрямую, всё делает служба.
 pub fn init_core() {
     let conn = db::open();
+    // одноразовые настройки из установщика службы (install-settings.ini)
+    dwm::apply_install_settings(&conn);
     if db::get_setting(&conn, "engineStartedAt").is_none() {
         db::set_setting(&conn, "engineStartedAt", &db::now_ms().to_string());
         db::log_event(&conn, "system", "info", "DiskWarden 2.0 (Rust) запущен — диски определяются с системы", None);
     }
     let s0 = db::get_settings(&conn);
-    activity::set_interval(s0.pollActivitySec as u64);
+    activity::configure(s0.pollActivitySec as u64, s0.serviceIdleActivitySec as u64);
+    presence::set_poll_sec(s0.pollStateSec);
+    presence::set_background(s0.serviceBackground);
+    presence::started();
     set_poll_ttl(s0.pollTempSec as u64);
     disks::set_detect_removable(s0.detectRemovable);
     // сброс зависшего статуса индексации (если приложение завершилось во время скана)
     let _ = conn.execute("UPDATE DiskIndex SET status='idle' WHERE status='scanning'", []);
+    // то же для источников контент-индексации Ф1 (IdxSource)
+    let _ = conn.execute("UPDATE IdxSource SET status='idle' WHERE status='scanning'", []);
+    // OCR-пак (Ф2): поднять sidecar llama-server, если пак установлен и включён
+    crate::ops::ocr_pack::autostart(&conn);
     drop(conn);
 }
 
 fn main() {
+    install_panic_logger();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if cli_lan(&args) {
         return;
@@ -264,17 +314,14 @@ fn main_gui() {
                 show_window(app, None);
             }
         }))
-        .register_uri_scheme_protocol(client_shell::SCHEME, |ctx, request| {
-            let path = request.uri().path().to_string();
-            // /api/*: маршруты окна/диалогов — сам клиент, остальное — служба по пайпу
-            if path.starts_with("/api/") {
-                return match client_routes::handle_local(&path, &request) {
-                    Some(r) => r,
-                    None => client_shell::proxy_to_service(&request),
-                };
-            }
+        // Обработчик протокола — асинхронный: ответ отдаёт фоновый поток.
+        // Синхронный выполнялся в главном (STA) потоке WebView2: создание окна
+        // «Анализ места» внутри него намертво вешало клиент (вместе с «выходом»
+        // и всеми вкладками), а каждый запрос к службе и долгий скан блокировали
+        // интерфейс.
+        .register_asynchronous_uri_scheme_protocol(client_shell::SCHEME, |ctx, request, responder| {
             let ui_dir: Arc<std::path::PathBuf> = ctx.app_handle().state::<client_shell::UiDir>().0.clone();
-            client_shell::serve_static(&ui_dir, &path)
+            std::thread::spawn(move || responder.respond(client_shell::handle(&ui_dir, &request)));
         })
         .setup(move |app| {
             let ui = ui_dir(app.handle());
@@ -283,6 +330,10 @@ fn main_gui() {
             // сетевые диски пользовательской сессии → служба по пайпу
             #[cfg(windows)]
             crate::client_disks::spawn_report();
+            // heartbeat: по нему служба видит, что приложение открыто, и проверяет
+            // диски с полным темпом; без клиента переходит в экономный режим
+            #[cfg(windows)]
+            crate::client_shell::spawn_heartbeat();
 
             let url: tauri::Url = format!("{}/", client_shell::base_url()).parse().unwrap();
             #[cfg(windows)]
@@ -304,6 +355,8 @@ fn main_gui() {
                 .min_inner_size(960.0, 640.0)
                 .resizable(true)
                 .center()
+                // подложка — фон темы: иначе при изменении размера окна открытый край белеет
+                .background_color(client_shell::background_color(client_shell::theme_is_dark()))
                 .visible(false)
                 .on_page_load(move |w, _| {
                     if !EXITING.load(Ordering::SeqCst) && !start_minimized {
@@ -330,7 +383,7 @@ fn main_gui() {
             {
                 let _ = tray_panel::NATIVE_MENU.set(menu.clone());
             }
-            let tray = TrayIconBuilder::with_id("main")
+            let _tray = TrayIconBuilder::with_id("main")
                 .icon(icon)
                 .tooltip("DiskWarden")
                 .show_menu_on_left_click(false)

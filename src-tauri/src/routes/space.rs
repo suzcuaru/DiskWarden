@@ -16,6 +16,39 @@ use super::{bad, not_found, SharedState};
 /// Кэш последних анализов по дискам (живёт до пересканирования или удаления файлов).
 static SPACE_CACHE: std::sync::Mutex<Option<std::collections::HashMap<String, ops::SpaceScan>>> = std::sync::Mutex::new(None);
 
+/// Дешёвый справочник «id/код диска → путь тома» для прогресса и отмены.
+/// Раньше КАЖДЫЙ опрос прогресса (раз в 300 мс) делал полный `disks::enumerate()`
+/// (Win32 + WMI + SMART) прямо в обработчике: во время обхода тома это занимает
+/// секунды, воркеры runtime забивались, запросы копились и забивали пул соединений
+/// браузера — прогресс стоял на 0 %, а окно выглядело зависшим до конца обхода.
+static SPACE_TARGETS: std::sync::Mutex<Option<std::collections::HashMap<String, String>>> = std::sync::Mutex::new(None);
+
+/// Запомнить том диска (записывается один раз при запуске анализа).
+fn space_targets_remember(disk: &crate::dto::RealDisk) {
+    SPACE_TARGETS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get_or_insert_with(std::collections::HashMap::new)
+        .extend([(disk.id.to_lowercase(), disk.target.clone()), (disk.code.to_lowercase(), disk.target.clone())]);
+}
+
+fn space_target_cached(disk_key: &str) -> Option<String> {
+    SPACE_TARGETS.lock().unwrap_or_else(|p| p.into_inner()).as_ref().and_then(|m| m.get(&disk_key.to_lowercase()).cloned())
+}
+
+/// Путь тома по id/коду диска: мгновенно из справочника; если анализа этого диска
+/// ещё не было — полный `enumerate()`, но в отдельном потоке (не блокирует runtime).
+async fn space_target_of(disk_key: &str) -> Option<String> {
+    if let Some(t) = space_target_cached(disk_key) {
+        return Some(t);
+    }
+    let key = disk_key.to_string();
+    tokio::task::spawn_blocking(move || crate::disks::enumerate().into_iter().find(|d| d.id == key || d.code == key).map(|d| d.target))
+        .await
+        .ok()
+        .flatten()
+}
+
 fn space_cache_get(disk_id: &str) -> Option<ops::SpaceScan> {
     SPACE_CACHE
         .lock()
@@ -40,23 +73,30 @@ fn space_cache_drop(disk_id: &str) {
 }
 
 /// После удаления правим кэш анализа на месте: сами объекты и их потомки
-/// убираются, размеры вычитаются из предков, свободное место растёт.
-/// Полный перескан тома не нужен.
-fn space_cache_apply_deletions(disk_id: &str, paths: &[String], freed: i64) {
+/// убираются, их размер вычитается из ВСЕХ предков, свободное место растёт.
+/// Полный перескан тома не нужен. `items` — (путь, освобождено байт): для папки
+/// точный рекурсивный размер берётся из кэша, для файла — из `items`
+/// (файлы в кэше не лежат).
+fn space_cache_apply_deletions(disk_id: &str, items: &[(String, i64)]) {
     let mut guard = SPACE_CACHE.lock().unwrap_or_else(|p| p.into_inner());
     let Some(scan) = guard.as_mut().and_then(|m| m.get_mut(disk_id)) else {
         return;
     };
     let norm = |p: &str| p.trim_end_matches(['\\', '/']).to_string();
-    let targets: Vec<(String, i64, i64)> = paths
+    let mut targets: Vec<(String, i64, i64)> = items
         .iter()
-        .filter_map(|p| {
+        .map(|(p, freed)| {
             let n = norm(p);
-            // размер берём из кэша (папка) — файлы в кэше не лежат, для них объект уже удалён
-            let hit = scan.dirs.iter().find(|d| norm(&d.p) == n);
-            Some((n, hit.map(|d| d.s).unwrap_or(0), hit.map(|d| d.f).unwrap_or(0)))
+            match scan.dirs.iter().find(|d| norm(&d.p) == n) {
+                Some(d) => (n, d.s, d.f),
+                // отдельный файл: размер передал вызывающий (metadata до удаления), файлов — 1
+                None => (n, (*freed).max(0), 1),
+            }
         })
         .collect();
+    // цель внутри другой цели (выделили папку и её потомка) считается один раз — по внешней
+    let all: Vec<String> = targets.iter().map(|(t, _, _)| t.clone()).collect();
+    targets.retain(|(t, _, _)| !all.iter().any(|p| p != t && t.starts_with(&format!("{p}\\"))));
     scan.dirs.retain(|d| {
         let n = norm(&d.p);
         !targets.iter().any(|(t, _, _)| n == *t || n.starts_with(&format!("{t}\\")))
@@ -66,7 +106,10 @@ fn space_cache_apply_deletions(disk_id: &str, paths: &[String], freed: i64) {
         let mut ds = 0i64;
         let mut df = 0i64;
         for (t, s, f) in &targets {
-            if n.starts_with(&format!("{t}\\")) {
+            // d — предок удалённого объекта: цель лежит ВНУТРИ d.
+            // (Раньше условие было перевёрнуто — вычитали из потомков, которых уже
+            // убрал retain, поэтому размеры родителей оставались старыми.)
+            if t.starts_with(&format!("{n}\\")) {
                 ds += s;
                 df += f;
             }
@@ -74,16 +117,18 @@ fn space_cache_apply_deletions(disk_id: &str, paths: &[String], freed: i64) {
         d.s = (d.s - ds).max(0);
         d.f = (d.f - df).max(0);
     }
-    scan.free_bytes += freed.max(0);
-    let df: i64 = targets.iter().map(|(_, _, f)| f).sum();
-    scan.files = (scan.files - df).max(0);
+    let freed_total: i64 = targets.iter().map(|(_, s, _)| s).sum();
+    let files_total: i64 = targets.iter().map(|(_, _, f)| f).sum();
+    scan.free_bytes += freed_total.max(0);
+    scan.files = (scan.files - files_total).max(0);
 }
 
 /// Запустить (или вернуть из кэша) анализ структуры тома: папки с размерами.
 pub(crate) async fn api_space_scan(State(_st): State<SharedState>, body: Option<Json<Value>>) -> Response {
     let Json(body) = body.unwrap_or(Json(json!({})));
-    let disks = crate::disks::enumerate();
     let disk_id = body.get("diskId").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+    // enumerate() делает Win32/WMI/SMART-запросы — только в отдельном потоке
+    let disks = tokio::task::spawn_blocking(crate::disks::enumerate).await.unwrap_or_default();
     let Some(disk) = disks.iter().find(|d| d.id == disk_id || d.code == disk_id).cloned() else {
         return not_found("Диск не найден");
     };
@@ -93,23 +138,89 @@ pub(crate) async fn api_space_scan(State(_st): State<SharedState>, body: Option<
             return Json(serde_json::to_value(&cached).unwrap_or(json!({}))).into_response();
         }
     }
+    // прогресс и отмена больше не будут перечислять диски — том уже известен
+    space_targets_remember(&disk);
     // обход тома блокирующий и долгий — в отдельном потоке
     let scan = match tokio::task::spawn_blocking(move || ops::scan_space(&disk)).await {
         Ok(s) => s,
         Err(_) => return bad("Анализ прерван"),
     };
-    space_cache_put(scan.clone());
+    space_cache_store(&scan);
     Json(serde_json::to_value(&scan).unwrap_or(json!({}))).into_response()
+}
+
+/// Быстрый обзор одного уровня папок без подсчёта размеров: `read_dir` одного каталога,
+/// без рекурсивного обхода тома. Используется окном очистки — дерево появляется
+/// мгновенно. Если анализ пространства уже делался, размер из кэша используется
+/// ТОЛЬКО для сортировки (самые крупные сверху), в ответе он не нужен для показа.
+pub(crate) async fn api_space_browse(body: Option<Json<Value>>) -> Response {
+    let Json(body) = body.unwrap_or(Json(json!({})));
+    let disk_key = body.get("diskId").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+    let Some(target) = space_target_of(&disk_key).await else {
+        return not_found("Диск не найден");
+    };
+    let requested = body.get("path").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).unwrap_or(&target).to_string();
+    // не даём ListDir за пределы тома: путь обязан начинаться с его корня
+    let norm = |p: &str| p.trim_end_matches(['\\', '/']).to_lowercase();
+    if norm(&requested) != norm(&target) && !norm(&requested).starts_with(&format!("{}\\", norm(&target))) {
+        return super::bad("Путь вне диска");
+    }
+    let key = disk_key.to_lowercase();
+    let cached = space_cache_get(&key);
+    // живое дерево: пока полный анализ не готов, размеры берём из частичного среза
+    let partial = if cached.is_none() { ops::space_partial_get(&target) } else { None };
+    let path = requested.clone();
+    let entries = tokio::task::spawn_blocking(move || {
+        // один проход по кэшу вместо линейного поиска на каждую папку
+        let sizes: std::collections::HashMap<String, i64> = if let Some(s) = cached.as_ref() {
+            s.dirs.iter().map(|d| (norm(&d.p), d.s)).collect()
+        } else if let Some(p) = partial.as_ref() {
+            p.dirs.iter().map(|d| (norm(&d.p), d.s)).collect()
+        } else {
+            Default::default()
+        };
+        let mut out: Vec<Value> = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(&path) {
+            for e in rd.flatten() {
+                if !e.file_type().map(|t| t.is_dir()).unwrap_or(false) { continue; }
+                let p = e.path().to_string_lossy().to_string();
+                let size = sizes.get(&norm(&p)).copied();
+                out.push(json!({ "n": e.file_name().to_string_lossy().to_string(), "p": p, "s": size }));
+                if out.len() >= 500 { break; }
+            }
+        }
+        // крупные папки сверху (размер есть только если анализ уже делался)
+        // папки с известным размером первыми (крупные сверху), остальные — по имени в конце
+        out.sort_by(|a, b| {
+            let sa = a.get("s").and_then(|v| v.as_i64()).unwrap_or(-1);
+            let sb = b.get("s").and_then(|v| v.as_i64()).unwrap_or(-1);
+            sb.cmp(&sa).then_with(|| a["n"].as_str().unwrap_or("").cmp(b["n"].as_str().unwrap_or("")))
+        });
+        out
+    })
+    .await
+    .unwrap_or_default();
+    Json(json!({ "path": requested, "entries": entries })).into_response()
+}
+
+/// Полный результат — в кэш. Отменённый обход даёт неполное дерево: его не запоминаем
+/// и сбрасываем прежний кэш диска, иначе при следующем открытии окно покажет
+/// устаревшие частичные данные как будто это результат анализа.
+fn space_cache_store(scan: &ops::SpaceScan) {
+    if scan.cancelled {
+        space_cache_drop(&scan.disk_id);
+    } else {
+        space_cache_put(scan.clone());
+    }
 }
 
 /// Живой прогресс анализа тома (опрос ~300 мс, пока POST /space/scan выполняется).
 pub(crate) async fn api_space_progress(Query(q): Query<HashMap<String, String>>) -> Response {
     let disk_id = q.get("diskId").cloned().unwrap_or_default();
-    let disks = crate::disks::enumerate();
-    let Some(disk) = disks.iter().find(|d| d.id == disk_id || d.code == disk_id) else {
+    let Some(target) = space_target_of(&disk_id).await else {
         return not_found("Диск не найден");
     };
-    match ops::space_progress_get(&disk.target) {
+    match ops::space_progress_get(&target) {
         Some(p) => Json(serde_json::to_value(&p).unwrap_or(json!({}))).into_response(),
         None => Json(json!({ "done": true })).into_response(),
     }
@@ -119,11 +230,10 @@ pub(crate) async fn api_space_progress(Query(q): Query<HashMap<String, String>>)
 pub(crate) async fn api_space_cancel(body: Option<Json<Value>>) -> Response {
     let Json(body) = body.unwrap_or(Json(json!({})));
     let disk_id = body.get("diskId").and_then(|v| v.as_str()).unwrap_or_default();
-    let disks = crate::disks::enumerate();
-    let Some(disk) = disks.iter().find(|d| d.id == disk_id || d.code == disk_id) else {
+    let Some(target) = space_target_of(&disk_id).await else {
         return not_found("Диск не найден");
     };
-    ops::space_cancel(&disk.target);
+    ops::space_cancel(&target);
     Json(json!({ "ok": true })).into_response()
 }
 
@@ -138,21 +248,28 @@ pub(crate) async fn api_space_list(Query(q): Query<HashMap<String, String>>) -> 
         .iter()
         .map(|d| json!({ "n": d.p.rsplit('\\').next().unwrap_or(&d.p), "d": true, "s": d.s, "f": d.f, "p": d.p }))
         .collect();
-    // файлы папки — ленивый обход одного уровня
-    let mut files_json: Vec<serde_json::Value> = Vec::new();
-    for e in walkdir::WalkDir::new(&path).max_depth(1).into_iter().filter_map(|e| e.ok()) {
-        if !e.file_type().is_file() {
-            continue;
+    // файлы папки — ленивый обход одного уровня (в отдельном потоке: папка с сотнями
+    // тысяч файлов перечисляется долго, воркер runtime блокировать нельзя)
+    let list_path = path.clone();
+    let files_json: Vec<serde_json::Value> = tokio::task::spawn_blocking(move || {
+        let mut out = Vec::new();
+        for e in walkdir::WalkDir::new(&list_path).max_depth(1).into_iter().filter_map(|e| e.ok()) {
+            if !e.file_type().is_file() {
+                continue;
+            }
+            let Ok(md) = e.metadata() else { continue };
+            out.push(json!({
+                "n": e.file_name().to_string_lossy(),
+                "d": false,
+                "s": md.len() as i64,
+                "f": 1,
+                "m": md.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64).unwrap_or(0),
+            }));
         }
-        let Ok(md) = e.metadata() else { continue };
-        files_json.push(json!({
-            "n": e.file_name().to_string_lossy(),
-            "d": false,
-            "s": md.len() as i64,
-            "f": 1,
-            "m": md.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64).unwrap_or(0),
-        }));
-    }
+        out
+    })
+    .await
+    .unwrap_or_default();
     let entries: Vec<serde_json::Value> = dirs.into_iter().chain(files_json).collect();
     Json(json!({ "entries": entries })).into_response()
 }
@@ -192,37 +309,68 @@ pub(crate) async fn api_space_delete(State(st): State<SharedState>, body: Option
     }
     // освобождённый объём — из кэша анализа (он уже посчитал каждую папку);
     // для отдельных файлов кэш не хранит размер — берём с диска до удаления
-    let freed_cached: i64 = {
+    let items: Vec<(String, i64)> = {
         let cached = space_cache_get(&disk_id);
         paths
             .iter()
             .map(|p| {
-                cached
+                let size = cached
                     .as_ref()
                     .and_then(|s| s.dirs.iter().find(|d| &d.p == p).map(|d| d.s))
-                    .unwrap_or_else(|| std::fs::metadata(p).map(|m| m.len() as i64).unwrap_or(0))
+                    .unwrap_or_else(|| std::fs::metadata(p).map(|m| m.len() as i64).unwrap_or(0));
+                (p.clone(), size)
             })
-            .sum()
+            .collect()
     };
-    let (deleted, freed, failed): (i64, i64, Vec<String>) = match mode.as_str() {
-        "permanent" => {
-            let (ok, freed, errs) = ops::delete_paths_permanent(&paths);
-            (ok, freed.max(0), errs)
-        }
-        _ => {
-            let ok = ops::recycle_paths(&paths);
-            if ok {
-                (paths.len() as i64, freed_cached, Vec::new())
-            } else {
-                (0, 0, vec!["Проводник отклонил удаление".to_string()])
+    let freed_cached: i64 = items.iter().map(|(_, s)| s).sum();
+    // удаление может идти минутами (десятки ГБ) — в отдельном потоке: обработчик
+    // не держит воркер runtime, остальные запросы (прогресс, состояние) не встают
+    let del_paths = paths.clone();
+    let del_mode = mode.clone();
+    let (deleted, freed, failed): (i64, i64, Vec<String>) =
+        match tokio::task::spawn_blocking(move || match del_mode.as_str() {
+            "permanent" => {
+                let (ok, freed, errs) = ops::delete_paths_permanent(&del_paths);
+                (ok, freed.max(0), errs)
             }
-        }
-    };
+            _ => {
+                if ops::recycle_paths(&del_paths) {
+                    (del_paths.len() as i64, freed_cached, Vec::new())
+                } else {
+                    (0, 0, vec!["Проводник отклонил удаление".to_string()])
+                }
+            }
+        })
+        .await
+        {
+            Ok(v) => v,
+            Err(_) => (0, 0, vec!["Операция удаления прервана".to_string()]),
+        };
     // освобождённый объём: данные анализа точнее (папка посчитана целиком);
-    // metadata().len() у каталога даёт 0 — из-за этого «Удалено 1 (0 Б)»
-    let freed_bytes = if freed_cached > 0 { freed_cached } else if mode == "permanent" { freed } else { 0 };
-    // кэш не сбрасываем, а правим на месте — повторное открытие не запускает перескан
-    space_cache_apply_deletions(&disk_id, &paths, freed_bytes);
+    // metadata().len() у каталога даёт 0 — из-за этого «Удалено 1 (0 Б)».
+    // Ничего не удалили — значит и не освободили (иначе при отказе проводника
+    // писалось «Удалено 0 (N ГБ)»).
+    let freed_bytes = if deleted == 0 {
+        0
+    } else if freed_cached > 0 && failed.is_empty() {
+        // при частичном отказе freed_cached — сумма ВСЕХ выбранных, включая неудалённые:
+        // тогда честнее фактический объём (permanent) либо ноль (корзина)
+        freed_cached
+    } else if mode == "permanent" {
+        freed
+    } else {
+        0
+    };
+    // Кэш не сбрасываем, а правим на месте — повторное открытие не запускает перескан.
+    // При частичных отказах неизвестно, какие пути остались, — сбрасываем кэш диска,
+    // чтобы дерево не показывало удалённое и не скрывало оставшееся.
+    if deleted > 0 {
+        if failed.is_empty() {
+            space_cache_apply_deletions(&disk_id, &items);
+        } else {
+            space_cache_drop(&disk_id);
+        }
+    }
     let sev = if failed.is_empty() { "success" } else { "warning" };
     {
         let conn = st.db.0.lock().unwrap_or_else(|p| p.into_inner());
@@ -349,10 +497,15 @@ pub(crate) async fn api_space_move(State(st): State<SharedState>, body: Option<J
     .unwrap_or(0);
     // источник исчез — правим кэш; если назначение на том же диске, размеры в нём устарели
     let same_disk = dest.trim_start_matches(['\\', '/']).get(..1).is_some_and(|c| disk_id.get(..1).is_some_and(|d| c.eq_ignore_ascii_case(d)));
-    if same_disk {
+    if moved == 0 {
+        // ничего не переместилось — кэш остаётся верным
+    } else if same_disk || moved != paths.len() as i64 {
+        // часть объектов могла остаться (имя занято в назначении) — точечно не поправить
         space_cache_drop(&disk_id);
     } else {
-        space_cache_apply_deletions(&disk_id, &paths, freed_cached);
+        // размеры папок возьмёт из кэша сам space_cache_apply_deletions
+        let items: Vec<(String, i64)> = paths.iter().map(|p| (p.clone(), 0)).collect();
+        space_cache_apply_deletions(&disk_id, &items);
     }
     {
         let conn = st.db.0.lock().unwrap_or_else(|p| p.into_inner());
@@ -392,7 +545,7 @@ pub(crate) async fn api_space_compress(State(st): State<SharedState>, body: Opti
             {
                 let mut archive = zip::ZipWriter::new(&mut zip_file);
                 let path = std::path::Path::new(&p);
-                if let Ok(entries) = zip_dir(&mut archive, path, name) {
+                if let Ok(_entries) = zip_dir(&mut archive, path, name) {
                     let _ = archive.finish();
                 }
                 // archive dropped here - zip_file borrow released
@@ -439,4 +592,134 @@ fn zip_dir(writer: &mut zip::ZipWriter<&mut std::fs::File>, base: &std::path::Pa
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// том T:\ — a (600 Б / 6 файлов, внутри b — 400 / 4) и c (400 / 4); корень 1000 / 10 */
+    fn scan_fixture(disk_id: &str) -> ops::SpaceScan {
+        ops::SpaceScan {
+            disk_id: disk_id.to_string(),
+            target: "T:\\".to_string(),
+            dirs: vec![
+                ops::DirStat { p: "T:\\".into(), s: 1000, f: 10 },
+                ops::DirStat { p: "T:\\a".into(), s: 600, f: 6 },
+                ops::DirStat { p: "T:\\a\\b".into(), s: 400, f: 4 },
+                ops::DirStat { p: "T:\\c".into(), s: 400, f: 4 },
+            ],
+            files: 10,
+            total_bytes: 2000,
+            free_bytes: 1000,
+            duration_ms: 0,
+            scanned_at: 0,
+            cancelled: false,
+            ext_stats: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn cancelled_scan_is_not_cached() {
+        let mut s = scan_fixture("rt-space-cancelled");
+        s.cancelled = true;
+        space_cache_store(&s);
+        assert!(space_cache_get(&s.disk_id).is_none(), "отменённый обход не должен оставаться в кэше");
+        s.cancelled = false;
+        space_cache_store(&s);
+        assert!(space_cache_get(&s.disk_id).is_some(), "полный обход должен попасть в кэш");
+        s.cancelled = true;
+        space_cache_store(&s);
+        assert!(space_cache_get(&s.disk_id).is_none(), "отмена должна сбрасывать прежний кэш диска");
+    }
+
+    fn dir_of(scan: &ops::SpaceScan, p: &str) -> (i64, i64) {
+        scan.dirs.iter().find(|d| d.p == p).map(|d| (d.s, d.f)).unwrap_or_else(|| panic!("папка {p} должна остаться в кэше"))
+    }
+
+    #[test]
+    fn space_targets_lookup_by_id_and_code_case_insensitive() {
+        let disk = crate::db::testkit::fake_disk("rt-space-id-7", "Q:", "Q:\\", "local");
+        space_targets_remember(&disk);
+        assert_eq!(space_target_cached("rt-space-id-7").as_deref(), Some("Q:\\"));
+        assert_eq!(space_target_cached("RT-SPACE-ID-7").as_deref(), Some("Q:\\"), "поиск по id не зависит от регистра");
+        assert_eq!(space_target_cached("q:").as_deref(), Some("Q:\\"), "по коду (букве) том находим без enumerate()");
+        assert_eq!(space_target_cached("rt-space-no-such-disk"), None);
+    }
+
+    #[tokio::test]
+    async fn space_target_of_unknown_disk_is_none() {
+        // диска нет ни в справочнике, ни в системе → None (запасной enumerate в отдельном потоке)
+        assert_eq!(space_target_of("rt-space-no-such-disk").await, None);
+    }
+
+    #[test]
+    fn deletions_subtract_from_all_ancestors() {
+        let id = "rt-space-cache-ancestors";
+        space_cache_put(scan_fixture(id));
+        // удалили T:\a целиком (600 Б, 6 файлов)
+        space_cache_apply_deletions(id, &[("T:\\a".to_string(), 600)]);
+        let scan = space_cache_get(id).expect("кэш диска остаётся — перескан не нужен");
+        assert!(scan.dirs.iter().all(|d| d.p != "T:\\a" && d.p != "T:\\a\\b"), "папка и её потомок убраны из дерева");
+        assert_eq!(dir_of(&scan, "T:\\"), (400, 4), "размер и число файлов вычтены из предка");
+        assert_eq!(dir_of(&scan, "T:\\c"), (400, 4), "соседняя ветка не тронута");
+        assert_eq!((scan.free_bytes, scan.files), (1600, 4));
+    }
+
+    #[test]
+    fn deleting_file_updates_its_parents() {
+        let id = "rt-space-cache-file";
+        space_cache_put(scan_fixture(id));
+        // отдельный файл: размер в кэше не хранится — его передал обработчик (metadata до удаления)
+        space_cache_apply_deletions(id, &[("T:\\a\\b\\big.iso".to_string(), 300)]);
+        let scan = space_cache_get(id).unwrap();
+        assert_eq!(dir_of(&scan, "T:\\a\\b"), (100, 3));
+        assert_eq!(dir_of(&scan, "T:\\a"), (300, 5));
+        assert_eq!(dir_of(&scan, "T:\\"), (700, 9));
+        assert_eq!((scan.free_bytes, scan.files), (1300, 9));
+    }
+
+    #[test]
+    fn nested_targets_counted_once() {
+        let s = scan_fixture("rt-space-nested");
+        space_cache_put(s.clone());
+        // папка и её потомок в одном запросе: удаляется 600, а не 600 + 400
+        space_cache_apply_deletions(&s.disk_id, &[("T:\\a".into(), 0), ("T:\\a\\b".into(), 0)]);
+        let scan = space_cache_get(&s.disk_id).unwrap();
+        assert_eq!(dir_of(&scan, "T:\\"), (400, 4), "вложенная цель посчитана один раз");
+        assert_eq!(scan.free_bytes, 1600);
+        assert_eq!(scan.files, 4);
+    }
+
+    #[test]
+    fn deletions_never_go_below_zero() {
+        let id = "rt-space-cache-floor";
+        space_cache_put(scan_fixture(id));
+        // «неизвестный» объект с завышенным размером не должен увести предка в минус
+        space_cache_apply_deletions(id, &[("T:\\c".to_string(), 400), ("T:\\missing".to_string(), 5000)]);
+        let scan = space_cache_get(id).unwrap();
+        assert_eq!(dir_of(&scan, "T:\\"), (0, 5));
+        assert_eq!((scan.free_bytes, scan.files), (6400, 5));
+    }
+
+    #[test]
+    fn deletions_ignore_disk_without_cache() {
+        // кэша этого диска нет (например, сервер перезапускали) — просто ничего не делаем
+        space_cache_apply_deletions("rt-space-never-scanned", &[("T:\\a".to_string(), 600)]);
+        assert!(space_cache_get("rt-space-never-scanned").is_none());
+    }
+
+    #[test]
+    fn system_paths_are_protected() {
+        for p in [
+            "C:\\Windows", "C:\\Windows\\System32\\drivers", "C:\\Program Files\\App", "C:\\Program Files (x86)\\App",
+            "C:\\ProgramData\\x", "D:\\$Recycle.Bin\\S-1-5-18", "D:\\System Volume Information", "D:\\Recovery",
+            "C:\\Boot", "C:\\EFI\\Microsoft", "C:\\Users\\me\\usr\\bin", "C:\\Users\\me\\etc\\conf",
+        ] {
+            assert!(is_system_path(p), "{p} — системный путь, удалять нельзя");
+        }
+        for p in ["C:\\Users\\me\\Documents", "D:\\Games\\booter", "C:\\pagefile.sys", "D:\\MyWindowsStuff"] {
+            assert!(!is_system_path(p), "{p} — обычный путь");
+        }
+    }
 }

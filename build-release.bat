@@ -75,6 +75,24 @@ set SETUP=src-tauri\target\release\bundle\nsis\DiskWarden_%VERSION%_x64-setup.ex
 set EXE=src-tauri\target\release\diskwarden.exe
 if not exist "%SETUP%" (echo [X] Не найден установщик %SETUP% & exit /b 1)
 if not exist "%EXE%"    (echo [X] Не найден src-tauri\target\release\diskwarden.exe & exit /b 1)
+rem ---- [3/5] служба: отдельный установщик (без GUI) ---------------------
+echo [3/5] Служба: cargo --no-default-features + NSIS
+if exist "dst\DiskWarden-Service-Setup-%VERSION%.exe" del /q "dst\DiskWarden-Service-Setup-%VERSION%.exe" 2>nul
+if %SIGN%==0 goto svc_nosign
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-service-installer.ps1
+if errorlevel 1 goto svc_fail
+goto svc_ok
+:svc_nosign
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-service-installer.ps1 -NoSign
+if errorlevel 1 goto svc_fail
+goto svc_ok
+:svc_fail
+echo [X] Не собрался установщик службы
+exit /b 1
+:svc_ok
+set SVC_SETUP=dst\DiskWarden-Service-Setup-%VERSION%.exe
+if not exist "%SVC_SETUP%" (echo [X] Не найден установщик службы %SVC_SETUP% & exit /b 1)
+
 
 rem ---- [4/5] dst: установка + портативная ----------------------------------
 echo [4/5] Сборка dst\
@@ -101,6 +119,8 @@ call :sign_file "dst\DiskWarden-Setup-%VERSION%.exe"
 if errorlevel 1 goto fail
 call :sign_file "src-tauri\target\release\diskwarden.exe"
 if errorlevel 1 goto fail
+call :sign_file "%SVC_SETUP%"
+if errorlevel 1 goto fail
 rem пересобираем портативный zip уже с подписанным exe
 copy /y "%EXE%" "%PORTDIR%\DiskWarden.exe" >nul
 powershell -NoProfile -Command "Compress-Archive -Path '%PORTDIR%' -DestinationPath 'dst\DiskWarden-Portable-%VERSION%.zip' -Force"
@@ -119,6 +139,7 @@ echo.
 echo Версия: %VERSION%   Подпись: %SIGN%
 echo Установщик:  dst\DiskWarden-Setup-%VERSION%.exe
 echo Портативная: dst\DiskWarden-Portable-%VERSION%.zip
+echo Служба:     dst\DiskWarden-Service-Setup-%VERSION%.exe
 exit /b 0
 :fail
 if defined PORTDIR if exist "%PORTDIR%" rmdir /s /q "%PORTDIR%"

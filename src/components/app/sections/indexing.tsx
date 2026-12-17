@@ -3,283 +3,194 @@
 import { t, plural, numberLocale } from "@/lib/i18n";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Database, Eye, File, FileArchive, FileImage, FileText, FileVideo, FolderOpen, HardDriveDownload, Music, Network, RefreshCw, Search, SearchX, X } from "lucide-react";
+import {
+  Database,
+  File,
+  FileArchive,
+  FileImage,
+  FileText,
+  FileVideo,
+  FolderOpen,
+  FolderPlus,
+  HardDriveDownload,
+  Music,
+  Package,
+  RefreshCw,
+  Search,
+  SearchX,
+  TriangleAlert,
+  Trash2,
+  X,
+} from "lucide-react";
 import { toast } from "@/hooks/use-toast";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
 import { fmtAgo, fmtBytes, fmtDurationSec } from "@/lib/format";
-import { fetchJson, fetchJsonOk } from "@/lib/client-api";
+import { fetchJson, fetchJsonOk, pickFolder } from "@/lib/client-api";
 import { CustomSelect } from "../custom-select";
+import { InfoHint } from "../custom-tooltip";
 import { useReadOnly } from "@/components/app/access";
-import { Badge, DataTable, Th, EmptyState, LoadingRows, PageHeader, Panel, Segmented, Spinner, StatTile, SwitchRow } from "../ui-kit";
-import type { IndexDTO, IndexSearchDTO } from "@/lib/types";
+import {
+  Badge,
+  ConfirmDialog,
+  DataTable,
+  EmptyState,
+  LoadingRows,
+  PageHeader,
+  Panel,
+  ProgressBar,
+  Segmented,
+  Spinner,
+  StatTile,
+  SwitchRow,
+  Th,
+} from "../ui-kit";
+import type {
+  IndexFullSearchDTO,
+  IndexJobDTO,
+  IndexSourceDTO,
+  IndexStatusDTO,
+  OcrPackDTO,
+} from "@/lib/types";
 
 interface IndexSectionProps {
   refresh: () => Promise<void>;
 }
 
-/** Подразделы вкладки: мгновенный поиск и настройка индексов по дискам. */
+/** Подразделы вкладки: полнотекстовый поиск и настройка источников индексации. */
 type IndexView = "search" | "setup";
 
+/** Страница выдачи полнотекстового поиска; «Показать ещё» добавляет следующую. */
+const SEARCH_LIMIT = 50;
+
 export function IndexSection({ refresh }: IndexSectionProps) {
-  const [rows, setRows] = useState<IndexDTO[] | null>(null);
-  const [scanningId, setScanningId] = useState<string | null>(null);
-  const [togglingId, setTogglingId] = useState<string | null>(null);
   const [view, setView] = useState<IndexView>("search");
-
-  const load = useCallback(async () => {
-    const data = await fetchJson<IndexDTO[]>("/api/index");
-    if (data) setRows(data);
-  }, []);
-
-  useEffect(() => {
-    load();
-    const t = setInterval(load, 15000);
-    return () => clearInterval(t);
-  }, [load]);
-
-  const scan = async (row: IndexDTO) => {
-    setScanningId(row.diskId);
-    try {
-      const data = await fetchJson<{ filesCount: number; scanDurationSec: number; error?: string }>(`/api/index/${row.diskId}/scan`, { method: "POST" });
-      if (data && !data.error) {
-        toast({
-          title: t("Индексация {v1} завершена", { v1: (row.diskName) }),
-          description: t("{v1} файлов · {v2}{v3}", { v1: (data.filesCount.toLocaleString(numberLocale)), v2: (fmtDurationSec(data.scanDurationSec)), v3: (row.diskKind === "network" ? t(" (по сети)") : "") }),
-        });
-        await load();
-        await refresh();
-      } else if (data?.error) {
-        toast({ title: t("Ошибка индексации"), description: data.error, variant: "destructive" });
-        await load();
-      }
-    } catch {
-      toast({ title: t("Ошибка индексации"), description: t("Не удалось выполнить сканирование"), variant: "destructive" });
-      await load();
-    } finally {
-      setScanningId(null);
-    }
-  };
-
-  const toggle = async (row: IndexDTO, patch: { enabled?: boolean; watchChanges?: boolean }) => {
-    setTogglingId(row.diskId);
-    try {
-      await fetchJson(`/api/index/${row.diskId}`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(patch),
-      });
-      await load();
-      if (patch.enabled) {
-        toast({ title: t("Индекс {v1} включён", { v1: row.diskName }), description: t("Запущено первое сканирование — оно может занять много времени для больших дисков.") });
-        await scan(row);
-      }
-    } finally {
-      setTogglingId(null);
-    }
-  };
-
-  const totalFiles = rows?.reduce((a, r) => a + r.filesCount, 0) ?? 0;
-  const totalDb = rows?.reduce((a, r) => a + r.dbSizeMb, 0) ?? 0;
-  const watching = rows?.filter((r) => r.enabled && r.watchChanges).length ?? 0;
 
   return (
     <div className="space-y-5" data-testid="section-index">
       <PageHeader
         id="index-header"
-        title={t("Индексация дисков")}
+        title={t("Индексация")}
         description={t("Индекс делает поиск файлов мгновенным, не опрашивая сами диски. Индексы выключены по умолчанию — включите их на дисках, где нужен быстрый поиск.")}
-        hint={t("Быстрый полнотекстовый поиск по именам файлов. Наблюдение за изменениями обновляет индекс между сканированиями — для сетевых дисков рекомендуется отключить.")}
-        hintId="hint-index"
         actions={
-          <div className="flex items-center gap-2">
-            <Segmented<IndexView>
-              id="index-viewmode"
-              ariaLabel={t("Раздел индексации")}
-              value={view}
-              onChange={setView}
-              options={[
-                { value: "search", label: t("Поиск") },
-                { value: "setup", label: t("Настройка индекса") },
-              ]}
-            />
-            <Button id="btn-index-refresh" variant="outline" size="sm" onClick={load}>
-              <RefreshCw className="h-3.5 w-3.5" />
-              {t("Обновить")}</Button>
-          </div>
+          <Segmented<IndexView>
+            id="index-viewmode"
+            ariaLabel={t("Раздел индексации")}
+            value={view}
+            onChange={setView}
+            options={[
+              { value: "search", label: t("Поиск") },
+              { value: "setup", label: t("Настройка индекса") },
+            ]}
+          />
         }
       />
 
-      {/* подраздел «Поиск»: мгновенный поиск файлов по индексу */}
-      {view === "search" ? (
-        <FileSearch rows={rows} />
-      ) : (
-        <>
-      {/* сводка */}
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3" id="index-summary">
-        <StatTile id="index-summary-files" icon={<Database className="h-3.5 w-3.5 text-success" />} label={t("В индексе")} value={t("{v1} файлов", { v1: (totalFiles.toLocaleString(numberLocale)) })} />
-        <StatTile id="index-summary-db" icon={<Search className="h-3.5 w-3.5 text-teal-500" />} label={t("Размер БД индекса")} value={t("{v1} МБ", { v1: (totalDb.toFixed(1)) })} />
-        <StatTile id="index-summary-watch" icon={<Eye className="h-3.5 w-3.5 text-warning" />} label={t("Наблюдение активно")} value={t("{v1} дисков", { v1: (watching) })} />
-      </div>
-
-      {rows === null ? (
-        <LoadingRows rows={3} />
-      ) : rows.length === 0 ? (
-        <EmptyState
-          id="index-empty"
-          icon={<Database className="h-5 w-5" />}
-          title={t("Диски не найдены")}
-          description={t("Подключите диск — он появится здесь, и на нём можно будет включить индекс.")}
-        />
-      ) : (
-        <div className="grid grid-cols-1 gap-4 xl:grid-cols-2" id="index-grid">
-          {rows.map((r) => (
-            <Panel
-              key={r.diskId}
-              id={`index-card-${r.diskId}`}
-              testId="index-card"
-              className={cn(scanningId === r.diskId && "opacity-80")}
-              title={
-                <span className="flex items-center gap-2 truncate">
-                  {r.diskKind === "network" ? <Network className="h-3.5 w-3.5 shrink-0 text-teal-500" /> : <HardDriveDownload className="h-3.5 w-3.5 shrink-0 text-success" />}
-                  {r.diskName}
-                </span>
-              }
-              subtitle={<span className="truncate font-mono">{r.diskTarget}</span>}
-              actions={
-                <Badge
-                  variant={r.enabled ? "success" : "neutral"}
-                  dot
-                  id={`index-state-${r.diskId}`}
-                  testId={`index-state-${r.diskId}`}
-                >
-                  {r.enabled ? t("Индекс включён") : t("Индекс выключен")}
-                </Badge>
-              }
-              bodyClassName="p-4 pt-3"
-            >
-              <div className="space-y-3">
-                <div className="grid grid-cols-3 gap-2" id={`index-stats-${r.diskId}`}>
-                  <StatTile label={t("Файлов")} value={r.filesCount.toLocaleString(numberLocale)} className="px-3 py-2" />
-                  <StatTile label={t("Объём")} value={fmtBytes(r.totalBytes, 1)} className="px-3 py-2" />
-                  <StatTile label={t("БД индекса")} value={t("{v1} МБ", { v1: (r.dbSizeMb.toFixed(1)) })} className="px-3 py-2" />
-                </div>
-
-                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground" id={`index-status-${r.diskId}`}>
-                  <span>
-                    {r.enabled
-                      ? t("Сканировано:") + " " + fmtAgo(r.lastScanAt) + (r.scanDurationSec > 0 ? ` · ${fmtDurationSec(r.scanDurationSec)}` : "")
-                      : t("Поиск по этому диску недоступен, пока индекс выключен")}
-                    {r.diskKind === "network" && r.enabled ? t(" · по сети (медленнее)") : ""}
-                  </span>
-                  {r.enabled && (
-                    <span className={cn("inline-flex items-center gap-1 font-medium", r.status === "scanning" ? "text-warning" : "text-success")}>
-                      {r.status === "scanning" ? (
-                        <>
-                          <Spinner className="h-3 w-3" />
-                          {t("Сканирование…")}
-                        </>
-                      ) : (
-                        <>
-                          <span className="h-1.5 w-1.5 rounded-full bg-success" />
-                          {t("Готов")}
-                        </>
-                      )}
-                    </span>
-                  )}
-                </div>
-
-                <div className="rounded-lg border border-border bg-muted/30 px-3 py-2">
-                  <SwitchRow
-                    id={`index-watch-${r.diskId}`}
-                    label={t("Слежение за изменениями")}
-                    hint={r.diskKind === "network"
-                      ? t("По сети уведомления ненадёжны — индекс обновляется при пересканировании")
-                      : t("Обновляет индекс автоматически при изменении файлов")}
-                    checked={r.watchChanges}
-                    disabled={!r.enabled || togglingId === r.diskId}
-                    onChange={(v) => toggle(r, { watchChanges: v })}
-                  />
-                </div>
-
-                {r.enabled ? (
-                  <div className="flex gap-2">
-                    <Button id={`btn-index-scan-${r.diskId}`} className="flex-1" onClick={() => scan(r)} disabled={scanningId === r.diskId || r.status === "scanning"}>
-                      {scanningId === r.diskId || r.status === "scanning" ? <Spinner className="h-3.5 w-3.5" /> : <Search className="h-3.5 w-3.5" />}
-                      {scanningId === r.diskId ? t("Сканирование…") : t("Пересканировать")}
-                    </Button>
-                    <Button id={`btn-index-off-${r.diskId}`} variant="outline" disabled={togglingId === r.diskId || r.status === "scanning"} onClick={() => toggle(r, { enabled: false })}>
-                      {t("Выключить")}
-                    </Button>
-                  </div>
-                ) : (
-                  <Button id={`btn-index-on-${r.diskId}`} className="w-full" disabled={togglingId === r.diskId} onClick={() => toggle(r, { enabled: true })}>
-                    {togglingId === r.diskId ? <Spinner className="h-3.5 w-3.5" /> : <Database className="h-3.5 w-3.5" />}
-                    {t("Включить индекс")}
-                  </Button>
-                )}
-              </div>
-            </Panel>
-          ))}
-        </div>
-      )}
-
-      <div className="rounded-xl border border-dashed border-border bg-muted/30 px-4 py-3 text-xs leading-relaxed text-muted-foreground" id="index-note">
-        {t("Индекс: %ProgramData%\\DiskWarden\\data.db (таблица IndexedFile) — общий для всех пользователей. Большие тома (от 16 ТБ) включайте точечно.")}</div>
-        </>
-      )}
+      {view === "search" ? <FileSearch /> : <IndexSetup onChanged={refresh} />}
     </div>
   );
 }
 
-// ─────────────── Мгновенный поиск файлов по индексу ───────────────
+// ─────────────── Поиск: FTS5 по именам и содержимому файлов ───────────────
 
-function FileSearch({ rows }: { rows: IndexDTO[] | null }) {
+function FileSearch() {
   const [query, setQuery] = useState("");
-  const [diskId, setDiskId] = useState("");
-  const [data, setData] = useState<{ dto: IndexSearchDTO; disk: string } | null>(null);
   const [debounced, setDebounced] = useState("");
+  const [sourceId, setSourceId] = useState("");
+  const [sources, setSources] = useState<IndexSourceDTO[] | null>(null);
+  const [data, setData] = useState<{ key: string; dto: IndexFullSearchDTO } | null>(null);
+  const [loadingMore, setLoadingMore] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
+  const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const readOnly = useReadOnly();
 
-  /** Открыть проводник с выделенным файлом (клик по имени в результатах). */
-  const revealFile = async (dir: string, name: string) => {
+  const ready = debounced.length >= 2;
+  /** Ключ запроса (запрос + источник) — по нему отличаем свежий ответ от устаревшего. */
+  const key = `${debounced}\u0001${sourceId}`;
+
+  // источники для фильтра
+  useEffect(() => {
+    let cancelled = false;
+    fetchJson<IndexSourceDTO[]>("/api/index/sources").then((d) => {
+      if (!cancelled && Array.isArray(d)) setSources(d);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // debounce ввода: 250 мс после последнего нажатия
+  useEffect(() => {
+    debounceRef.current = setTimeout(() => setDebounced(query.trim()), 250);
+    return () => {
+      if (debounceRef.current) clearTimeout(debounceRef.current);
+    };
+  }, [query]);
+
+  // запрос к API: первая страница выдачи (короткий запрос не отправляется)
+  useEffect(() => {
+    if (debounced.length < 2) return;
+    let cancelled = false;
+    fetchJsonOk<IndexFullSearchDTO>(
+      `/api/index/full-search?q=${encodeURIComponent(debounced)}&limit=${SEARCH_LIMIT}&offset=0${sourceId ? `&sourceId=${encodeURIComponent(sourceId)}` : ""}`,
+    ).then((d) => {
+      if (!cancelled && d && Array.isArray(d.results)) setData({ key, dto: d });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [debounced, sourceId]);
+
+  const stale = ready && (!data || data.key !== key);
+  /** Свежая выдача; во время ввода показываем прошлую приглушённо. */
+  const shown = data ? data.dto : null;
+  const dimmed = ready && stale && !!data;
+
+  /** Enter — искать сразу, не дожидаясь debounce. */
+  const searchNow = () => {
+    if (debounceRef.current) {
+      clearTimeout(debounceRef.current);
+      debounceRef.current = null;
+    }
+    setDebounced(query.trim());
+  };
+
+  /** Открыть файл в проводнике (клик по имени в результатах). */
+  const revealFile = async (path: string) => {
     const r = await fetchJson<{ ok?: boolean; error?: string }>("/api/index/reveal", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ path: `${dir.replace(/[\\/]+$/, "")}\\${name}` }),
+      body: JSON.stringify({ path }),
     });
     if (!r?.ok) {
       toast({ title: t("Не удалось открыть файл в проводнике"), description: r?.error });
     }
   };
 
-  // debounce ввода
-  useEffect(() => {
-    const t = setTimeout(() => setDebounced(query.trim()), 250);
-    return () => clearTimeout(t);
-  }, [query]);
+  // «Показать ещё»: следующая страница, дописываем к результатам
+  const showMore = async () => {
+    if (!data || data.key !== key || loadingMore) return;
+    setLoadingMore(true);
+    const d = await fetchJsonOk<IndexFullSearchDTO>(
+      `/api/index/full-search?q=${encodeURIComponent(debounced)}&limit=${SEARCH_LIMIT}&offset=${data.dto.results.length}${sourceId ? `&sourceId=${encodeURIComponent(sourceId)}` : ""}`,
+    );
+    if (d && Array.isArray(d.results)) {
+      setData((prev) => {
+        if (!prev || prev.key !== key) return prev;
+        const seen = new Set(prev.dto.results.map((r) => r.fileId));
+        return {
+          key,
+          dto: { total: d.total, results: [...prev.dto.results, ...d.results.filter((r) => !seen.has(r.fileId))] },
+        };
+      });
+    }
+    setLoadingMore(false);
+  };
 
-  // запрос к API
-  useEffect(() => {
-    if (debounced.length < 2) return;
-    let cancelled = false;
-    fetchJsonOk<IndexSearchDTO>(`/api/index/search?q=${encodeURIComponent(debounced)}${diskId ? `&diskId=${diskId}` : ""}`).then((d) => {
-      if (!cancelled && d) setData({ dto: d, disk: diskId });
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [debounced, diskId]);
-
-  // производное состояние загрузки: ответ ещё не соответствует текущему запросу
-  const stale = debounced.length >= 2 && (!data || data.dto.query !== debounced || data.disk !== diskId);
-  const fresh = data && !stale && data.dto.query === debounced ? data.dto : null;
-
-  const diskOptions = [
-    { value: "", label: t("Все диски") },
-    ...(rows ?? []).filter((r) => r.enabled).map((r) => ({ value: r.diskId, label: r.diskName })),
+  const sourceOptions = [
+    { value: "", label: t("Все источники") },
+    ...(sources ?? []).filter((s) => s.enabled).map((s) => ({ value: s.id, label: s.path })),
   ];
 
   return (
@@ -299,6 +210,9 @@ function FileSearch({ rows }: { rows: IndexDTO[] | null }) {
               ref={inputRef}
               value={query}
               onChange={(e) => setQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") searchNow();
+              }}
               placeholder={t("Найти файл… например, отчёт или .pdf")}
               className="pl-9 pr-8"
               aria-label={t("Поиск файлов по индексу")}
@@ -320,37 +234,50 @@ function FileSearch({ rows }: { rows: IndexDTO[] | null }) {
             )}
           </div>
           <CustomSelect
-            id="index-search-disk"
+            id="index-search-source"
             compact
-            className="w-44"
-            ariaLabel={t("Диск для поиска")}
-            value={diskId}
-            onChange={setDiskId}
-            options={diskOptions}
+            className="w-56"
+            ariaLabel={t("Источник для поиска")}
+            value={sourceId}
+            onChange={setSourceId}
+            options={sourceOptions}
           />
         </div>
 
         <div className="min-h-[1rem] text-[11px] text-muted-foreground" id="index-search-status">
-          {debounced.length < 2 ? (
+          {!ready ? (
             <span>{t("Введите минимум 2 символа — поиск идёт по индексу мгновенно, диски не опрашиваются.")}</span>
           ) : stale ? (
             <span className="inline-flex items-center gap-1.5">
               <Spinner className="h-3 w-3" />
               {t("Поиск…")}</span>
-          ) : fresh ? (
+          ) : shown ? (
             <span data-testid="index-search-status">
-              {t("Найдено:")}{" "}<b className="text-foreground">{fresh.total.toLocaleString(numberLocale)}</b> {plural(fresh.total, "файл", "файла", "файлов")}
-              {fresh.truncated ? t(" · показаны первые {v1}", { v1: (fresh.results.length) }) : ""}
+              {t("Найдено:")}{" "}<b className="text-foreground">{shown.total.toLocaleString(numberLocale)}</b> {plural(shown.total, "файл", "файла", "файлов")}
             </span>
           ) : null}
         </div>
 
-        {debounced.length >= 2 && !stale && fresh && (
-          fresh.results.length === 0 ? (
-            <div className="flex flex-col items-center gap-2 rounded-lg border border-dashed border-border bg-muted/30 px-4 py-6 text-center text-xs text-muted-foreground" data-testid="index-search-empty">
-              <SearchX className="h-5 w-5 text-muted-foreground/60" />
-              {t("Ничего не найдено. Попробуйте более короткий запрос или выберите другой диск.")}</div>
-          ) : (
+        {!ready ? (
+          <EmptyState
+            id="index-search-idle"
+            testId="index-search-idle"
+            icon={<Search className="h-5 w-5" />}
+            title={t("Введите запрос")}
+            description={t("Поиск работает по индексу: имена файлов и их содержимое. Введите минимум 2 символа.")}
+          />
+        ) : !shown ? (
+          <LoadingRows rows={2} />
+        ) : shown.results.length === 0 && !dimmed ? (
+          <EmptyState
+            id="index-search-empty"
+            testId="index-search-empty"
+            icon={<SearchX className="h-5 w-5" />}
+            title={t("Ничего не найдено")}
+            description={t("Попробуйте более короткий запрос, проверьте раскладку или выберите другой источник.")}
+          />
+        ) : (
+          <div className={cn(dimmed && "pointer-events-none opacity-60")}>
             <DataTable
               testId="index-search-results"
               head={
@@ -359,28 +286,32 @@ function FileSearch({ rows }: { rows: IndexDTO[] | null }) {
                   <Th className="hidden sm:table-cell">{t("Папка")}</Th>
                   <Th className="text-right">{t("Размер")}</Th>
                   <Th className="hidden text-right md:table-cell">{t("Изменён")}</Th>
-                  <Th className="text-center">{t("Диск")}</Th>
+                  <Th className="text-center">{t("Тип")}</Th>
                 </tr>
               }
               rows={
                 <>
-                  {fresh.results.map((f) => (
-                    <tr key={f.id} className="border-t border-border transition-colors hover:bg-accent/40" data-testid="index-search-row">
-                      <td className="max-w-56 px-3 py-2 text-xs">
+                  {shown.results.map((f) => (
+                    <tr key={f.fileId} className="border-t border-border transition-colors hover:bg-accent/40" data-testid="index-search-row">
+                      <td className="max-w-72 px-3 py-2 text-xs">
                         <button
                           type="button"
                           data-testid="index-reveal-file"
-                          title={t("Показать в проводнике")}
                           disabled={readOnly}
-                          onClick={() => void revealFile(f.path, f.name)}
+                          onClick={() => void revealFile(f.path)}
                           className="flex w-full items-center gap-2 truncate rounded text-left font-medium text-foreground outline-none transition-colors hover:text-success focus-visible:ring-2 focus-visible:ring-ring/50 disabled:pointer-events-none disabled:opacity-50"
                         >
                           <ExtIcon ext={f.ext} />
                           <span className="truncate">{f.name}</span>
                         </button>
+                        {f.snippet && (
+                          <div className="mt-1 line-clamp-2 text-[11px] leading-snug text-muted-foreground" data-testid="index-search-snippet">
+                            <Snippet snippet={f.snippet} />
+                          </div>
+                        )}
                       </td>
                       <td className="hidden max-w-56 px-3 py-2 text-xs sm:table-cell">
-                        <div className="flex items-center gap-1 truncate font-mono text-[11px] text-muted-foreground" title={f.path}>
+                        <div className="flex items-center gap-1 truncate font-mono text-[11px] text-muted-foreground">
                           <FolderOpen className="h-3 w-3 shrink-0 text-muted-foreground/60" />
                           {f.path}
                         </div>
@@ -388,8 +319,8 @@ function FileSearch({ rows }: { rows: IndexDTO[] | null }) {
                       <td className="whitespace-nowrap px-2 py-2 text-right font-mono text-[11px] text-muted-foreground tabular-nums">{fmtBytes(f.sizeBytes, 1)}</td>
                       <td className="hidden whitespace-nowrap px-2 py-2 text-right font-mono text-[11px] text-muted-foreground md:table-cell">{fmtAgo(f.modifiedAt)}</td>
                       <td className="px-3 py-2 text-center">
-                        <Badge variant="neutral" className="max-w-32 text-[10px]" title={f.diskName}>
-                          <span className="truncate">{f.diskCode.toUpperCase()}</span>
+                        <Badge variant="neutral" className="max-w-24 text-[10px] uppercase">
+                          <span className="truncate">{f.ext}</span>
                         </Badge>
                       </td>
                     </tr>
@@ -397,10 +328,501 @@ function FileSearch({ rows }: { rows: IndexDTO[] | null }) {
                 </>
               }
             />
-          )
+            {shown.results.length < shown.total && (
+              <div className="pt-3 text-center">
+                <Button id="index-search-more" variant="outline" size="sm" disabled={loadingMore || dimmed} onClick={() => void showMore()} data-testid="index-search-more">
+                  {loadingMore ? <Spinner className="h-3.5 w-3.5" /> : <RefreshCw className="h-3.5 w-3.5" />}
+                  {t("Показать ещё")} ({shown.results.length.toLocaleString(numberLocale)} {t("из")} {shown.total.toLocaleString(numberLocale)})
+                </Button>
+              </div>
+            )}
+          </div>
         )}
       </div>
     </Panel>
+  );
+}
+
+/** Сниппет с маркерами <mark>…</mark> из бэкенда — рендер как настоящие React-элементы, не innerHTML. */
+function Snippet({ snippet }: { snippet: string }) {
+  const parts = snippet.split(/<\/?mark>/g);
+  return (
+    <>
+      {parts.map((part, i) =>
+        i % 2 === 1 ? (
+          <mark key={i} className="rounded-sm bg-warning/25 text-inherit">
+            {part}
+          </mark>
+        ) : (
+          <span key={i}>{part}</span>
+        ),
+      )}
+    </>
+  );
+}
+
+// ─────────────── Настройка индексации: источники, статус, OCR-пак ───────────────
+
+function IndexSetup({ onChanged }: { onChanged?: () => Promise<void> | void }) {
+  const [sources, setSources] = useState<IndexSourceDTO[] | null>(null);
+  const [status, setStatus] = useState<IndexStatusDTO | null>(null);
+  const [ocrPack, setOcrPack] = useState<OcrPackDTO | null>(null);
+  const [jobId, setJobId] = useState<string | null>(null);
+  const [job, setJob] = useState<IndexJobDTO | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [removing, setRemoving] = useState<IndexSourceDTO | null>(null);
+  const [newPath, setNewPath] = useState("");
+  const [newAuto, setNewAuto] = useState(true);
+  const [adding, setAdding] = useState(false);
+  const [picking, setPicking] = useState(false);
+
+  const loadSources = useCallback(async () => {
+    const d = await fetchJson<IndexSourceDTO[]>("/api/index/sources");
+    if (Array.isArray(d)) setSources(d);
+  }, []);
+
+  const loadStatus = useCallback(async () => {
+    const d = await fetchJsonOk<IndexStatusDTO>("/api/index/status");
+    if (d) setStatus(d);
+  }, []);
+
+  const loadOcrPack = useCallback(async () => {
+    const d = await fetchJsonOk<OcrPackDTO>("/api/index/ocr-pack");
+    if (d) setOcrPack(d);
+  }, []);
+
+  // первичная загрузка при открытии вкладки
+  useEffect(() => {
+    void loadSources();
+    void loadStatus();
+    void loadOcrPack();
+  }, [loadSources, loadStatus, loadOcrPack]);
+
+  // что-то сканируется: наш job, глобальный статус или отдельный источник
+  const scanning =
+    (status?.scanning ?? false) ||
+    jobId !== null ||
+    (sources ?? []).some((s) => s.status === "scanning");
+
+  // глобальный статус и счётчики: раз в секунду, пока идёт сканирование
+  useEffect(() => {
+    if (!scanning) return;
+    const iv = setInterval(() => {
+      void loadStatus();
+      void loadSources();
+    }, 1000);
+    return () => clearInterval(iv);
+  }, [scanning, loadStatus, loadSources]);
+
+  // поллинг активного job'а пересканирования: каждые 400 мс до done=true (паттерн sections/cleanup)
+  useEffect(() => {
+    if (!jobId) return;
+    let cancelled = false;
+    let finished = false;
+    const poll = async () => {
+      if (cancelled || finished) return;
+      const j = await fetchJsonOk<IndexJobDTO>(`/api/index/job?id=${encodeURIComponent(jobId)}`);
+      if (cancelled || finished || !j) return;
+      setJob(j);
+      if (j.done) {
+        finished = true;
+        setJobId(null);
+        setJob(null);
+        if (j.summary) {
+          toast({
+            title: t("Индексация завершена"),
+            description: t("{v1} файлов · {v2}", { v1: (j.summary.filesIndexed.toLocaleString(numberLocale)), v2: (fmtDurationSec(j.summary.durationSec)) }),
+          });
+        }
+        if (j.errors > 0) {
+          toast({ title: t("Индексация завершена с ошибками"), description: t("Ошибок: {v1}", { v1: (j.errors.toLocaleString(numberLocale)) }), variant: "destructive" });
+        }
+        await loadSources();
+        await loadStatus();
+        void onChanged?.();
+      }
+    };
+    void poll();
+    const iv = setInterval(() => void poll(), 400);
+    return () => {
+      cancelled = true;
+      clearInterval(iv);
+    };
+  }, [jobId, loadSources, loadStatus, onChanged]);
+
+  // тумблеры источника: PATCH {enabled?, auto?}
+  const patchSource = async (s: IndexSourceDTO, body: { enabled?: boolean; auto?: boolean }) => {
+    setBusyId(s.id);
+    try {
+      await fetchJson(`/api/index/sources/${encodeURIComponent(s.id)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      await loadSources();
+      await loadStatus();
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  // полный перескан источника: запуск job'а → поллинг в эффекте выше
+  const rescan = async (s: IndexSourceDTO) => {
+    setBusyId(s.id);
+    try {
+      const r = await fetchJson<{ ok?: boolean; jobId?: string; error?: string }>(`/api/index/sources/${encodeURIComponent(s.id)}/rescan`, { method: "POST" });
+      if (!r?.ok || !r.jobId) {
+        toast({ title: t("Не удалось запустить пересканирование"), description: r?.error, variant: "destructive" });
+        return;
+      }
+      setJob(null);
+      setJobId(r.jobId);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  // удаление источника (после подтверждения): DELETE удаляет и строки индекса
+  const confirmRemove = async () => {
+    const s = removing;
+    if (!s) return;
+    setBusyId(s.id);
+    try {
+      const r = await fetchJson<{ ok?: boolean; error?: string }>(`/api/index/sources/${encodeURIComponent(s.id)}`, { method: "DELETE" });
+      setRemoving(null);
+      if (!r?.ok) {
+        toast({ title: t("Не удалось удалить источник"), description: r?.error, variant: "destructive" });
+        return;
+      }
+      toast({ title: t("Источник удалён из индекса"), description: s.path });
+      await loadSources();
+      await loadStatus();
+      void onChanged?.();
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  // добавить папку: POST {kind:"folder", path}
+  const addFolder = async () => {
+    const path = newPath.trim();
+    if (!path) return;
+    setAdding(true);
+    try {
+      const r = await fetchJson<{ ok?: boolean; id?: string; error?: string }>("/api/index/sources", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ kind: "folder", path }),
+      });
+      if (!r?.ok) {
+        toast({ title: t("Не удалось добавить папку"), description: r?.error, variant: "destructive" });
+        return;
+      }
+      // авто-режим у нового источника включён по умолчанию; если тумблер снят — выключаем сразу
+      if (!newAuto && r.id) {
+        await fetchJson(`/api/index/sources/${encodeURIComponent(r.id)}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ auto: false }),
+        });
+      }
+      setNewPath("");
+      setNewAuto(true);
+      toast({ title: t("Папка добавлена в индекс"), description: path });
+      await loadSources();
+      await loadStatus();
+      void onChanged?.();
+    } finally {
+      setAdding(false);
+    }
+  };
+
+  // выбор пути: нативный диалог на машине с ядром; в веб-режиме — ручной ввод
+  const browseFolder = async () => {
+    setPicking(true);
+    try {
+      const picked = await pickFolder();
+      if (picked) setNewPath(picked);
+    } catch {
+      toast({ title: t("Не удалось открыть диалог выбора папки"), description: t("Введите путь к папке вручную"), variant: "destructive" });
+    } finally {
+      setPicking(false);
+    }
+  };
+
+  const totals = status?.totals;
+
+  return (
+    <div className="space-y-4" data-testid="index-setup">
+      {/* сводка по индексу */}
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4" id="index-setup-summary">
+        <StatTile id="index-summary-files" icon={<Database className="h-3.5 w-3.5 text-success" />} label={t("В индексе")} value={totals ? totals.files.toLocaleString(numberLocale) : "—"} />
+        <StatTile id="index-summary-pending" icon={<RefreshCw className="h-3.5 w-3.5 text-warning" />} label={t("В очереди")} value={totals ? totals.pending.toLocaleString(numberLocale) : "—"} />
+        <StatTile id="index-summary-failed" icon={<TriangleAlert className="h-3.5 w-3.5 text-destructive" />} label={t("С ошибками")} value={totals ? totals.failed.toLocaleString(numberLocale) : "—"} />
+        <StatTile id="index-summary-ocr" icon={<Package className="h-3.5 w-3.5 text-violet-500" />} label={t("OCR-очередь")} value={totals ? totals.ocrPending.toLocaleString(numberLocale) : "—"} />
+      </div>
+
+      {/* прогресс активного job'а пересканирования */}
+      {jobId && (
+        <Panel
+          id="index-job-progress"
+          testId="index-job-progress"
+          icon={<Spinner className="h-3.5 w-3.5 text-warning" />}
+          title={t("Идёт индексация")}
+          actions={job && job.errors > 0 ? <Badge variant="danger">{t("Ошибок: {v1}", { v1: (job.errors.toLocaleString(numberLocale)) })}</Badge> : undefined}
+        >
+          <div className="space-y-2">
+            <ProgressBar value={job && job.filesTotal > 0 ? (job.filesDone / job.filesTotal) * 100 : 0} ariaLabel={t("Прогресс индексации")} testId="index-job-bar" />
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
+              <span>
+                {job
+                  ? t("Файлы: {v1} из {v2} · {v3}", { v1: (job.filesDone.toLocaleString(numberLocale)), v2: (job.filesTotal.toLocaleString(numberLocale)), v3: (job.phase === "extract" ? t("Извлечение текста") : t("Сканирование файлов")) })
+                  : t("Запуск задачи…")}
+              </span>
+              {job?.currentPath && <span className="min-w-0 max-w-full truncate font-mono">{job.currentPath}</span>}
+            </div>
+          </div>
+        </Panel>
+      )}
+
+      {/* OCR-пак: в Ф1 — карточка-заглушка, установка/удаление — Ф2 */}
+      <Panel
+        id="index-ocr-card"
+        testId="index-ocr"
+        icon={<Package className="h-4 w-4 text-violet-500" />}
+        title={t("OCR-пак")}
+        hint={t("OCR-пак добавляет распознавание текста на картинках и в PDF без текстового слоя. Поиск по обычному тексту работает и без него.")}
+        hintId="hint-index-ocr"
+        actions={
+          ocrPack ? (
+            <Badge variant={ocrPack.installed ? "success" : "neutral"} dot testId="index-ocr-state">
+              {ocrPack.installed ? t("Установлен") : t("Не установлен")}
+            </Badge>
+          ) : undefined
+        }
+        bodyClassName="p-4 pt-3"
+      >
+        {ocrPack === null ? (
+          <div className="flex items-center gap-2 text-xs text-muted-foreground">
+            <Spinner className="h-3 w-3" />
+            {t("Проверяем…")}
+          </div>
+        ) : ocrPack.installed ? (
+          <div className="space-y-1 text-xs leading-relaxed text-muted-foreground" data-testid="index-ocr-installed">
+            <div>
+              {t("Распознавание текста на картинках и в PDF включено.")}
+              {ocrPack.version ? " " + t("Версия: {v1}", { v1: (ocrPack.version) }) : ""}
+            </div>
+            {ocrPack.path && <div className="truncate font-mono text-[11px]">{ocrPack.path}</div>}
+          </div>
+        ) : (
+          <div className="text-xs leading-relaxed text-muted-foreground" data-testid="index-ocr-missing">
+            {t("OCR-пак не установлен — поиск по тексту работает, распознавание картинок/PDF появится после установки пака.")}
+          </div>
+        )}
+      </Panel>
+
+      {/* добавить папку: нативный выбор пути или ручной ввод (веб-режим) */}
+      <Panel
+        id="index-add-card"
+        testId="index-add"
+        icon={<FolderPlus className="h-4 w-4 text-success" />}
+        title={t("Добавить папку")}
+        subtitle={t("Папка или сетевой путь будет проиндексирована целиком")}
+        bodyClassName="p-4 pt-3"
+      >
+        <div className="space-y-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <Input
+              id="index-add-path"
+              value={newPath}
+              onChange={(e) => setNewPath(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && newPath.trim()) void addFolder();
+              }}
+              placeholder={t("Путь к папке, например D:\\Docs или \\\\server\\share")}
+              className="min-w-0 flex-1 font-mono text-xs"
+              aria-label={t("Путь к папке")}
+              data-testid="index-add-path"
+            />
+            <Button id="index-add-browse" variant="outline" size="icon" disabled={picking || adding} aria-label={t("Выбрать папку")} onClick={() => void browseFolder()} data-testid="index-add-browse">
+              {picking ? <Spinner className="h-4 w-4" /> : <FolderOpen className="h-4 w-4" />}
+            </Button>
+            <Button id="index-add-submit" disabled={adding || !newPath.trim()} onClick={() => void addFolder()} data-testid="index-add-submit">
+              {adding ? <Spinner className="h-3.5 w-3.5" /> : <FolderPlus className="h-3.5 w-3.5" />}
+              {t("Добавить")}
+            </Button>
+          </div>
+          <div className="rounded-lg border border-border bg-muted/30 px-3 py-2">
+            <SwitchRow
+              id="index-add-auto"
+              label={t("Авто-индексация новых файлов")}
+              hint={t("Новые и изменённые файлы будут попадать в индекс автоматически")}
+              checked={newAuto}
+              onChange={setNewAuto}
+              mutedLabel
+              testId="index-add-auto"
+            />
+          </div>
+        </div>
+      </Panel>
+
+      {/* источники */}
+      {sources === null ? (
+        <LoadingRows rows={2} />
+      ) : sources.length === 0 ? (
+        <EmptyState
+          id="index-sources-empty"
+          testId="index-sources-empty"
+          icon={<Database className="h-5 w-5" />}
+          title={t("Источников индексации пока нет")}
+          description={t("Добавьте диск или папку — программа построит полнотекстовый индекс содержимого для мгновенного поиска.")}
+        />
+      ) : (
+        <div className="grid grid-cols-1 gap-4 xl:grid-cols-2" id="index-sources-grid">
+          {sources.map((s) => (
+            <SourceCard
+              key={s.id}
+              source={s}
+              busy={busyId === s.id || removing?.id === s.id}
+              onToggle={(patch) => void patchSource(s, patch)}
+              onRescan={() => void rescan(s)}
+              onRemove={() => setRemoving(s)}
+            />
+          ))}
+        </div>
+      )}
+
+      <ConfirmDialog
+        open={removing !== null}
+        id="index-source-remove"
+        title={t("Удалить источник из индекса?")}
+        body={removing ? t("Из индекса будут удалены {v1} и все его записи — файлы на диске не затрагиваются.", { v1: (removing.path) }) : undefined}
+        confirmLabel={t("Удалить")}
+        busy={busyId !== null}
+        onCancel={() => setRemoving(null)}
+        onConfirm={() => confirmRemove()}
+      />
+    </div>
+  );
+}
+
+// ─────────────── Карточка источника индексации ───────────────
+
+interface SourceCardProps {
+  source: IndexSourceDTO;
+  busy: boolean;
+  onToggle: (patch: { enabled?: boolean; auto?: boolean }) => void;
+  onRescan: () => void;
+  onRemove: () => void;
+}
+
+function SourceCard({ source: s, busy, onToggle, onRescan, onRemove }: SourceCardProps) {
+  return (
+    <Panel
+      id={`index-source-${s.id}`}
+      testId="index-source-card"
+      className={cn(busy && "opacity-80")}
+      title={
+        <span className="flex min-w-0 items-center gap-2">
+          {s.kind === "disk" ? <HardDriveDownload className="h-3.5 w-3.5 shrink-0 text-success" /> : <FolderOpen className="h-3.5 w-3.5 shrink-0 text-teal-500" />}
+          <span className="truncate font-mono text-xs">{s.path}</span>
+        </span>
+      }
+      actions={
+        <div className="flex items-center gap-1.5">
+          <Badge variant={s.kind === "disk" ? "neutral" : "teal"} testId={`index-source-kind-${s.id}`}>
+            {s.kind === "disk" ? t("Диск") : t("Папка")}
+          </Badge>
+          <SourceStatusBadge source={s} />
+        </div>
+      }
+      bodyClassName="p-4 pt-3"
+    >
+      <div className="space-y-3">
+        <div className="grid grid-cols-2 gap-2 sm:grid-cols-4" id={`index-source-stats-${s.id}`}>
+          <StatTile label={t("Файлов")} value={s.files.toLocaleString(numberLocale)} className="px-3 py-2" />
+          <StatTile label={t("В очереди")} value={s.pending.toLocaleString(numberLocale)} tone={s.pending > 0 ? "amber" : "default"} className="px-3 py-2" />
+          <StatTile label={t("С ошибками")} value={s.failed.toLocaleString(numberLocale)} tone={s.failed > 0 ? "red" : "default"} className="px-3 py-2" />
+          <StatTile label={t("OCR-очередь")} value={s.ocrPending.toLocaleString(numberLocale)} tone={s.ocrPending > 0 ? "violet" : "default"} className="px-3 py-2" />
+        </div>
+
+        {s.error && (
+          <div className="flex items-start gap-1.5 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-[11px] leading-snug text-destructive" data-testid="index-source-error">
+            <TriangleAlert className="mt-0.5 h-3 w-3 shrink-0" />
+            <span className="min-w-0 break-words">{s.error}</span>
+          </div>
+        )}
+
+        <div className="space-y-2 rounded-lg border border-border bg-muted/30 px-3 py-2">
+          <SwitchRow
+            id={`index-source-enabled-${s.id}`}
+            label={t("Индексировать источник")}
+            hint={s.status === "unavailable" ? t("Путь недоступен — проверьте, что диск или сетевая папка подключены") : undefined}
+            checked={s.enabled}
+            busy={busy}
+            onChange={(v) => onToggle({ enabled: v })}
+            testId={`index-source-enabled-${s.id}`}
+          />
+          <SwitchRow
+            id={`index-source-auto-${s.id}`}
+            label={t("Авто-индексация")}
+            hint={t("Новые и изменённые файлы будут попадать в индекс автоматически")}
+            checked={s.auto}
+            disabled={!s.enabled || busy}
+            onChange={(v) => onToggle({ auto: v })}
+            mutedLabel
+            testId={`index-source-auto-${s.id}`}
+          />
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2" id={`index-source-actions-${s.id}`}>
+          <span className="text-[11px] text-muted-foreground">
+            {t("Сканировано:")} {fmtAgo(s.lastScanAt)}
+          </span>
+          <span className="flex gap-2">
+            <Button id={`btn-index-rescan-${s.id}`} variant="outline" size="sm" disabled={busy || s.status === "scanning"} onClick={onRescan} data-testid="index-source-rescan">
+              {busy || s.status === "scanning" ? <Spinner className="h-3.5 w-3.5" /> : <RefreshCw className="h-3.5 w-3.5" />}
+              {t("Пересканировать")}
+            </Button>
+            <Button id={`btn-index-remove-${s.id}`} variant="outline" size="sm" disabled={busy} onClick={onRemove} aria-label={t("Удалить")} data-testid="index-source-remove">
+              <Trash2 className="h-3.5 w-3.5 text-destructive" />
+              {t("Удалить")}
+            </Button>
+          </span>
+        </div>
+      </div>
+    </Panel>
+  );
+}
+
+/** Статус источника: idle / scanning / unavailable (пояснение ошибки — через InfoHint, не title). */
+function SourceStatusBadge({ source: s }: { source: IndexSourceDTO }) {
+  const testId = `index-source-status-${s.id}`;
+  if (s.status === "unavailable" || s.error) {
+    return (
+      <span className="inline-flex items-center gap-1">
+        <Badge variant="danger" dot testId={testId}>
+          {t("Недоступен")}
+        </Badge>
+        {s.error && <InfoHint id={`index-source-err-${s.id}`} content={s.error} />}
+      </span>
+    );
+  }
+  if (s.status === "scanning") {
+    return (
+      <Badge variant="warning" dot testId={testId}>
+        <span className="inline-flex items-center gap-1">
+          <Spinner className="h-2.5 w-2.5" />
+          {t("Сканирование…")}
+        </span>
+      </Badge>
+    );
+  }
+  return (
+    <Badge variant={s.enabled ? "success" : "neutral"} dot testId={testId}>
+      {s.enabled ? t("Готов") : t("Выключен")}
+    </Badge>
   );
 }
 

@@ -23,7 +23,7 @@ pub fn settings_dto(st: &SharedState, full: bool) -> SettingsDTO {
     }
     s
 }
-pub(crate) fn disk_dto(conn: &rusqlite::Connection, d: &RealDisk, sparkline: Vec<HistoryPoint>) -> DiskDTO {
+pub(crate) fn disk_dto(_conn: &rusqlite::Connection, d: &RealDisk, sparkline: Vec<HistoryPoint>) -> DiskDTO {
     let used = d.total_bytes - d.free_bytes;
     let net = d.kind == "network";
     DiskDTO {
@@ -43,6 +43,7 @@ pub(crate) fn disk_dto(conn: &rusqlite::Connection, d: &RealDisk, sparkline: Vec
         usagePercent: if d.total_bytes > 0 { used as f64 * 100.0 / d.total_bytes as f64 } else { 0.0 },
         smartSupported: d.smart_supported,
         health: d.health.clone(),
+        healthCause: d.health_cause.clone(),
         isSystem: d.is_system,
         temperatureC: d.temperature_c,
         latencyMs: if net { d.latency_ms } else { 0.0 },
@@ -230,10 +231,11 @@ pub(crate) fn rule_dto(disks: &[RealDisk], row: &rusqlite::Row) -> rusqlite::Res
         kind: row.get::<_, Option<String>>(16)?.unwrap_or_else(|| "files".into()),
         diskIds: serde_json::from_str(&row.get::<_, Option<String>>(17)?.unwrap_or_else(|| "[]".into())).unwrap_or_default(),
         junkCategories: serde_json::from_str(&row.get::<_, Option<String>>(18)?.unwrap_or_else(|| "[]".into())).unwrap_or_default(),
+        archiveRuleId: row.get(21)?,
     })
 }
 
-pub(crate) const RULE_COLS: &str = "id,name,diskId,path,fileTypes,olderThanDays,triggerType,intervalHours,usagePercent,freeSpaceMb,includeSubfolders,deleteEmptyFolders,enabled,lastRunAt,lastRunResult,createdAt,kind,diskIds,junkCategories,scheduleDays,scheduleTime";
+pub(crate) const RULE_COLS: &str = "id,name,diskId,path,fileTypes,olderThanDays,triggerType,intervalHours,usagePercent,freeSpaceMb,includeSubfolders,deleteEmptyFolders,enabled,lastRunAt,lastRunResult,createdAt,kind,diskIds,junkCategories,scheduleDays,scheduleTime,archiveRuleId";
 
 /// Список из тела запроса: массив строк (или пусто).
 pub(crate) fn json_list(body: &Value, key: &str) -> String {

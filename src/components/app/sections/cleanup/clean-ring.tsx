@@ -24,7 +24,7 @@ export function CleanRing({ fraction, label, sub, running, percent, progressLabe
         />
         <div className="w-full min-w-0 space-y-0.5 text-center">
           {progressLabel ? (
-            <div className="truncate text-[11px] font-medium text-muted-foreground" title={progressLabel}>{progressLabel}</div>
+            <div className="truncate text-[11px] font-medium text-muted-foreground">{progressLabel}</div>
           ) : (
             <div className="text-[11px] text-muted-foreground/50">…</div>
           )}

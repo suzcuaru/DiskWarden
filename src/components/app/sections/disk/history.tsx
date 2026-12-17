@@ -4,23 +4,85 @@
 
 import { t, numberLocale } from "@/lib/i18n";
 
-import { useMemo } from "react";
-import { Activity, AlertTriangle, Database, HardDrive, Signal, Thermometer } from "lucide-react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Activity, AlertTriangle, Database, Signal, Thermometer } from "lucide-react";
 import { capFirst, cn } from "@/lib/utils";
 import { fmtBytes } from "@/lib/format";
 import { HistoryChart } from "../../history-chart";
 import { Segmented } from "../../custom-select";
 import { EmptyState, Panel, Spinner } from "../../ui-kit";
-import { ActivityChart, AttrTile, fmtRate, HealthHistoryChart, LifeHistoryChart, Range, SectorHistoryChart, signedDelta, signedNum, TempHistoryChart } from "./charts";
+import { ActivityChart, AttrTile, fmtRate, HealthHistoryChart, Range, SectorHistoryChart, signedDelta, signedNum, TempHistoryChart } from "./charts";
+import { MonthHeatmapGrid, type MonthCell } from "../heatmap";
+import { lifeLevel, usageLevel, type Tone } from "@/lib/levels";
 import { SmartUnavailableBox } from "./smart";
-import type { ActivityPoint, DiskDetailsDTO, DiskDTO, HistoryPoint } from "@/lib/types";
+import type { ActivityPoint, DiskDetailsDTO, DiskDTO, HistoryPoint, TempPoint } from "@/lib/types";
 // ─────────────── График истории ───────────────
 
+/** Месячная карта по точкам истории: одна ячейка = день, тон — по уровню показателя,
+    яркость — интенсивность. Выравнивание по понедельнику, как в карте событий журнала. */
+function buildMonthMap(
+  history: HistoryPoint[],
+  valueOf: (p: HistoryPoint) => number | null,
+  labelOf: (dayMs: number, v: number) => string,
+  toneOf: (v: number) => Tone,
+  /** худший день: для занятости — максимум, для ресурса — минимум */
+  worst: "max" | "min",
+  intensityOf: (v: number) => number,
+): { cells: (MonthCell | null)[]; weeks: number; monthLabels: (string | null)[] } {
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  const start0 = today.getTime() - 29 * 86400000;
+  const perDay = new Map<number, { v: number }>();
+  for (const p of history) {
+    if (p.t < start0) continue;
+    const d = new Date(p.t);
+    const day = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+    const v = valueOf(p);
+    if (v == null || !Number.isFinite(v)) continue;
+    const cur = perDay.get(day);
+    if (!cur) perDay.set(day, { v });
+    else if (worst === "max" ? v > cur.v : v < cur.v) cur.v = v;
+  }
+  const dow = (new Date(start0).getDay() + 6) % 7;
+  const gridStart = start0 - dow * 86400000;
+  const weeks = Math.ceil((30 + dow) / 7);
+  const cells: (MonthCell | null)[] = [];
+  const monthLabels: (string | null)[] = Array.from({ length: weeks }, () => null);
+  let lastMonth = -1;
+  for (let i = 0; i < weeks * 7; i++) {
+    const dayMs = gridStart + i * 86400000;
+    const d = new Date(dayMs);
+    if (dayMs >= start0 && d.getMonth() !== lastMonth) {
+      monthLabels[Math.floor(i / 7)] = d.toLocaleDateString(numberLocale, { month: "short" });
+      lastMonth = d.getMonth();
+    }
+    if (dayMs < start0 || dayMs > today.getTime()) { cells.push(null); continue; }
+    const b = perDay.get(dayMs);
+    if (!b) { cells.push(null); continue; }
+    cells.push({ day: d.toLocaleDateString(numberLocale), label: labelOf(dayMs, b.v), tone: toneOf(b.v), intensity: intensityOf(b.v) });
+  }
+  return { cells, weeks, monthLabels };
+}
+
 export function DiskHistoryBlock({ details, range, setRange, loading }: { details: DiskDetailsDTO; range: Range; setRange: (r: Range) => void; loading: boolean }) {
+  const [mode, setMode] = useState<"graph" | "map">("graph");
   const delta24 = useMemo(() => {
     if (details.sparkline.length < 2) return null;
     return details.sparkline[details.sparkline.length - 1].used - details.sparkline[0].used;
   }, [details]);
+  // карта: худшая занятость за каждый из последних 30 дней
+  const usageMap = useMemo(
+    () =>
+      buildMonthMap(
+        details.history,
+        (p) => (details.totalBytes > 0 ? (p.used / details.totalBytes) * 100 : null),
+        (dayMs, v) => `${new Date(dayMs).toLocaleDateString(numberLocale)} — ${t("занято")} ${Math.round(v)} %`,
+        usageLevel,
+        "max",
+        (v) => v / 100,
+      ),
+    [details.history, details.totalBytes],
+  );
 
   return (
     <Panel
@@ -29,17 +91,29 @@ export function DiskHistoryBlock({ details, range, setRange, loading }: { detail
       hintId="hint-history-range-tab"
       hint={t("Каждые несколько минут движок записывает точку занятости. Сетевые диски опрашиваются по SMB/NFS.")}
       actions={
-        <Segmented<Range>
-          id="history-range-tab"
-          ariaLabel={t("Период истории")}
-          value={range}
-          onChange={setRange}
-          options={[
-            { value: "day", label: t("24 часа") },
-            { value: "week", label: t("7 дней") },
-            { value: "month", label: t("30 дней") },
-          ]}
-        />
+        <div className="flex items-center gap-1.5">
+          <Segmented<"graph" | "map">
+            id="history-mode-tab"
+            ariaLabel={t("Режим отображения")}
+            value={mode}
+            onChange={setMode}
+            options={[
+              { value: "graph", label: t("График") },
+              { value: "map", label: t("Карта") },
+            ]}
+          />
+          <Segmented<Range>
+            id="history-range-tab"
+            ariaLabel={t("Период истории")}
+            value={range}
+            onChange={setRange}
+            options={[
+              { value: "day", label: t("24 часа") },
+              { value: "week", label: t("7 дней") },
+              { value: "month", label: t("30 дней") },
+            ]}
+          />
+        </div>
       }
       bodyClassName="space-y-3"
     >
@@ -47,6 +121,17 @@ export function DiskHistoryBlock({ details, range, setRange, loading }: { detail
         <div className="flex h-[260px] items-center justify-center" data-testid="history-loading">
           <Spinner className="text-muted-foreground" />
         </div>
+      ) : mode === "map" ? (
+        <MonthHeatmapGrid id="history-usage-map" cells={usageMap.cells} weeks={usageMap.weeks} monthLabels={usageMap.monthLabels} />
+      ) : details.history.length < 2 ? (
+        // одной точки мало: линия не строится, честнее сказать об этом, чем показывать пустые оси
+        <EmptyState
+          id="history-empty"
+          icon={<Database className="h-5 w-5" />}
+          title={t("Данные ещё копятся")}
+          description={t("Записи появляются каждые несколько минут — график построится после второй точки.")}
+          className="py-10"
+        />
       ) : (
         <HistoryChart points={details.history} range={range} />
       )}
@@ -155,16 +240,47 @@ export function HealthForecast({ details }: { details: DiskDetailsDTO }) {
   );
 }
 
-export function DiskHistoryTab({ details, disk, activity, range, setRange, loading, pollActivitySec }: {
+/** Ленивое монтирование нижних графиков: IntersectionObserver + плейсхолдер.
+    Тяжёлые recharts-панели внизу вкладки строятся только когда до них долистали —
+    первое открытие вкладки остаётся лёгким даже на слабых машинах. */
+function useInView(rootMargin = "300px") {
+  const ref = useRef<HTMLDivElement | null>(null);
+  const [inView, setInView] = useState(false);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || inView) return;
+    const io = new IntersectionObserver(
+      (entries) => { for (const e of entries) if (e.isIntersecting) { setInView(true); io.disconnect(); } },
+      { rootMargin },
+    );
+    io.observe(el);
+    return () => io.disconnect();
+  }, [inView, rootMargin]);
+  return { ref, inView };
+}
+
+function LazyChart({ id, height, children }: { id: string; height: number; children: ReactNode }) {
+  const { ref, inView } = useInView();
+  return (
+    <div ref={ref} id={id}>
+      {inView ? children : (
+        <div className="animate-pulse rounded-lg bg-muted/30" style={{ height }} data-testid={`${id}-placeholder`} />
+      )}
+    </div>
+  );
+}
+
+export function DiskHistoryTab({ details, disk, activity, temps, range, setRange, loading, pollActivitySec }: {
   details: DiskDetailsDTO;
   disk: DiskDTO;
   activity: ActivityPoint[];
+  temps: TempPoint[];
   range: Range;
   setRange: (r: Range) => void;
   loading: boolean;
   pollActivitySec: number;
 }) {
-  const hasTemp = details.history.some((p) => p.tempC != null);
+  const hasTemp = details.history.some((p) => p.tempC != null) || !!temps.length;
   const hasLife = details.history.some((p) => p.lifeP != null);
   // SMART-серии по записям истории (копятся с 2.6.0 — у старых точек null)
   const series = (k: "powerOnH" | "realloc" | "pending" | "uncorrect" | "tbw") =>
@@ -192,7 +308,7 @@ export function DiskHistoryTab({ details, disk, activity, range, setRange, loadi
           hint={t("Ключевые счётчики SMART на момент каждой записи истории. Данные копятся с этой версии DiskWarden.")}
           icon={<Database className="h-4 w-4 text-info" />}
         >
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-5" id="disk-tab-smart-tiles">
+          <div className="flex flex-wrap gap-3" id="disk-tab-smart-tiles">
             {/* плитки без данных не показываем — пустая панель только шумит */}
             <AttrTile id="smart-tile-hours" label={t("Наработка")} value={sHours.length ? `${sHours.at(-1)!.v.toLocaleString(numberLocale)} ч` : "—"} points={sHours} valueColor="var(--info)" delta={signedDelta(sHours, (d) => `${signedNum(d)} ч`)} />
             <AttrTile id="smart-tile-tbw" label={t("Всего записано")} value={sTbw.length ? fmtBytes(sTbw.at(-1)!.v, 1) : "—"} points={sTbw} valueColor="var(--chart-1)" delta={signedDelta(sTbw, (d) => (d >= 0 ? `+${fmtBytes(d, 1)}` : `−${fmtBytes(-d, 1)}`))} />
@@ -251,9 +367,9 @@ export function DiskHistoryTab({ details, disk, activity, range, setRange, loadi
         icon={<Thermometer className="h-4 w-4 text-warning" />}
       >
         {hasTemp ? (
-          <>
-            <TempHistoryChart points={details.history} range={range} />
-          </>
+          <LazyChart id="disk-tab-temp-chart" height={220}>
+            <TempHistoryChart points={details.history} range={range} temps={temps} />
+          </LazyChart>
         ) : (
           <EmptyState
             id="temp-history-empty"
@@ -265,36 +381,27 @@ export function DiskHistoryTab({ details, disk, activity, range, setRange, loadi
         )}
       </Panel>
 
-      {/* остаток ресурса (SMART) по записям истории */}
-      {hasLife && (
-        <Panel
-          id="disk-tab-life-history"
-          title={t("Ресурс носителя")}
-          hintId="hint-life-history"
-          hint={t("Остаток ресурса носителя (SMART) на момент каждой записи истории.")}
-          icon={<HardDrive className="h-4 w-4 text-success" />}
-        >
-          <LifeHistoryChart points={details.history} range={range} />
-        </Panel>
-      )}
-
-      {/* здоровье — сплошная, износ — пунктир; прогноз по накопленным замерам */}
+      {/* здоровье: месячная карта — тон по уровню ресурса за день */}
       {hasLife && (
         <>
           <Panel
             id="disk-tab-health-history"
             title={t("Здоровье и износ")}
             hintId="hint-health-history"
-            hint={t("Сплошная линия — остаток ресурса, пунктир — накопленный износ (100 минус остаток).")}
+            hint={t("Цвет ячейки — уровень остатка ресурса за день: зелёный — норма, жёлтый — внимание, красный — ресурс на исходе. Яркость — насколько ресурс израсходован.")}
             icon={<Activity className="h-4 w-4 text-success" />}
-            actions={
-              <span className="flex items-center gap-3 text-[11px] text-muted-foreground">
-                <span className="inline-flex items-center gap-1.5"><span className="h-0.5 w-4 bg-success" />{t("здоровье")}</span>
-                <span className="inline-flex items-center gap-1.5"><span className="border-t-2 border-dashed border-warning" />{t("износ")}</span>
-              </span>
-            }
           >
-            <HealthHistoryChart points={details.history} range={range} />
+            {(() => {
+              const map = buildMonthMap(
+                details.history,
+                (p) => (p.lifeP != null ? p.lifeP : null),
+                (dayMs, v) => `${new Date(dayMs).toLocaleDateString(numberLocale)} — ${t("ресурс")} ${Math.round(v)} %`,
+                lifeLevel,
+                "min",
+                (v) => (100 - v) / 100,
+              );
+              return <MonthHeatmapGrid id="history-health-map" cells={map.cells} weeks={map.weeks} monthLabels={map.monthLabels} />;
+            })()}
           </Panel>
         </>
       )}
@@ -315,7 +422,9 @@ export function DiskHistoryTab({ details, disk, activity, range, setRange, loadi
             </span>
           }
         >
-          <SectorHistoryChart points={details.history} range={range} />
+          <LazyChart id="disk-tab-sector-chart" height={180}>
+            <SectorHistoryChart points={details.history} range={range} />
+          </LazyChart>
         </Panel>
       )}
     </div>

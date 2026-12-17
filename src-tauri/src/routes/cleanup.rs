@@ -24,7 +24,7 @@ pub(crate) async fn api_junk_categories() -> Response {
     Json(list).into_response()
 }
 
-pub(crate) async fn api_cleanup_scan(State(st): State<SharedState>, body: Option<Json<Value>>) -> Response {
+pub(crate) async fn api_cleanup_scan(State(_st): State<SharedState>, body: Option<Json<Value>>) -> Response {
     let Json(body) = body.unwrap_or(Json(json!({})));
     // scope «system» — только системные категории (том Windows/профиль, загрузки);
     // scope «disks» — умный поиск мусора НА выбранных дисках (крупное/старое/известное)
@@ -199,7 +199,7 @@ pub(crate) async fn api_cleanup_run(State(st): State<SharedState>, body: Option<
     let mut per_disk: Vec<(String, i64, i64, i64)> = Vec::new();
     // примеры удалённых файлов (общие, уникальные, до 12)
     let mut samples: Vec<String> = Vec::new();
-    let total_steps = categories.len() as i64;
+    let _total_steps = categories.len() as i64;
     for (k, id) in categories.iter().enumerate() {
         let targets = junk_targets(id, &sel);
         mark(k as i64, files_total, freed_total, "");
@@ -327,7 +327,7 @@ pub(crate) async fn api_rules_post(State(st): State<SharedState>, body: Option<J
     let (Some(name), Some(path)) = (name, path) else {
         return bad("Укажите название и путь");
     };
-    let mut conn = st.db.0.lock().unwrap_or_else(|p| p.into_inner());
+    let conn = st.db.0.lock().unwrap_or_else(|p| p.into_inner());
     let id = db::new_id();
     let s = |k: &str, d: &str| body.get(k).and_then(|v| v.as_str()).map(String::from).unwrap_or_else(|| d.to_string());
     let opt_num = |k: &str| -> Option<i64> {
@@ -353,8 +353,8 @@ pub(crate) async fn api_rules_post(State(st): State<SharedState>, body: Option<J
         .filter(|s| !s.is_empty() && crate::engine::parse_hm(s).is_some())
         .map(String::from);
     let _ = conn.execute(
-        "INSERT INTO CleanupRule(id,name,diskId,path,fileTypes,olderThanDays,triggerType,intervalHours,usagePercent,freeSpaceMb,includeSubfolders,deleteEmptyFolders,enabled,createdAt,kind,diskIds,junkCategories,scheduleDays,scheduleTime)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
+        "INSERT INTO CleanupRule(id,name,diskId,path,fileTypes,olderThanDays,triggerType,intervalHours,usagePercent,freeSpaceMb,includeSubfolders,deleteEmptyFolders,enabled,createdAt,kind,diskIds,junkCategories,scheduleDays,scheduleTime,archiveRuleId)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
         params![
             id, name,
             body.get("diskId").and_then(|v| v.as_str()).filter(|s| !s.is_empty()),
@@ -374,6 +374,7 @@ pub(crate) async fn api_rules_post(State(st): State<SharedState>, body: Option<J
             junk_categories,
             sched_days,
             sched_time,
+            body.get("archiveRuleId").and_then(|v| v.as_str()).filter(|s| !s.is_empty()),
         ],
     );
     db::log_event(&conn, "system", "info", &format!("Создано правило очистки «{name}» → {path}"), None);
@@ -386,14 +387,14 @@ pub(crate) async fn api_rules_post(State(st): State<SharedState>, body: Option<J
 
 pub(crate) async fn api_rule_put(State(st): State<SharedState>, Path(id): Path<String>, body: Option<Json<Value>>) -> Response {
     let Json(body) = body.unwrap_or(Json(json!({})));
-    let mut conn = st.db.0.lock().unwrap_or_else(|p| p.into_inner());
+    let conn = st.db.0.lock().unwrap_or_else(|p| p.into_inner());
     let exists: bool = conn.query_row("SELECT 1 FROM CleanupRule WHERE id=?1", [&id], |_| Ok(true)).unwrap_or(false);
     if !exists {
         return not_found("Правило не найдено");
     }
     let mut sets: Vec<String> = Vec::new();
     let mut vals: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
-    let mut add = |sets: &mut Vec<String>, vals: &mut Vec<Box<dyn rusqlite::types::ToSql>>, col: &str, v: Box<dyn rusqlite::types::ToSql>| {
+    let add = |sets: &mut Vec<String>, vals: &mut Vec<Box<dyn rusqlite::types::ToSql>>, col: &str, v: Box<dyn rusqlite::types::ToSql>| {
         sets.push(format!("{col}=?{}", vals.len() + 1));
         vals.push(v);
     };
@@ -403,6 +404,11 @@ pub(crate) async fn api_rule_put(State(st): State<SharedState>, Path(id): Path<S
     if let Some(v) = body.get("diskId") {
         let d: Option<String> = v.as_str().filter(|s| !s.is_empty()).map(String::from);
         add(&mut sets, &mut vals, "diskId", Box::new(d));
+    }
+    // архив-правило перед очисткой (""/null — сбросить)
+    if let Some(v) = body.get("archiveRuleId") {
+        let d: Option<String> = v.as_str().filter(|s| !s.is_empty()).map(String::from);
+        add(&mut sets, &mut vals, "archiveRuleId", Box::new(d));
     }
     if let Some(v) = body.get("path").and_then(|v| v.as_str()) {
         add(&mut sets, &mut vals, "path", Box::new(v.trim().to_string()));
@@ -456,7 +462,7 @@ pub(crate) async fn api_rule_put(State(st): State<SharedState>, Path(id): Path<S
 }
 
 pub(crate) async fn api_rule_delete(State(st): State<SharedState>, Path(id): Path<String>) -> Response {
-    let mut conn = st.db.0.lock().unwrap_or_else(|p| p.into_inner());
+    let conn = st.db.0.lock().unwrap_or_else(|p| p.into_inner());
     let name: Option<String> = conn.query_row("SELECT name FROM CleanupRule WHERE id=?1", [&id], |r| r.get(0)).ok();
     let Some(name) = name else {
         return not_found("Правило не найдено");

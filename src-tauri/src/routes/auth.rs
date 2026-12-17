@@ -32,9 +32,11 @@ pub(crate) fn is_public_read(method: &axum::http::Method, path: &str) -> bool {
     if method != axum::http::Method::GET {
         return false;
     }
-    const EXACT: [&str; 11] = [
+    const EXACT: [&str; 16] = [
         "/api/state", "/api/settings", "/api/rules", "/api/archive-rules", "/api/index", "/api/logs",
         "/api/locales", "/api/access", "/api/index/search", "/api/junk/categories", "/api/update/status",
+        // контент-индексация Ф1: чтение доступно и в режиме «только просмотр»
+        "/api/index/sources", "/api/index/status", "/api/index/job", "/api/index/full-search", "/api/index/ocr-pack",
     ];
     let slashes = path.matches('/').count();
     EXACT.contains(&path)
@@ -107,7 +109,7 @@ pub(crate) async fn api_auth_logout(State(st): State<SharedState>, headers: Head
     resp
 }
 pub(crate) async fn api_admin_reset(State(st): State<SharedState>) -> Response {
-    let mut conn = st.db.0.lock().unwrap_or_else(|p| p.into_inner());
+    let conn = st.db.0.lock().unwrap_or_else(|p| p.into_inner());
     for t in ["DiskHistory", "DiskIndex", "IndexedFile", "CleanupRule", "ArchiveRule", "EventLog", "AppSetting"] {
         let _ = conn.execute(&format!("DELETE FROM {t}"), []);
     }

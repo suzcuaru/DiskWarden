@@ -2,15 +2,18 @@
 
 import { t, numberLocale, plural } from "@/lib/i18n";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ChevronDown, ChevronRight, Database, FileText, Folder, FolderOpen, HardDrive, Info, PieChart, RefreshCw, Square, Trash2 } from "lucide-react";
 import { toast } from "@/hooks/use-toast";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { fmtBytes } from "@/lib/format";
 import { fetchJson } from "@/lib/client-api";
-import { ConfirmOverlay, Dialog, ProgressBar, Spinner, StatTile, Th, toneFill, toneText, usageLevel } from "../ui-kit";
+import { ConfirmOverlay, Dialog, ProgressBar, Spinner, Th, toneFill, toneText, usageLevel } from "../ui-kit";
 import { CustomTooltip } from "../custom-tooltip";
+import { TreeMenu, type TreeMenuState } from "./tree-menu";
+import { STICKY_HEAD_CLASS } from "../ui/data-table";
+
 import type { DiskDTO } from "@/lib/types";
 
 interface SpaceDirStat {
@@ -30,6 +33,15 @@ interface SpaceScanDTO {
   scannedAt: number;
   /** скан остановлен кнопкой «Отменить» — результат частичный */
   cancelled?: boolean;
+  /** размеры по типам файлов (расширениям), крупные сверху */
+  extStats?: SpaceExtStat[];
+}
+
+/** Размер и число файлов одного расширения (без точки). */
+interface SpaceExtStat {
+  ext: string;
+  bytes: number;
+  files: number;
 }
 
 /** Живой прогресс анализа: опрашивается, пока POST /space/scan выполняется. */
@@ -52,13 +64,21 @@ interface SpaceEntry {
   p?: string;
 }
 
+/** Ребёнок из /api/space/browse: только папки; размер есть, пока идёт/готов анализ. */
+interface BrowseEntry {
+  n: string;
+  p: string;
+  s?: number | null;
+}
+
 type SortKey = "n" | "s" | "f";
 
 interface Row {
   path: string;
   name: string;
   isDir: boolean;
-  s: number;
+  /** null — размер ещё считается (живое дерево во время анализа) */
+  s: number | null;
   f: number;
   depth: number;
   /** служебная строка «…и ещё N»: не выделяется и не раскрывается */
@@ -68,18 +88,23 @@ interface Row {
 /** Сколько дочерних строк показываем у одного узла: больше — строка «…и ещё N». */
 const MAX_ROWS = 300;
 
-/** Системные папки можно показывать, но удалять из них — нельзя никогда. */
-const PROTECTED_DIRS = new Set([
-  "windows", "program files", "program files (x86)", "programdata",
-  "system volume information", "$recycle.bin", "recovery", "boot", "efi",
-  "usr", "etc", "sys", "var",
-]);
+/** Пауза между опросами прогресса (запросы строго последовательные) и предел ожидания ответа. */
+const PROGRESS_POLL_MS = 400;
+const PROGRESS_TIMEOUT_MS = 8000;
 
-function isProtectedPath(p: string): boolean {
-  const trimmed = p.replace(/[\\/]+$/, "").toLowerCase();
-  if (trimmed.length <= 3) return true;
-  return trimmed.split(/[\\/]/).some((part) => PROTECTED_DIRS.has(part));
+/** Пункт сводки в одну строку: иконка, название и значение на одной базовой линии. */
+function SummaryItem({ label, value, icon }: { label: string; value: string; icon: ReactNode }) {
+  return (
+    <div className="flex items-center gap-2 px-3.5 sm:first:border-l-0 sm:first:pl-0.5 sm:border-l sm:border-border">
+      <span className="shrink-0 text-muted-foreground">{icon}</span>
+      <span className="text-[11px] uppercase tracking-wide text-muted-foreground">{label}</span>
+      <span className="text-sm font-semibold tabular-nums text-foreground">{value}</span>
+    </div>
+  );
 }
+
+/** Системные папки можно показывать, но удалять из них — нельзя никогда (общий список в @/lib/protected). */
+import { isProtectedPath } from "@/lib/protected";
 
 /** Известный системный мусор: [регулярка по нижнему регистру пути, подпись категории]. Список зеркалит `CATEGORIES` ядра. */
 const JUNK_PATTERNS: Array<[RegExp, string]> = [
@@ -153,7 +178,23 @@ function parentOf(p: string): string | null {
  * сортировка по колонкам, выделение (клик/ctrl/shift) и удаление —
  * в корзину или навсегда.
  */
-export function SpaceAnalyzerDialog({ disk, open, onOpenChange, onChanged }: { disk: DiskDTO; open: boolean; onOpenChange: (o: boolean) => void; onChanged?: () => void }) {
+export function SpaceAnalyzerDialog({
+  disk,
+  open,
+  onOpenChange,
+  onChanged,
+  embedded = false,
+  onWindowAction,
+}: {
+  disk: DiskDTO;
+  open: boolean;
+  onOpenChange: (o: boolean) => void;
+  onChanged?: () => void;
+  /** отдельное окно Windows: без оверлея/модальности, занимает всё окно */
+  embedded?: boolean;
+  /** кнопки окна без рамки (свернуть/развернуть/закрыть, перетаскивание за шапку) — только в Tauri-окне */
+  onWindowAction?: (action: "minimize" | "maximize" | "close" | "drag") => void;
+}) {
   const [scan, setScan] = useState<SpaceScanDTO | null>(null);
   const [scanning, setScanning] = useState(false);
   const [err, setErr] = useState<string | null>(null);
@@ -167,57 +208,90 @@ export function SpaceAnalyzerDialog({ disk, open, onOpenChange, onChanged }: { d
   const [deleting, setDeleting] = useState(false);
   /** ход удаления: сколько объектов из скольких уже обработано и сколько освобождено */
   const [delProg, setDelProg] = useState<{ done: number; total: number; freed: number; current?: string } | null>(null);
+  // ПКМ по строке — контекстное меню: выделить/снять, удалить в корзину/навсегда
+  const [ctx, setCtx] = useState<TreeMenuState | null>(null);
   /** фильтр по имени (показывает плоский список совпадений) */
   const [filter, setFilter] = useState("");
   /** живой прогресс скана (проценты по байтам относительно занятого объёма) */
   const [prog, setProg] = useState<SpaceProgressDTO | null>(null);
+  /** живое дерево до готовности полного анализа: /browse отдаёт структуру сразу */
+  const [browseKids, setBrowseKids] = useState<Map<string, BrowseEntry[]>>(new Map());
+  const [browseLoading, setBrowseLoading] = useState<Set<string>>(new Set());
 
-  const runScan = useCallback(
-    async (refresh: boolean) => {
-      setScanning(true);
-      setErr(null);
-      try {
-        const data = await fetchJson<SpaceScanDTO>("/api/space/scan", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ diskId: disk.id, refresh }),
-        });
-        if (data?.dirs) {
-          setScan(data);
-          setExpanded(new Set([norm(disk.target)]));
-          setFilesByDir(new Map());
-          setFilter("");
-          setSel(new Set());
-          setLastIdx(null);
-          if (data.cancelled) {
-            toast({ title: t("Анализ остановлен"), description: t("Показаны папки, которые успели обработать") });
-          }
-        } else {
-          setErr(data && "error" in data ? String((data as { error?: string }).error) : t("Не удалось проанализировать диск"));
+  const applyScan = useCallback(
+    (data: SpaceScanDTO | null) => {
+      if (data?.dirs) {
+        setScan(data);
+        // раскрытия пользователя сохраняем: после скана дерево остаётся как он его листал
+        setExpanded((prev) => (prev.size ? prev : new Set([norm(disk.target)])));
+        setFilesByDir(new Map());
+        setFilter("");
+        setSel(new Set());
+        setLastIdx(null);
+        if (data.cancelled) {
+          toast({ title: t("Анализ остановлен"), description: t("Показаны папки, которые успели обработать") });
         }
-      } finally {
-        setScanning(false);
+      } else {
+        setErr(data && "error" in data ? String((data as { error?: string }).error) : t("Не удалось проанализировать диск"));
       }
+      setScanning(false);
     },
-    [disk.id, disk.target],
+    [disk.target],
   );
 
-  // опрос прогресса, пока идёт скан
+  /**
+   * Скан запускается «fire-and-forget»: POST висит до конца обхода тома, но мы НЕ ждём его,
+   * иначе окно перестаёт отвечать на кнопку «Отменить». Прогресс идёт отдельным опросом,
+   * а результат придёт в .then — интерфейс всё это время остаётся живым.
+   */
+  const runScan = useCallback(
+    (refresh: boolean) => {
+      setScanning(true);
+      setErr(null);
+      void fetchJson<SpaceScanDTO>("/api/space/scan", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ diskId: disk.id, refresh }),
+      })
+        .then(applyScan)
+        .catch(() => {
+          setErr(t("Не удалось проанализировать диск"));
+          setScanning(false);
+        });
+    },
+    [disk.id, applyScan],
+  );
+
+  // опрос прогресса, пока идёт скан. Строго ПОСЛЕДОВАТЕЛЬНО: следующий запрос уходит
+  // только после ответа предыдущего. Раньше был setInterval, который копил запросы,
+  // когда ядро отвечало медленно, — они забивали соединения, и окно «замерзало» с 0 %.
   useEffect(() => {
     if (!scanning) {
       setProg(null);
       return;
     }
     let alive = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let ctrl: AbortController | undefined;
     const tick = async () => {
-      const d = await fetchJson<SpaceProgressDTO>(`/api/space/progress?diskId=${encodeURIComponent(disk.id)}`);
-      if (alive && d && !("done" in d && d.done)) setProg(d);
+      ctrl = new AbortController();
+      const kill = setTimeout(() => ctrl?.abort(), PROGRESS_TIMEOUT_MS);
+      try {
+        const d = await fetchJson<SpaceProgressDTO>(`/api/space/progress?diskId=${encodeURIComponent(disk.id)}`, {
+          signal: ctrl.signal,
+          cache: "no-store",
+        });
+        if (alive && d && !("done" in d && d.done)) setProg(d);
+      } finally {
+        clearTimeout(kill);
+      }
+      if (alive) timer = setTimeout(() => void tick(), PROGRESS_POLL_MS);
     };
     void tick();
-    const iv = setInterval(() => void tick(), 300);
     return () => {
       alive = false;
-      clearInterval(iv);
+      if (timer) clearTimeout(timer);
+      ctrl?.abort();
     };
   }, [scanning, disk.id]);
 
@@ -241,6 +315,12 @@ export function SpaceAnalyzerDialog({ disk, open, onOpenChange, onChanged }: { d
       .finally(() => onOpenChange(false));
   }, [deleting, scanning, cancelScan, onOpenChange]);
 
+  /** «Отменить» в шапке: только останавливаем обход, окно остаётся открытым
+      и показывает частичный результат (результат придёт в .then скана). */
+  const cancelOnly = useCallback(() => {
+    void cancelScan().catch(() => toast({ title: t("Не удалось отменить анализ"), variant: "destructive" }));
+  }, [cancelScan]);
+
   useEffect(() => {
     if (open) void runScan(false);
   }, [open, runScan]);
@@ -254,6 +334,72 @@ export function SpaceAnalyzerDialog({ disk, open, onOpenChange, onChanged }: { d
   filesRef.current = filesByDir;
   loadingRef.current = loadingFiles;
   diskIdRef.current = disk.id;
+  // живое дерево: актуальные карты через реф, чтобы колбэки не пересоздавались
+  const browseRef = useRef(browseKids);
+  const browseLoadRef = useRef(browseLoading);
+  const expandedRef = useRef(expanded);
+  const scanRef = useRef(scan);
+  browseRef.current = browseKids;
+  browseLoadRef.current = browseLoading;
+  expandedRef.current = expanded;
+  scanRef.current = scan;
+
+  /** Дети папки из /api/space/browse (один read_dir, без обхода тома).
+      Повторный вызов во время анализа обновляет размеры — они «появляются» вживую. */
+  const loadBrowse = useCallback(async (dirPath: string) => {
+    if (browseLoadRef.current.has(dirPath)) return;
+    browseLoadRef.current = new Set(browseLoadRef.current).add(dirPath);
+    setBrowseLoading(browseLoadRef.current);
+    try {
+      const data = await fetchJson<{ entries: BrowseEntry[] }>("/api/space/browse", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ diskId: diskIdRef.current, path: dirPath }),
+      });
+      if (data?.entries) {
+        const next = new Map(browseRef.current);
+        next.set(dirPath, data.entries);
+        browseRef.current = next;
+        setBrowseKids(next);
+      }
+    } catch {
+      /* папка могла исчезнуть между сканами — просто оставляем как было */
+    } finally {
+      const rest = new Set(browseLoadRef.current);
+      rest.delete(dirPath);
+      browseLoadRef.current = rest;
+      setBrowseLoading(rest);
+    }
+  }, []);
+
+  // окно открывается мгновенно: сразу структура корня, размеры догружаются живьём
+  useEffect(() => {
+    if (open) {
+      void runScan(false);
+      setExpanded((prev) => (prev.size ? prev : new Set([disk.target])));
+      void loadBrowse(disk.target);
+    }
+  }, [open, runScan, loadBrowse, disk.target]);
+
+  // пока полный анализ идёт, раз в 1.5 с обновляем видимые папки: размеры растут на глазах
+  useEffect(() => {
+    if (!scanning || scan) return;
+    let alive = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const tick = async () => {
+      const dirs = [disk.target, ...[...expandedRef.current]];
+      for (const d of dirs) {
+        if (!alive) return;
+        await loadBrowse(d);
+      }
+      if (alive) timer = setTimeout(() => void tick(), 1500);
+    };
+    void tick();
+    return () => {
+      alive = false;
+      if (timer) clearTimeout(timer);
+    };
+  }, [scanning, scan, disk.target, loadBrowse]);
   const ensureFiles = useCallback(async (dirPath: string) => {
     if (filesRef.current.has(dirPath) || loadingRef.current.has(dirPath)) return;
     loadingRef.current = new Set(loadingRef.current).add(dirPath);
@@ -288,11 +434,11 @@ export function SpaceAnalyzerDialog({ disk, open, onOpenChange, onChanged }: { d
   }, [scan]);
 
   const sortEntries = useCallback(
-    <T extends { name: string; s: number; f: number }>(list: T[]): T[] => {
+    <T extends { name: string; s: number | null; f: number }>(list: T[]): T[] => {
       const dir = sort.dir === "asc" ? 1 : -1;
       return [...list].sort((a, b) => {
         if (sort.key === "n") return a.name.localeCompare(b.name) * dir;
-        return ((a[sort.key] as number) - (b[sort.key] as number)) * dir;
+        return (((a[sort.key] as number | null) ?? -1) - ((b[sort.key] as number | null) ?? -1)) * dir;
       });
     },
     [sort],
@@ -302,7 +448,21 @@ export function SpaceAnalyzerDialog({ disk, open, onOpenChange, onChanged }: { d
 
   /** Плоский список видимых строк (в порядке рендера) — для shift-выделения. */
   const rows = useMemo<Row[]>(() => {
-    if (!scan) return [];
+    // живое дерево: полного анализа ещё нет — строим из /browse, размеры догружаются
+    if (!scan) {
+      const out: Row[] = [];
+      const root = disk.target;
+      out.push({ path: root, name: root, isDir: true, s: null, f: 0, depth: 0 });
+      const walk = (dirPath: string, depth: number) => {
+        const kids = (browseKids.get(dirPath) ?? []).map((e) => ({ path: e.p, name: e.n, s: e.s ?? -1, f: 0 }));
+        for (const k of sortEntries(kids)) {
+          out.push({ path: k.path, name: k.name, isDir: true, s: k.s < 0 ? null : k.s, f: 0, depth });
+          if (expanded.has(k.path)) walk(k.path, depth + 1);
+        }
+      };
+      if (expanded.has(root)) walk(root, 1);
+      return out.slice(0, MAX_ROWS);
+    }
     const out: Row[] = [];
     const q = filter.trim().toLowerCase();
     // фильтр: плоский список совпадений по всем папкам и уже загруженным файлам
@@ -350,10 +510,8 @@ export function SpaceAnalyzerDialog({ disk, open, onOpenChange, onChanged }: { d
     out.push({ path: rootPath, name: disk.target, isDir: true, s: rootNode?.s ?? scan.totalBytes - scan.freeBytes, f: scan.files, depth: 0 });
     if (expanded.has(rootPath)) walk(rootPath, 1);
     return out;
-  }, [scan, disk.target, rootPath, byParent, expanded, filesByDir, sort, sortEntries, filter]);
+  }, [scan, disk.target, rootPath, byParent, expanded, filesByDir, sort, sortEntries, filter, browseKids]);
 
-  // задержка раскрытия папки при наведении курсора на строку
-  const hoverTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const toggleExpand = useCallback(
     (row: Row) => {
       if (!row.isDir || row.more) return;
@@ -362,53 +520,115 @@ export function SpaceAnalyzerDialog({ disk, open, onOpenChange, onChanged }: { d
       const willExpand = !expanded.has(row.path);
       setExpanded((prev) => {
         const next = new Set(prev);
-        if (next.has(row.path)) next.delete(row.path);
-        else next.add(row.path);
+        const key = norm(row.path);
+        if (next.has(key)) {
+          // сворачивание закрывает и вложенные: открытые подпапки не «запоминаются» (как в окне очистки)
+          for (const x of [...next]) if (x === key || x.startsWith(key + "\\")) next.delete(x);
+        } else {
+          next.add(key);
+        }
         return next;
       });
-      if (willExpand) void ensureFiles(row.path);
+      if (willExpand) {
+        void ensureFiles(row.path);
+        // живое дерево: у только что раскрытой папки ещё нет детей — догружаем их из browse
+        if (!scanRef.current && !browseRef.current.has(row.path)) void loadBrowse(row.path);
+      }
     },
-    [expanded, ensureFiles],
+    [expanded, ensureFiles, loadBrowse],
   );
+
+  /** Папка + всё её известное содержимое (подпапки из дерева, файлы раскрытых папок):
+      Ctrl/Shift выделяют ветку целиком, без раскрытия узлов. */
+  const subtreePaths = useCallback((rowPath: string, isDir: boolean): string[] => {
+    const out: string[] = [rowPath];
+    if (!isDir) return out;
+    const walk = (dir: string) => {
+      for (const d of byParent.get(dir) ?? []) { out.push(d.p); walk(d.p); }
+      for (const e of filesByDir.get(dir) ?? []) out.push(joinPath(dir, e.n));
+    };
+    walk(norm(rowPath));
+    return out;
+  }, [byParent, filesByDir]);
 
   const clickRow = (row: Row, idx: number, e: React.MouseEvent) => {
     if (row.more) return;
-    // одиночный клик — выбрать строку; для папки ещё и свернуть/развернуть её
+    // одиночный клик — раскрыть/свернуть папку; выделение — только Ctrl/Shift+клик
     if (!e.shiftKey && !e.ctrlKey && !e.metaKey) {
-      setLastIdx(idx);
-      setSel(new Set([row.path]));
-      if (row.isDir && !filter.trim()) {
-        if (hoverTimer.current) {
-          clearTimeout(hoverTimer.current);
-          hoverTimer.current = null;
-        }
-        toggleExpand(row);
-      }
+      if (row.isDir && !filter.trim()) toggleExpand(row);
       return;
     }
+    // Ctrl/Shift не должны порождать нативное выделение текста по странице
+    e.preventDefault();
+    const shiftRange = e.shiftKey && lastIdx !== null;
     setSel((prev) => {
-      if (e.shiftKey && lastIdx !== null) {
-        const [a, b] = [Math.min(lastIdx, idx), Math.max(lastIdx, idx)];
-        const next = new Set<string>();
-        for (let i = a; i <= b; i++) next.add(rows[i].path);
+      if (shiftRange) {
+        const [a, b] = [Math.min(lastIdx!, idx), Math.max(lastIdx!, idx)];
+        // диапазон с ветками: у папок берём и всё вложенное (файлы + подпапки);
+        // системные папки не выделяются вообще
+        const range = rows.slice(a, b + 1).filter((r) => !r.more).flatMap((r) => subtreePaths(r.path, r.isDir)).filter((p) => !isProtectedPath(p));
+        const allOn = range.every((p) => prev.has(p));
+        // shift+клик и ставит, и снимает выделение диапазона
+        const next = new Set(prev);
+        for (const p of range) { if (allOn) next.delete(p); else next.add(p); }
         return next;
       }
-      // ctrl/shift-клик — только выделение, дерево не трогаем
+      // ctrl-клик — переключить папку вместе со всем её содержимым (без раскрытия);
+      // системные папки не выделяются
+      const targets = subtreePaths(row.path, row.isDir).filter((p) => !isProtectedPath(p));
+      const allOn = targets.every((p) => prev.has(p));
       const next = new Set(prev);
-      if (next.has(row.path)) next.delete(row.path);
-      else next.add(row.path);
-      setLastIdx(idx);
+      for (const p of targets) { if (allOn) next.delete(p); else next.add(p); }
       return next;
     });
+    // запоминание якоря диапазона — вне апдейтера: setState внутри setState
+    // React считает побочным эффектом рендера и падает
+    if (!shiftRange) setLastIdx(idx);
   };
 
+  /** Стабильная карта размеров: папки из полного списка скана + загруженные файлы.
+      Не зависит от видимых строк — сворачивание веток не «минусует» сумму. */
+  const sizeMap = useMemo(() => {
+    const m = new Map<string, number>();
+    if (scan) for (const d of scan.dirs) m.set(norm(d.p), d.s);
+    for (const [dir, files] of filesByDir) for (const e of files) m.set(norm(joinPath(dir, e.n)), e.s);
+    return m;
+  }, [scan, filesByDir]);
   const selBytes = useMemo(() => {
-    const rowMap = new Map(rows.map((r) => [r.path, r]));
+    if (sel.size === 0) return 0;
+    const keys = new Set<string>();
+    for (const p of sel) keys.add(norm(p));
     let sum = 0;
-    for (const p of sel) sum += rowMap.get(p)?.s ?? 0;
+    for (const k of keys) {
+      // без двойного учёта: вложенное внутрь выделенной папки не прибавляем —
+      // размер папки уже включает всё её содержимое. Поиск предка — подъёмом
+      // по пути с lookup в Set, а не startsWith по каждому ключу:
+      // квадратичный перебор на сотнях тысяч выделенных путей вешал окно.
+      let q = k;
+      let nested = false;
+      for (;;) {
+        const i = q.lastIndexOf("\\");
+        if (i <= 2) break;
+        q = q.slice(0, i);
+        if (keys.has(q)) { nested = true; break; }
+      }
+      if (!nested) sum += sizeMap.get(k) ?? 0;
+    }
     return sum;
-  }, [sel, rows]);
+  }, [sel, sizeMap]);
   const protectedCount = useMemo(() => [...sel].filter(isProtectedPath).length, [sel]);
+
+  /** Выделена ли строка: сама или любой её предок — файлы и подпапки внутри
+      выделенной папки подсвечиваются вместе с ней (подъём по пути, O(глубина)). */
+  const rowSelected = useCallback((raw: string): boolean => {
+    let q = norm(raw);
+    for (;;) {
+      if (sel.has(q)) return true;
+      const i = q.lastIndexOf("\\");
+      if (i <= 2) return false;
+      q = q.slice(0, i);
+    }
+  }, [sel]);
   const deleteBlocked = protectedCount > 0 || scanning || deleting;
 
   /** Убрать удалённый объект из результатов скана математически, без пересканирования:
@@ -524,8 +744,27 @@ export function SpaceAnalyzerDialog({ disk, open, onOpenChange, onChanged }: { d
 
   const busy = scanning || deleting;
 
+  // из контекстного меню: переключить выделение (у папки — вместе со всем содержимым);
+  // системные папки не выделяются вообще
+  const ctxToggle = (path: string, isDir: boolean) => {
+    if (isProtectedPath(path)) return;
+    setSel((prev) => {
+      const targets = subtreePaths(path, isDir).filter((p) => !isProtectedPath(p));
+      const allOn = targets.every((p) => prev.has(p));
+      const next = new Set(prev);
+      for (const p of targets) { if (allOn) next.delete(p); else next.add(p); }
+      return next;
+    });
+  };
+  // удалить по ПКМ: выделяем строку и открываем штатное подтверждение удаления
+  const ctxDelete = (path: string, mode: "recycle" | "permanent") => {
+    setSel(new Set([path]));
+    setConfirm(mode);
+  };
+
   return (
     <>
+      <TreeMenu menu={ctx} onClose={() => setCtx(null)} onToggle={ctxToggle} onDelete={ctxDelete} />
       <Dialog
         open={open}
         onOpenChange={(o) => {
@@ -537,8 +776,14 @@ export function SpaceAnalyzerDialog({ disk, open, onOpenChange, onChanged }: { d
         closeId="btn-space-close"
         closeLabel={scanning ? t("Отменить анализ и закрыть") : undefined}
         size="xl"
-        expandable
-        className="bg-card/95"
+        expandable={!embedded}
+        embedded={embedded}
+        onWindowAction={onWindowAction}
+        // в отдельном окне без рамки шапку закрывает своя кнопка, крестик модалки не нужен
+        hideClose={embedded && !onWindowAction}
+        className={embedded ? undefined : "bg-card/95"}
+        // в отдельном окне тело — flex-колонка: дерево занимает всю оставшуюся высоту
+        bodyClassName={embedded ? "flex flex-col" : undefined}
         icon={
           <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-info/10">
             <PieChart className="h-4 w-4 text-info" />
@@ -546,13 +791,12 @@ export function SpaceAnalyzerDialog({ disk, open, onOpenChange, onChanged }: { d
         }
         title={t("Анализ места — {v1}", { v1: disk.name })}
         description={t("Структура папок и размеры — {v1}", { v1: disk.target })}
-        headerExtra={
-          <Button id="btn-space-rescan" variant="outline" size="sm" onClick={() => void runScan(true)} disabled={busy} className="gap-1.5">
-            {scanning ? <Spinner className="h-3.5 w-3.5" /> : <RefreshCw className="h-3.5 w-3.5" />}
-            {t("Пересканировать")}
-          </Button>
-        }
+        // в отдельном окне показываем кнопки свернуть/развернуть/закрыть (их даёт onWindowAction);
+        // в модалке главного окна их нет — закрывают «Готово» или Esc
+        captionButtons={!onWindowAction}
+        // во время скана действия с выделением не нужны: футер приходит вместе с деревом
         footer={
+          scanning ? undefined : (
           <div className="flex flex-wrap items-center justify-between gap-2" id="space-actions">
             <div className="text-xs text-muted-foreground tabular-nums" data-testid="space-selection">
               {deleting && delProg ? (
@@ -569,55 +813,90 @@ export function SpaceAnalyzerDialog({ disk, open, onOpenChange, onChanged }: { d
               {protectedCount > 0 && <span className="ml-2 font-medium text-warning">{t("Системные папки удалять нельзя")}</span>}
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              <Button
-                id="btn-space-recycle"
-                variant="outline"
-                size="sm"
-                className="border-warning/40 text-warning hover:bg-warning/10"
-                disabled={deleteBlocked || sel.size === 0}
-                onClick={() => setConfirm("recycle")}
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-                {t("В корзину")}
-              </Button>
-              <Button id="btn-space-permanent" variant="outline" size="sm" className="border-destructive/40 text-destructive hover:bg-destructive/10 hover:text-destructive" disabled={deleteBlocked || sel.size === 0} onClick={() => setConfirm("permanent")}>
-                <Trash2 className="h-3.5 w-3.5" />
-                {t("Удалить навсегда")}
-              </Button>
+              {/* подсказка видна и на неактивной кнопке: CSS-hover срабатывает на обёртке,
+                  даже когда сам Button disabled (нативных title нет — только кастомные) */}
+              <span className="group/tip relative inline-flex">
+                <Button
+                  id="btn-space-recycle"
+                  variant="outline"
+                  size="sm"
+                  className="border-warning/40 text-warning hover:bg-warning/10"
+                  disabled={deleteBlocked || sel.size === 0}
+                  aria-label={t("Удалить выделенное в корзину")}
+                  onClick={() => setConfirm("recycle")}
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  {t("В корзину")}
+                </Button>
+                <span role="tooltip" className="pointer-events-none absolute -top-1 left-1/2 z-30 -translate-x-1/2 -translate-y-full whitespace-nowrap rounded-md border border-border bg-popover px-2 py-1 text-[11px] text-popover-foreground opacity-0 shadow-md transition-opacity duration-150 group-hover/tip:opacity-100">
+                  {deleteBlocked || sel.size === 0 ? t("Выделите папки в дереве") : t("Удалить выделенное в корзину")}
+                </span>
+              </span>
+              <span className="group/tip relative inline-flex">
+                <Button id="btn-space-permanent" variant="outline" size="sm" className="border-destructive/40 text-destructive hover:bg-destructive/10 hover:text-destructive" disabled={deleteBlocked || sel.size === 0} aria-label={t("Удалить выделенное навсегда")} onClick={() => setConfirm("permanent")}>
+                  <Trash2 className="h-3.5 w-3.5" />
+                  {t("Удалить навсегда")}
+                </Button>
+                <span role="tooltip" className="pointer-events-none absolute -top-1 left-1/2 z-30 -translate-x-1/2 -translate-y-full whitespace-nowrap rounded-md border border-border bg-popover px-2 py-1 text-[11px] text-popover-foreground opacity-0 shadow-md transition-opacity duration-150 group-hover/tip:opacity-100">
+                  {deleteBlocked || sel.size === 0 ? t("Выделите папки в дереве") : t("Удалить выделенное навсегда")}
+                </span>
+              </span>
               <Button id="btn-space-done" variant="default" size="sm" onClick={requestClose} disabled={deleting} className="ml-1">
                 {t("Готово")}
               </Button>
             </div>
           </div>
+          )
         }
       >
+        {/* строка инструментов: подсказка, поиск по дереву и пересканирование.
+            Во время скана здесь пусто — отмена сидит в карточке прогресса */}
+        {!scanning && (
+          <div className={cn("flex shrink-0 flex-wrap items-center gap-x-2 gap-y-2", embedded ? "pb-3" : "pb-1")} id="space-hint">
+            {scan && (
+              <>
+                <Info className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                <span className="text-[11px] text-muted-foreground">{t("Клик или наведение — раскрыть папку, Ctrl — добавить, Shift — диапазон.")}</span>
+                {scan.cancelled && <span className="text-[11px] font-medium text-warning">{t("Частично")}</span>}
+                <input
+                  type="search"
+                  id="space-filter"
+                  value={filter}
+                  onChange={(e) => setFilter(e.target.value)}
+                  placeholder={t("Найти по имени")}
+                  aria-label={t("Найти по имени")}
+                  className="ml-auto h-8 w-56 rounded-md border border-input bg-background px-2.5 text-xs text-foreground outline-none placeholder:text-muted-foreground focus:border-ring"
+                />
+              </>
+            )}
+            <Button id="btn-space-rescan" variant="outline" size="sm" onClick={() => void runScan(true)} disabled={deleting} className={cn("gap-1.5", !scan && "ml-auto")}>
+              <RefreshCw className="h-3.5 w-3.5" />
+              {t("Пересканировать")}
+            </Button>
+          </div>
+        )}
         {scanning && (
-          <div className="flex flex-col items-center gap-4 py-8" data-testid="space-scan-progress">
-            <div className="flex flex-col items-center gap-1.5 text-center">
-              <span className="flex h-11 w-11 items-center justify-center rounded-xl bg-info/10">
-                <Spinner className="h-5 w-5 text-info" />
+          // компактная полоса вместо большой карточки: дерево уже видно рядом,
+          // и пользователь наблюдает, как размеры появляются вживую
+          <div className="shrink-0 space-y-2 rounded-xl border border-border bg-muted/25 px-3.5 py-2" data-testid="space-scan-progress" id="space-scan-progressbar">
+            <div className="flex items-center gap-3">
+              <span className="shrink-0 text-sm font-semibold tabular-nums text-info" data-testid="space-scan-percent">
+                {Math.round(prog?.percent ?? 0)}%
               </span>
-              <div className="text-sm font-medium">{t("Анализируем структуру диска…")}</div>
-              <div className="text-[11px] text-muted-foreground">{t("Обход всех папок тома — как индексация, может занять до минуты.")}</div>
-            </div>
-            {/* прогресс по байтам относительно занятого объёма тома */}
-            <div className="w-full max-w-lg space-y-3 rounded-xl border border-border bg-muted/20 p-4" id="space-scan-progressbar">
-              <div className="flex items-end justify-between gap-3">
-                <span className="text-3xl font-bold leading-none tabular-nums tracking-tight text-info" data-testid="space-scan-percent">{Math.round(prog?.percent ?? 0)}%</span>
-                <span className="text-right text-[11px] text-muted-foreground tabular-nums">
-                  {(prog?.files ?? 0).toLocaleString(numberLocale)}{" "}{plural(prog?.files ?? 0, "файл", "файла", "файлов")}{" "}·{" "}{fmtBytes(prog?.bytes ?? 0)}
-                </span>
-              </div>
-              <ProgressBar value={prog?.percent ?? 0} tone="info" size="h-1.5" ariaLabel={t("Прогресс анализа")} testId="space-scan-bar" />
-              <div className="flex items-center gap-1.5 rounded-md bg-background/60 px-2 py-1.5 font-mono text-[10px] text-muted-foreground" title={prog?.path}>
+              <span className="flex min-w-0 flex-1 items-center gap-1.5 font-mono text-[11px] text-muted-foreground">
                 <Folder className="h-3 w-3 shrink-0" />
                 <span className="truncate">{prog?.path || disk.target}</span>
-              </div>
+              </span>
+              <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">
+                {(prog?.files ?? 0).toLocaleString(numberLocale)}{" "}{plural(prog?.files ?? 0, "файл", "файла", "файлов")}{" "}·{" "}{fmtBytes(prog?.bytes ?? 0)}
+              </span>
+              <Button id="btn-space-scan-cancel" variant="outline" size="sm" onClick={cancelOnly} className="shrink-0 gap-1.5">
+                <Square className="h-3.5 w-3.5" />
+                {t("Отменить")}
+              </Button>
             </div>
-            <Button id="btn-space-scan-cancel" variant="outline" size="sm" className="gap-1.5" onClick={() => void cancelScan()}>
-              <Square className="h-3 w-3" />
-              {t("Отменить")}
-            </Button>
+            <ProgressBar value={prog?.percent ?? 0} tone="info" size="h-1" ariaLabel={t("Прогресс анализа")} testId="space-scan-bar" />
+            <div className="text-[11px] text-muted-foreground">{t("Структура уже видна — размеры появляются по мере обхода.")}</div>
           </div>
         )}
         {!scanning && err && (
@@ -628,49 +907,102 @@ export function SpaceAnalyzerDialog({ disk, open, onOpenChange, onChanged }: { d
             <div className="text-sm font-medium text-destructive">{err}</div>
           </div>
         )}
-        {!scanning && scan && (
-          <div className="space-y-3">
-            {/* сводка по диску — те же плитки, что и на обзоре */}
-            <div className="grid grid-cols-2 gap-2 sm:grid-cols-4" id="space-summary" data-testid="space-summary">
-              <StatTile label={t("Всего")} value={fmtBytes(scan.totalBytes, 1)} icon={<HardDrive className="h-3.5 w-3.5" />} sub={disk.code.toUpperCase()} />
-              <StatTile label={t("Занято")} value={fmtBytes(scan.totalBytes - scan.freeBytes, 1)} icon={<Database className="h-3.5 w-3.5" />} tone="amber" barPercent={scan.totalBytes > 0 ? ((scan.totalBytes - scan.freeBytes) / scan.totalBytes) * 100 : 0} />
-              <StatTile label={t("Свободно")} value={fmtBytes(scan.freeBytes, 1)} icon={<HardDrive className="h-3.5 w-3.5" />} tone="emerald" />
-              <StatTile label={t("Файлов")} value={scan.files.toLocaleString(numberLocale)} icon={<FileText className="h-3.5 w-3.5" />} tone="default" />
+        {(scan || (scanning && browseKids.size > 0)) && (
+          <div className={cn("gap-3", embedded ? "flex min-h-0 flex-1 flex-col" : "space-y-3")}>
+            {/* сводка по диску — ОДНА строка: название и значение на одной базовой линии,
+                тонкая полоса показывает, какая часть тома занята */}
+            {scan && (
+            <div className="flex shrink-0 flex-wrap items-center gap-y-1.5 rounded-xl border border-border bg-muted/25 px-3.5 py-2" id="space-summary" data-testid="space-summary">
+              <SummaryItem label={t("Всего")} value={fmtBytes(scan.totalBytes, 1)} icon={<HardDrive className="h-3.5 w-3.5" />} />
+              <SummaryItem label={t("Занято")} value={fmtBytes(scan.totalBytes - scan.freeBytes, 1)} icon={<Database className="h-3.5 w-3.5" />} />
+              <SummaryItem label={t("Свободно")} value={fmtBytes(scan.freeBytes, 1)} icon={<HardDrive className="h-3.5 w-3.5" />} />
+              <SummaryItem label={t("Файлов")} value={scan.files.toLocaleString(numberLocale)} icon={<FileText className="h-3.5 w-3.5" />} />
+              <SummaryItem label={t("Освободится")} value={fmtBytes(selBytes, 1)} icon={<Trash2 className="h-3.5 w-3.5" />} />
+              {/* статус-бар занятого места: крупный и жирный, как в окне правил;
+                  штрих справа налево показывает, сколько уйдёт с выделенным */}
+              {(() => {
+                const used = scan.totalBytes - scan.freeBytes;
+                const usagePct = scan.totalBytes > 0 ? (used / scan.totalBytes) * 100 : 0;
+                const freedPct = Math.min(usagePct, scan.totalBytes > 0 ? (selBytes / scan.totalBytes) * 100 : 0);
+                // сегменты по типам файлов: 5 крупнейших расширений + «Прочее»;
+                // цвета — палитра графиков, каждый сегмент — своя кастомная подсказка
+                const stats = scan.extStats ?? [];
+                const top = stats.slice(0, 5);
+                const rest = stats.slice(5);
+                const restBytes = rest.reduce((s, e) => s + e.bytes, 0);
+                const restFiles = rest.reduce((s, e) => s + e.files, 0);
+                const SEG_COLORS = ["var(--chart-1)", "var(--chart-2)", "var(--chart-3)", "var(--chart-4)", "var(--chart-5)"];
+                const segLabel = (ext: string) => (ext ? `.${ext}` : t("без расширения"));
+                const segs = top.map((e, i) => ({ label: segLabel(e.ext), files: e.files, bytes: e.bytes, pct: scan.totalBytes > 0 ? (e.bytes / scan.totalBytes) * 100 : 0, color: SEG_COLORS[i % SEG_COLORS.length], muted: false }));
+                if (restBytes > 0) segs.push({ label: t("Прочее"), files: restFiles, bytes: restBytes, pct: scan.totalBytes > 0 ? (restBytes / scan.totalBytes) * 100 : 0, color: "var(--muted-foreground)", muted: true });
+                let offset = 0;
+                return (
+                  <div id="space-usage-bar" data-testid="space-usage-bar" className="relative h-4 w-full overflow-hidden rounded-md bg-muted">
+                    {/* подложка занятого места: зелёная база под сегментами типов */}
+                    <div className="absolute inset-y-0 left-0 bg-success" style={{ width: `${usagePct}%` }} />
+                    {segs.map((s, i) => {
+                      const left = offset;
+                      offset += s.pct;
+                      return (
+                        <CustomTooltip
+                          key={i}
+                          style={{ position: "absolute", left: `${left}%`, width: `${s.pct}%`, top: 0, bottom: 0 }}
+                          content={
+                            <span className="block text-left">
+                              <span className="font-semibold">{s.label}</span>
+                              {" — "}{fmtBytes(s.bytes, 1)}{" ("}
+                              {s.pct.toLocaleString(numberLocale, { maximumFractionDigits: 1 })}{" %)"}
+                              <br />
+                              {t("файлов")}: {s.files.toLocaleString(numberLocale)}
+                            </span>
+                          }
+                        >
+                          <span
+                            data-testid="space-usage-seg"
+                            className="absolute inset-0 block"
+                            style={{ backgroundColor: s.color, opacity: s.muted ? 0.35 : 1 }}
+                          />
+                        </CustomTooltip>
+                      );
+                    })}
+                    {freedPct > 0 && (
+                      <div
+                        id="space-usage-bar-freed"
+                        className="absolute inset-y-0 opacity-80"
+                        style={{ left: `${Math.max(0, usagePct - freedPct)}%`, width: `${freedPct}%`, backgroundImage: "repeating-linear-gradient(135deg, var(--background) 0 4px, transparent 4px 8px)" }}
+                      />
+                    )}
+                  </div>
+                );
+              })()}
             </div>
-            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-muted-foreground" id="space-hint">
-              <Info className="h-3.5 w-3.5 shrink-0" />
-              <span>{t("Клик или наведение — раскрыть папку, Ctrl — добавить, Shift — диапазон.")}</span>
-              {scan.cancelled && <span className="font-medium text-warning">{t("Частично")}</span>}
-              <input
-                type="search"
-                id="space-filter"
-                value={filter}
-                onChange={(e) => setFilter(e.target.value)}
-                placeholder={t("Найти по имени")}
-                aria-label={t("Найти по имени")}
-                className="ml-auto h-7 w-44 rounded-md border border-input bg-background px-2 text-xs text-foreground outline-none placeholder:text-muted-foreground focus:border-ring"
-              />
-            </div>
+            )}
             {/* дерево: строго одной ширины, без горизонтальной прокрутки — колонки сжимаются
                 под модалку, длинные имена обрезаются; папка раскрывается при наведении */}
             {/* полоса прокрутки — тонкая и всегда одинаковой ширины (без «съезжающей» разметки
                 при наведении); gutters нет, поэтому колонки не прыгают, когда появляется полоса */}
             <div
-              className="h-[26rem] overflow-y-auto overflow-x-hidden rounded-xl border border-border bg-background/40 [scrollbar-width:thin] [scrollbar-color:oklch(0.556_0_0_/_0.28)_transparent]"
+              className={cn(
+                // скроллбар «накладной» по смыслу: полоса зарезервирована ВСЕГДА (overflow-y-scroll),
+                // поэтому при появлении прокрутки ширина таблицы не меняется;
+                // трек прозрачный — виден только бегунок
+                "overflow-y-scroll overflow-x-hidden select-none rounded-xl border border-border [scrollbar-width:thin] [scrollbar-color:oklch(0.556_0_0_/_0.28)_transparent]",
+                embedded ? "min-h-[18rem] flex-1" : "h-[26rem]",
+              )}
               id="space-tree"
               data-testid="space-tree"
             >
-              <table className="w-full table-fixed border-collapse text-sm">
+              <table className={cn("w-full table-fixed border-collapse text-sm", STICKY_HEAD_CLASS)}>
                 {/* ширины колонок заданы здесь и не зависят от содержимого: «Файлов», «Размер» и
                     «Доля» всегда на своих местах, под глубину вложенности отдаётся только имя */}
                 <colgroup>
                   <col />
                   <col style={{ width: "5.5rem" }} />
                   <col style={{ width: "6.5rem" }} />
-                  <col style={{ width: "9rem" }} />
+                  <col style={{ width: "11.5rem" }} />
                   <col style={{ width: "2rem" }} />
                 </colgroup>
-                <thead className="sticky top-0 z-10 bg-muted/90 backdrop-blur">
+                <thead>
                   <tr>
                     {sortTh("n", t("Папка / файл"))}
                     {sortTh("f", t("Файлов"), "text-right")}
@@ -681,34 +1013,19 @@ export function SpaceAnalyzerDialog({ disk, open, onOpenChange, onChanged }: { d
                 </thead>
                 <tbody>
                   {rows.map((row, idx) => {
-                    const pct = scan.totalBytes > 0 ? Math.min(100, (row.s / scan.totalBytes) * 100) : 0;
+                    const pct = scan && scan.totalBytes > 0 && row.s != null ? Math.min(100, (row.s / scan.totalBytes) * 100) : 0;
                     const expandedNow = row.isDir && expanded.has(row.path);
                     const junk = row.isDir && !row.more ? junkKind(row.path) : null;
                     return (
                       <tr
                         key={row.path}
                         data-testid="space-row"
-                        data-selected={sel.has(row.path) || undefined}
+                        data-selected={!row.more && rowSelected(row.path) || undefined}
                         onClick={(e) => clickRow(row, idx, e)}
-                        onMouseEnter={() => {
-                          // задержка не даёт дереву «распушаться», когда курсор просто проезжает мимо
-                          if (!row.isDir || row.more || filter.trim() || expanded.has(row.path)) return;
-                          if (hoverTimer.current) clearTimeout(hoverTimer.current);
-                          hoverTimer.current = setTimeout(() => {
-                            hoverTimer.current = null;
-                            toggleExpand(row);
-                          }, 400);
-                        }}
-                        onMouseLeave={() => {
-                          if (hoverTimer.current) {
-                            clearTimeout(hoverTimer.current);
-                            hoverTimer.current = null;
-                          }
-                        }}
+                        onContextMenu={(e) => { e.preventDefault(); setCtx({ x: e.clientX, y: e.clientY, path: row.path, name: row.name, isDir: row.isDir, selected: !row.more && rowSelected(row.path) }); }}
                         className={cn(
                           "border-b border-border transition-colors",
                           !row.more && "cursor-pointer hover:bg-accent/40",
-                          sel.has(row.path) && "bg-success/10",
                         )}
                       >
                         <td className="px-3 py-1.5 text-xs">
@@ -718,6 +1035,7 @@ export function SpaceAnalyzerDialog({ disk, open, onOpenChange, onChanged }: { d
                                 type="button"
                                 aria-label={expandedNow ? t("Свернуть") : t("Развернуть")}
                                 className="shrink-0 rounded p-0.5 text-muted-foreground hover:text-foreground"
+                                onContextMenu={(e) => { e.preventDefault(); }}
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   toggleExpand(row);
@@ -744,46 +1062,40 @@ export function SpaceAnalyzerDialog({ disk, open, onOpenChange, onChanged }: { d
                                 ) : (
                                   <FileText className="h-3.5 w-3.5 shrink-0 text-muted-foreground/70" />
                                 )}
-                                <span className={cn("min-w-0 flex-1 truncate", row.isDir && "font-medium")} title={row.path}>
+                                {/* подсветка выделения — только именем: открытое синим, выделенное зелёным */}
+                                <span className={cn(
+                                  "min-w-0 flex-1 truncate",
+                                  row.isDir && "font-medium",
+                                  row.isDir && expandedNow && "font-semibold text-info",
+                                  // выделение видно только цветом имени: жёлтый = выделено
+                                  // или открытая на нём панель ПКМ
+                                  (rowSelected(row.path) || (ctx && norm(ctx.path) === norm(row.path))) && "font-semibold text-warning",
+                                )}>
                                   {row.name}
                                 </span>
                                 {junk && (
-                                  <CustomTooltip
-                                    id={junkId(row.path)}
-                                    content={
-                                      <span className="block max-w-xs">
-                                        <b>{t(junk)}</b>
-                                        <span className="block">{t("Системный мусор — можно удалить во вкладке «Очистка» или прямо здесь.")}</span>
-                                      </span>
-                                    }
-                                  >
-                                    <span
-                                      data-testid="space-junk"
-                                      className="flex shrink-0 items-center gap-1 text-warning"
-                                      onClick={(e) => e.stopPropagation()}
-                                    >
-                                      <Trash2 className="h-3.5 w-3.5" />
-                                      <span className="text-[10px] font-semibold uppercase tracking-wide">{t("мусор")}</span>
-                                    </span>
-                                  </CustomTooltip>
+                                  <span className="flex shrink-0 items-center gap-1 text-warning">
+                                    <Trash2 className="h-3.5 w-3.5" />
+                                    <span className="text-[10px] font-semibold uppercase tracking-wide">{t("мусор")}</span>
+                                  </span>
                                 )}
                               </>
                             )}
-                            {loadingFiles.has(row.path) && <Spinner className="h-3 w-3 shrink-0 text-muted-foreground" />}
+                            {loadingFiles.has(row.path) || browseLoading.has(row.path) ? <Spinner className="h-3 w-3 shrink-0 text-muted-foreground" /> : null}
                           </div>
                         </td>
                         <td className="px-2 py-1.5 text-right font-mono text-[11px] text-muted-foreground tabular-nums">{row.more ? "" : row.f.toLocaleString(numberLocale)}</td>
-                        <td className="px-2 py-1.5 text-right font-mono text-[11px] font-medium tabular-nums">{row.more ? "" : fmtBytes(row.s, 1)}</td>
+                        <td className="px-2 py-1.5 text-right font-mono text-[11px] font-medium tabular-nums">{row.more ? "" : row.s == null ? "…" : fmtBytes(row.s, 1)}</td>
                         <td className="px-3 py-1.5">
-                          {/* сначала процент, справа от него — цветной бар заполнения */}
+                          {/* цветной бар заполнения, справа от него — процент (у правого края колонки) */}
                           {row.more ? null : (
                           <div className="flex items-center justify-end gap-2">
-                            <span className={cn("w-12 shrink-0 text-right text-[11px] font-semibold tabular-nums", toneText[usageLevel(pct)])}>
-                              {pct > 0 && pct < 0.1 ? "<0,1 %" : `${pct.toLocaleString(numberLocale, { maximumFractionDigits: 1 })} %`}
-                            </span>
                             <div className="flex w-24 shrink-0 items-center" data-testid="space-row-bar">
                               <ProgressBar className="w-full" value={pct} fillClassName={toneFill[usageLevel(pct)]} ariaLabel={`${row.name}: ${pct.toFixed(1)}%`} />
                             </div>
+                            <span className={cn("w-12 shrink-0 text-right text-[11px] font-semibold tabular-nums", toneText[usageLevel(pct)])}>
+                              {pct > 0 && pct < 0.1 ? "<0,1 %" : `${pct.toLocaleString(numberLocale, { maximumFractionDigits: 1 })} %`}
+                            </span>
                           </div>
                           )}
                         </td>

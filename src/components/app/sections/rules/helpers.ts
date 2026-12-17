@@ -29,6 +29,7 @@ export interface RuleDraft {
   diskIds: string[];
   junkCategories: string[];
   diskId: string;
+  /** путь(ы) для kind="files": разделитель — запятая. Можно указать одну папку или несколько через запятую, например "C:\\Temp,C:\\Logs" */
   path: string;
   fileTypes: string[];
   olderThanDays: string;
@@ -39,7 +40,8 @@ export interface RuleDraft {
   includeSubfolders: boolean;
   deleteEmptyFolders: boolean;
   enabled: boolean;
-  /** дни недели 0=Пн..6=Вс; пусто — каждый день */
+  /** архив-правило, выполняемое перед очисткой: "" — без архивации */
+  archiveRuleId: string;
   scheduleDays: number[];
   /** «ЧЧ:ММ» или "" — по интервалу */
   scheduleTime: string;
@@ -66,6 +68,7 @@ export const emptyDraft: RuleDraft = {
   scheduleDays: [],
   scheduleTime: "",
   scheduleMode: "interval",
+  archiveRuleId: "",
 };
 /** Куда правило применяется: «Все локальные диски», «Очистка мусора · Локальный диск (C:)» или путь. */
 export function ruleTarget(rule: CleanupRuleDTO, disks: StateDTO["disks"]): string {

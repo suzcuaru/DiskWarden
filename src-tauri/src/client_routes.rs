@@ -17,6 +17,11 @@ fn app() -> Option<tauri::AppHandle> {
     APP.lock().unwrap_or_else(|p| p.into_inner()).clone()
 }
 
+/// Доступ к дескриптору приложения из других модулей клиента (перекраска окон).
+pub(crate) fn app_handle() -> Option<tauri::AppHandle> {
+    app()
+}
+
 fn json(status: u16, body: String) -> Response<Vec<u8>> {
     Response::builder()
         .status(status)
@@ -45,9 +50,48 @@ pub fn handle_local(path: &str, req: &Request<Vec<u8>>) -> Option<Response<Vec<u
         "/api/tray/hide" => Some(api_tray_hide()),
         "/api/pick-folder" => Some(api_pick_folder()),
         "/api/app/space" => Some(api_app_space(req.body())),
+        "/api/app/cleanup" => Some(api_app_cleanup(req.body())),
         "/api/open-url" => Some(api_open_url(req.body())),
+        // Служба Windows: состояние и управление — локально, через SCM. Когда
+        // служба остановлена, её API недоступно, поэтому эти маршруты не идут в пайп.
+        "/api/service/status" => Some(api_service_status()),
+        "/api/service/start" => Some(api_service_start()),
+        "/api/service/restart" => Some(api_service_restart()),
+        // интерфейс сообщил, какая тема реально показана — подложка окон перекрашивается
+        "/api/app/theme" => Some(api_app_theme(req.body())),
         _ => None,
     }
+}
+
+/// Состояние службы Windows: установлена, запущена, тип запуска.
+fn api_service_status() -> Response<Vec<u8>> {
+    let s = crate::svcctl::status();
+    json(200, serde_json::to_string(&s).unwrap_or_else(|_| "{}".into()))
+}
+
+/// Интерфейс сообщает, какая тема показана (светлая/тёмная/системная уже разрешена
+/// на его стороне): подложка окон красится в фон этой темы, чтобы при изменении
+/// размера окна не белел открытый край (см. client_shell::background_color).
+fn api_app_theme(body: &[u8]) -> Response<Vec<u8>> {
+    #[derive(serde::Deserialize)]
+    struct ThemeBody {
+        dark: bool,
+    }
+    let dark = serde_json::from_slice::<ThemeBody>(body).map(|b| b.dark).unwrap_or(true);
+    crate::client_shell::set_windows_background(dark);
+    no_content()
+}
+
+/// Запустить остановленную службу (клиенту разрешено: см. svcctl::SERVICE_SDDL).
+fn api_service_start() -> Response<Vec<u8>> {
+    let ok = crate::svcctl::ensure_running();
+    json(if ok { 200 } else { 503 }, serde_json::json!({ "ok": ok }).to_string())
+}
+
+/// Перезапустить службу (зависла, обновление, смена настроек).
+fn api_service_restart() -> Response<Vec<u8>> {
+    let ok = crate::svcctl::restart();
+    json(if ok { 200 } else { 503 }, serde_json::json!({ "ok": ok }).to_string())
 }
 
 fn body_json(body: &[u8]) -> serde_json::Value {
@@ -94,30 +138,102 @@ fn api_app_window(body: &[u8]) -> Response<Vec<u8>> {
     }
 }
 
+/// Диск, который сейчас показывает окно «Анализ места» (в том же виде, что в URL).
+static SPACE_WINDOW_DISK: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
 /// Открыть (или вывести на передний план) отдельное окно «Анализ места».
 /// Повторное нажатие не создаёт вторую копию — существующее окно получает фокус.
+/// Окно одно на все диски: если просят другой диск, его страница перегружается.
 fn api_app_space(body: &[u8]) -> Response<Vec<u8>> {
     let v = body_json(body);
     let disk = v.get("diskCode").and_then(|x| x.as_str()).unwrap_or("");
     let Some(app) = app() else { return err(503, "приложение недоступно") };
     let label = "space";
+    let base = crate::client_shell::base_url();
+    // urlencoding пропускает только буквы, цифры, '-' и '_' — в JS-строку можно вставлять как есть
+    let disk_key = urlencoding(disk);
     if let Some(w) = app.get_webview_window(label) {
+        let mut shown = SPACE_WINDOW_DISK.lock().unwrap_or_else(|p| p.into_inner());
+        if shown.as_deref() != Some(disk_key.as_str()) {
+            let _ = w.eval(&format!("window.location.replace('{base}/space.html?disk={disk_key}')"));
+            *shown = Some(disk_key);
+        }
         let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_focus();
         return no_content();
     }
-    let base = crate::client_shell::base_url();
-    let url: tauri::Url = format!("{base}/space.html?disk={}", urlencoding(disk)).parse().unwrap_or_else(|_| "http://127.0.0.1/".parse().unwrap());
+    let url: tauri::Url = format!("{base}/space.html?disk={disk_key}").parse().unwrap_or_else(|_| "http://127.0.0.1/".parse().unwrap());
+    // как у главного окна: без рамки — строку заголовка с перетаскиванием и кнопками
+    // (свернуть/развернуть/закрыть) рисует сам интерфейс (src/app/space/page.tsx)
     match WebviewWindowBuilder::new(&app, label, WebviewUrl::External(url))
         .title("DiskWarden — Анализ места")
+        .decorations(false)
         .inner_size(1120.0, 760.0)
         .min_inner_size(820.0, 560.0)
         .resizable(true)
         .center()
+        // подложка — фон темы: иначе при изменении размера окна открытый край белеет
+        .background_color(crate::client_shell::background_color(crate::client_shell::theme_is_dark()))
+        .visible(false)
+        .on_page_load(|w, _| {
+            // показываем только после загрузки страницы — без мигания пустого окна
+            let _ = w.show();
+            let _ = w.set_focus();
+        })
         .build()
     {
-        Ok(_) => no_content(),
+        Ok(_) => {
+            *SPACE_WINDOW_DISK.lock().unwrap_or_else(|p| p.into_inner()) = Some(disk_key);
+            no_content()
+        }
+        Err(e) => err(500, &e.to_string()),
+    }
+}
+
+/// Диск в отдельном окне «Очистка» (синхронизируется с URL).
+static CLEANUP_WINDOW_DISK: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Открыть (или вывести на передний план) отдельное окно «Очистка».
+/// Одно окно на все диски: при смене диска его страница перегружается с новым параметром.
+fn api_app_cleanup(body: &[u8]) -> Response<Vec<u8>> {
+    let v = body_json(body);
+    let disk = v.get("diskCode").and_then(|x| x.as_str()).unwrap_or("");
+    let Some(app) = app() else { return err(503, "приложение недоступно") };
+    let label = "cleanup";
+    let base = crate::client_shell::base_url();
+    let disk_key = urlencoding(disk);
+    if let Some(w) = app.get_webview_window(label) {
+        let mut shown = CLEANUP_WINDOW_DISK.lock().unwrap_or_else(|p| p.into_inner());
+        if shown.as_deref() != Some(disk_key.as_str()) {
+            let _ = w.eval(&format!("window.location.replace('{base}/cleanup.html?disk={disk_key}')"));
+            *shown = Some(disk_key);
+        }
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+        return no_content();
+    }
+    let url: tauri::Url = format!("{base}/cleanup.html?disk={disk_key}").parse().unwrap_or_else(|_| "http://127.0.0.1/".parse().unwrap());
+    match WebviewWindowBuilder::new(&app, label, WebviewUrl::External(url))
+        .title("DiskWarden — Очистка")
+        .decorations(false)
+        .inner_size(1120.0, 760.0)
+        .min_inner_size(820.0, 560.0)
+        .resizable(true)
+        .center()
+        .background_color(crate::client_shell::background_color(crate::client_shell::theme_is_dark()))
+        .visible(false)
+        .on_page_load(|w, _| {
+            let _ = w.show();
+            let _ = w.set_focus();
+        })
+        .build()
+    {
+        Ok(_) => {
+            *CLEANUP_WINDOW_DISK.lock().unwrap_or_else(|p| p.into_inner()) = Some(disk_key);
+            no_content()
+        }
         Err(e) => err(500, &e.to_string()),
     }
 }

@@ -83,7 +83,7 @@ export function UpdatePill() {
       onBlur={() => setHover(false)}
       onClick={() => void install()}
       aria-label={text}
-      title={hover ? undefined : t("Доступна новая версия {v1} — нажмите, чтобы установить", { v1: st.tag })}
+     
       className={cn(
         "group flex h-5 items-center overflow-hidden rounded-md border px-1 text-[10px] transition-all duration-200",
         p.state === "downloading" || p.state === "installing"

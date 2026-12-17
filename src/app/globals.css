@@ -151,14 +151,16 @@
   }
   html,
   body {
-    /* интерфейс приложения: ничего не вылезает за границы окна по горизонтали */
-    overflow-x: clip;
-    /* окно приложения не скроллится само — скролл только у main */
+    /* окно приложения не скроллится само — скролл только у .app-scroll.
+       overflow: hidden по обеим осям запирает корневой скроллер: без этого
+       инерционный скролл тачпада докатывается до документа и уносит за экран
+       шапку вместе с сайдбаром. overscroll-behavior гасит цепочку прокрутки. */
     height: 100%;
+    overflow: hidden;
+    overscroll-behavior: none;
   }
   body {
     @apply bg-background text-foreground;
-    overflow: hidden;
   }
   /* текст в интерфейсе не выделяется мышью — это приложение, а не документ;
      ввод и подсказку по обрезанному тексту не трогаем */
@@ -187,6 +189,9 @@
 /* ── тонкий скроллбар ── */
 .app-scroll {
   overflow-y: auto;
+  /* инерция тачпада на краю области не должна уходить в корневой скроллер
+     и тащить за собой шапку/сайдбар */
+  overscroll-behavior: contain;
   /* место под полосу зарезервировано всегда: при смене фильтра/периода
      таблица не сдвигается, когда полоса появляется или исчезает */
   scrollbar-gutter: stable;
@@ -220,4 +225,39 @@
 /* ── крупные числа (карточки дисков, стат-плитки): ровные цифры без «прыжков» ── */
 .tabular-nums {
   font-variant-numeric: tabular-nums;
+}
+
+/* ── появление вкладок: только opacity+transform (compositor-only), коротко (~90 мс),
+      без layout-эффектов и без «волны» — контент появляется одним блоком.
+      Не повторяет лаги animate-in из tw-animate-css ── */
+@keyframes dw-section-in {
+  from {
+    opacity: 0;
+    transform: translateY(3px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+.dw-enter {
+  animation: dw-section-in 90ms ease-out both;
+}
+@media (prefers-reduced-motion: reduce) {
+  .dw-enter {
+    animation: none;
+  }
+}
+
+/* Таблицы (dw-table-scroll): скроллбары скрыты — фон липкой шапки доходит до правой
+   границы карточки (overlay удалён из Chromium 121+, а webkit-вариант с :vertical
+   не сработал); прокрутка колесом/драгом работает, полосы просто не видно. */
+.dw-table-scroll {
+  /* стандартное свойство: Chromium 121+, скрывает обе полосы */
+  scrollbar-width: none;
+}
+
+.dw-table-scroll::-webkit-scrollbar {
+  width: 0;
+  height: 0;
 }

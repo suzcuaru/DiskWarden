@@ -42,6 +42,8 @@ mod windows_impl {
     pub fn handle_args(args: &[String]) -> bool {
         match args.first().map(String::as_str) {
             Some("--install-service") => std::process::exit(install_service()),
+            // помощник перезапуска службы (запускает сама служба по POST /api/service/restart)
+            Some("--restart-service") => std::process::exit(if crate::svcctl::restart() { 0 } else { 1 }),
             Some("--uninstall-service") => std::process::exit(uninstall_service()),
             Some("--service") => {
                 let console = args.iter().any(|a| a == "--console");
@@ -63,6 +65,15 @@ mod windows_impl {
     /// слушатель и пайп-сервер IPC. Возвращает (стоп-флаг IPC, рантайм).
     fn start_backend() -> (Arc<AtomicBool>, tokio::runtime::Runtime) {
         crate::init_core();
+        // Служба настраивает себя (под LocalSystem): рекавери SCM — перезапуск после
+        // сбоя, право клиента без прав администратора запускать и останавливать её,
+        // тип запуска из настройки «фоновый сбор данных».
+        {
+            let conn = crate::db::open();
+            let background = crate::db::get_settings(&conn).serviceBackground;
+            drop(conn);
+            crate::svcctl::self_configure(background);
+        }
         let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio runtime");
 
         let state: SharedState = Arc::new(routes::AppState {
@@ -79,14 +90,19 @@ mod windows_impl {
         // движок правил/истории и сэмплер активности — как в headless
         crate::engine::spawn(Arc::new(crate::db::Db(Mutex::new(crate::db::open()))));
         crate::activity::spawn();
+        // исходящая связь службы с сервером DWM (работает и при закрытом приложении)
+        crate::dwm::spawn(state.clone());
 
         // Сетевой слушатель — ТОЛЬКО при включённом доступе из локальной сети.
         // По умолчанию служба не занимает ни одного порта: клиент ходит по пайпу.
         let net_state = state.clone();
         let rt_for_net = rt.handle().clone();
         std::thread::spawn(move || {
-            let lan = routes::settings_dto_pub(&net_state, true).lanAccess;
-            if lan {
+            let s = routes::settings_dto_pub(&net_state, true);
+            if s.lanAccess {
+                if let Ok(exe) = std::env::current_exe() {
+                    let _ = crate::webaccess::set_firewall_rule(&exe, s.webPort as u16, true);
+                }
                 if let Err(e) = rt_for_net.block_on(routes::serve(net_state)) {
                     eprintln!("[service] сетевой слушатель: {e}");
                 }
@@ -114,6 +130,19 @@ mod windows_impl {
                     ),
                 };
             }
+            let route = req.path.split('?').next().unwrap_or("");
+            // heartbeat клиента: приложение открыто → проверки дисков с полным темпом
+            if req.method == "POST" && route == "/api/internal/presence" {
+                crate::presence::touch();
+                return IpcResponse::new(204, None, b"");
+            }
+            // клиент просит остановить службу (нет прав на ControlService):
+            // это чистая остановка — SCM получит «остановлена» с кодом 0
+            if req.method == "POST" && route == "/api/internal/shutdown" {
+                STOP_FLAG.store(true, Ordering::SeqCst);
+                return IpcResponse::new(202, Some("application/json".into()), b"{}");
+            }
+            crate::presence::touch();
             let st = ipc_state.clone();
             let method = req.method.clone();
             let path = req.path.clone();
@@ -129,11 +158,12 @@ mod windows_impl {
         println!("DiskWarden service: консольный режим, пайп {}", ipc::IPC_PIPE_NAME);
         let (stop, rt) = start_backend();
         loop {
-            if STOP_FLAG.load(Ordering::SeqCst) {
+            if STOP_FLAG.load(Ordering::SeqCst) || crate::presence::should_exit() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(500));
         }
+        crate::ops::ocr_pack::sidecar_stop("остановка службы");
         stop.store(true, Ordering::SeqCst);
         rt.shutdown_timeout(Duration::from_secs(5));
     }
@@ -149,13 +179,23 @@ mod windows_impl {
         set_status(SERVICE_RUNNING);
         let (stop, rt) = start_backend();
         loop {
-            if STOP_FLAG.load(Ordering::SeqCst) {
+            if STOP_FLAG.load(Ordering::SeqCst) || crate::presence::should_exit() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(500));
         }
         stop.store(true, Ordering::SeqCst);
+        crate::ops::ocr_pack::sidecar_stop("остановка службы");
         rt.shutdown_timeout(Duration::from_secs(5));
+        if crate::presence::should_exit() {
+            crate::db::log_event(
+                &crate::db::open(),
+                "system",
+                "info",
+                "Служба остановлена: приложение закрыто, фоновый сбор данных выключен в настройках",
+                None,
+            );
+        }
         set_status(SERVICE_STOPPED);
     }
 
@@ -239,8 +279,8 @@ mod windows_impl {
     /// Установить или обновить службу и запустить её. 0 — успех, 1 — ошибка.
     pub fn install_service() -> i32 {
         use windows::Win32::System::Services::{
-            ChangeServiceConfig2W, ChangeServiceConfigW, CreateServiceW, OpenServiceW, StartServiceW,
-            SERVICE_ALL_ACCESS, SERVICE_AUTO_START,
+            ChangeServiceConfigW, CreateServiceW, OpenServiceW, StartServiceW, SERVICE_ALL_ACCESS,
+            SERVICE_AUTO_START,
             SERVICE_ERROR_NORMAL, SERVICE_NO_CHANGE,
         };
         let exe = match std::env::current_exe() {
@@ -275,6 +315,8 @@ mod windows_impl {
                     PCWSTR::null(),
                 )?;
                 set_description(svc);
+                crate::svcctl::apply_recovery(svc);
+                crate::svcctl::apply_client_access(svc);
                 StartServiceW(svc, None).ok();
                 return Ok(());
             }
@@ -296,6 +338,8 @@ mod windows_impl {
                 None,
             )?;
             set_description(svc);
+            crate::svcctl::apply_recovery(svc);
+            crate::svcctl::apply_client_access(svc);
             StartServiceW(svc, None).ok();
             Ok(())
         });

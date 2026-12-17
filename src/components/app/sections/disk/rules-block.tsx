@@ -68,7 +68,7 @@ export function DiskRulesBlock({ diskId, refresh }: { diskId: string; refresh: (
             return (
               <div key={r.id} id={`disk-rule-${r.id}`} className={cn("flex flex-wrap items-center gap-2 rounded-lg border border-border bg-muted/20 px-3 py-2", !r.enabled && "opacity-55")}>
                 <span className="inline-flex items-center gap-1 text-xs font-medium">{trigger.icon}{trigger.label}</span>
-                <span className="min-w-0 flex-1 truncate text-xs" title={`${r.name} · ${r.path}`}>
+                <span className="min-w-0 flex-1 truncate text-xs">
                   <span className="font-medium">{r.name}</span>
                   <span className="text-muted-foreground">  · {r.path}</span>
                 </span>

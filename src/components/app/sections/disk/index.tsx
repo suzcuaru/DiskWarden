@@ -12,16 +12,15 @@ import { fmtBytes } from "@/lib/format";
 import { fetchJson, fetchJsonOk } from "@/lib/client-api";
 import { Segmented } from "../../custom-select";
 import { InfoHint } from "../../custom-tooltip";
-import { ErrorState, HealthBadge, LoadingRows, OsIcon, PageHeader, Panel, RingGaugeCenter, TemperatureBadge, alertOutline, detectOs, diskAlertLevel } from "../../ui-kit";
-import { SpaceAnalyzerDialog } from "../space-analyzer";
-import { ActivityChart, fmtRate, Range } from "./charts";
+import { ErrorState, HealthBadge, LoadingRows, OsIcon, PageHeader, Panel, RingGaugeCenter, TemperatureBadge, BarSep, alertOutline, detectOs, diskAlertLevel } from "../../ui-kit";
+import { ACTIVITY_POLL_MS, ActivityMiniChart, Range, trimActivityWindow } from "./charts";
 import { Fact } from "./bits";
 import { DiskHistoryTab } from "./history";
 import { DriveLifeBlock, driveTypeLabel } from "./life";
 import { HealthForecast } from "./history";
 import { SmartTableBlock, SmartUnavailableBox } from "./smart";
 import { DiskRulesBlock } from "./rules-block";
-import type { ActivityPoint, DiskDetailsDTO, StateDTO } from "@/lib/types";
+import type { ActivityPoint, DiskDetailsDTO, StateDTO, TempPoint } from "@/lib/types";
 interface DiskSectionProps {
   state: StateDTO;
   diskId: string;
@@ -37,8 +36,6 @@ type DiskTab = "overview" | "history";
  * Ресурс носителя → история занятости → сведения → SMART → правила диска.
  */
 export function DiskSection({ state, diskId, onBack, onOpenCleanup, onCreateRule, refresh }: DiskSectionProps) {
-  /** диалог «Анализ места» (WinDirStat-подобное дерево) */
-  const [spaceOpen, setSpaceOpen] = useState(false);
   const [range, setRange] = useState<Range>("day");
   const [details, setDetails] = useState<DiskDetailsDTO | null>(null);
   const [notFound, setNotFound] = useState(false);
@@ -49,33 +46,94 @@ export function DiskSection({ state, diskId, onBack, onOpenCleanup, onCreateRule
 
   const disk = useMemo(() => state.disks.find((d) => d.id === diskId) ?? null, [state.disks, diskId]);
 
+  /** «Анализ места» — отдельное окно Windows в одном экземпляре: повторное нажатие
+      просто выводит уже открытое окно на передний план. */
+  const openSpace = useCallback(() => {
+    const code = disk?.code ?? "";
+    void fetchJsonOk("/api/app/space", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ diskCode: code }),
+    }).then((r) => {
+      // нет GUI (headless/веб-режим): отдельного окна не будет — открываем страницу во вкладке
+      if (r === null) window.open(`/space.html?disk=${encodeURIComponent(code)}`, "_blank", "noopener,noreferrer");
+    });
+  }, [disk?.code]);
+
+  /** «Очистка» — отдельное окно Windows (как «Анализ места»): повторное нажатие
+      просто выводит окно на передний план, в веб-режиме открываем страницу вкладкой. */
+  const openCleanupWindow = useCallback(() => {
+    const code = disk?.code ?? "";
+    void fetchJsonOk("/api/app/cleanup", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ diskCode: code }),
+    }).then((r) => {
+      if (r === null) window.open(`/cleanup.html?disk=${encodeURIComponent(code)}`, "_blank", "noopener,noreferrer");
+    });
+  }, [disk?.code]);
+
   // у нового диска история не показываем сразу — начинаем с обзора
   useEffect(() => {
     setTab("overview");
   }, [diskId]);
 
-  // живая скорость чтения/записи (период сэмпла — настройка pollActivitySec)
+  // живая активность диска: замеры делает служба с периодом pollActivitySec,
+  // клиент каждую секунду забирает только новые точки (пока вкладка видима)
   const [activity, setActivity] = useState<ActivityPoint[]>([]);
-  const pollActivitySec = state.settings.pollActivitySec || 10;
+  const [temps, setTemps] = useState<TempPoint[]>([]);
+  const pollActivitySec = state.settings.pollActivitySec || 5;
 
   useEffect(() => {
     if (!disk || disk.kind === "network" || disk.kind === "portable") return;
     let cancelled = false;
+    let inFlight = false;
+    let lastT = 0;
+    let lastTempT = 0;
+    // первый ответ заменяет ряд, остальные — дополняют (другой диск не смешивается)
+    let appendable = false;
     const load = async () => {
+      if (inFlight || document.hidden) return;
+      inFlight = true;
       try {
-        const d = await fetchJson<{ points: ActivityPoint[] }>(`/api/disks/${diskId}/activity`);
-        if (!cancelled && d) setActivity(d.points ?? []);
+        const q = lastT ? `?since=${lastT}` : "";
+        const d = await fetchJson<{ points: ActivityPoint[] }>(`/api/disks/${diskId}/activity${q}`);
+        if (cancelled || !d?.points?.length) return;
+        const fresh = d.points.filter((p) => p.t > lastT);
+        if (!fresh.length) return;
+        lastT = fresh[fresh.length - 1].t;
+        setActivity((prev) => {
+          const continues = appendable && prev.length > 0 && fresh[0].t > prev[prev.length - 1].t;
+          return trimActivityWindow(continues ? [...prev, ...fresh] : fresh, Date.now());
+        });
+        appendable = true;
+        // температура пишется тем же сэмплером, что и нагрузка (плотные точки за сутки)
+        const tq = lastTempT ? `?since=${lastTempT}` : "";
+        const tp = await fetchJson<{ points: TempPoint[] }>(`/api/disks/${diskId}/temps${tq}`);
+        if (cancelled || !tp?.points?.length) return;
+        const tf = tp.points.filter((p) => p.t > lastTempT);
+        if (!tf.length) return;
+        lastTempT = tf[tf.length - 1].t;
+        setTemps((prev) => [...prev, ...tf].slice(-1500));
       } catch {
         /* сэмплер мог ещё не подготовить данные */
+      } finally {
+        inFlight = false;
       }
     };
     void load();
-    const iv = setInterval(load, pollActivitySec * 1000);
+    const iv = setInterval(() => void load(), ACTIVITY_POLL_MS);
+    // после разворота или возврата в окно — сразу свежие точки, не ждём тика
+    const onVisibility = () => {
+      if (!document.hidden) void load();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
     return () => {
       cancelled = true;
       clearInterval(iv);
+      document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [disk, diskId, pollActivitySec]);
+  }, [disk, diskId]);
   const delta24 = useMemo(() => {
     if (!details || details.sparkline.length < 2) return null;
     return details.sparkline[details.sparkline.length - 1].used - details.sparkline[0].used;
@@ -165,17 +223,18 @@ export function DiskSection({ state, diskId, onBack, onOpenCleanup, onCreateRule
           <>
             {disk.kind !== "portable" && (
               <>
-                <Button id="btn-disk-cleanup" size="sm" onClick={() => onOpenCleanup(disk.id)} className="gap-1.5">
+                <Button id="btn-disk-cleanup" variant="bare" size="sm" onClick={openCleanupWindow} className="gap-1.5">
                   <Brush className="h-3.5 w-3.5" />
                   {t("Очистить мусор")}</Button>
-                <Button id="btn-disk-create-rule" size="sm" onClick={() => onCreateRule(disk.id)} className="gap-1.5" title={t("Создать правило очистки для этого диска")}>
+                <Button id="btn-disk-create-rule" variant="bare" size="sm" onClick={() => onCreateRule(disk.id)} className="gap-1.5">
                   <Plus className="h-3.5 w-3.5" />
                   {t("Создать правило")}</Button>
-                <Button id="btn-disk-space" size="sm" onClick={() => setSpaceOpen(true)} className="gap-1.5" title={t("Анализ места: дерево папок с размерами, выделение и удаление")}>
+                <Button id="btn-disk-space" variant="bare" size="sm" onClick={openSpace} className="gap-1.5">
                   <PieChart className="h-3.5 w-3.5" />
                   {t("Анализ места")}</Button>
               </>
             )}
+            <BarSep />
             <Segmented<DiskTab>
               id="disk-subtab"
               ariaLabel={t("Раздел вкладки диска")}
@@ -195,67 +254,61 @@ export function DiskSection({ state, diskId, onBack, onOpenCleanup, onCreateRule
         id={`disk-tab-card-${disk.code}`}
         testId="disk-tab-header"
         className={alertOutline(diskAlertLevel(disk))}
-        bodyClassName="p-4 sm:p-5"
+        bodyClassName="p-3 sm:p-4"
       >
         {/* кольцо центрируется по вертикали относительно строки — его центр
             совпадает с центром шапки-панели (раньше было прижато к верху) */}
-        <div className="flex flex-col items-center gap-4 sm:flex-row sm:flex-wrap sm:items-center sm:gap-5">
-          <RingGaugeCenter percent={disk.usagePercent} total={fmtBytes(disk.totalBytes, 0)} used={fmtBytes(disk.usedBytes, 1)} size={128} />
+        <div className="flex flex-col items-center gap-3 sm:flex-row sm:items-center sm:gap-4">
+          <RingGaugeCenter percent={disk.usagePercent} total={fmtBytes(disk.totalBytes, 0)} used={fmtBytes(disk.usedBytes, 1)} size={112} />
 
           <div className="min-w-0 flex-1 basis-full space-y-2.5 text-center sm:text-left sm:basis-[18rem]">
             <div className="flex flex-wrap items-center justify-center gap-1.5 sm:justify-start">
               {/* значок ОС перед названием */}
               {disk.isSystem && (
-                <span className="inline-flex shrink-0 items-center text-muted-foreground" title={t("Системный")}>
+                <span className="inline-flex shrink-0 items-center text-muted-foreground">
                   <OsIcon os={detectOs()} className="h-5 w-5" />
                 </span>
               )}
               <h2 className="min-w-0 max-w-full truncate text-lg font-bold" id="disk-tab-title">{disk.name}</h2>
-              <HealthBadge health={disk.health} />
               {disk.temperatureC !== null && <TemperatureBadge tempC={disk.temperatureC} />}
+              <HealthBadge health={disk.health} cause={disk.healthCause} />
             </div>
             {/* факты сеткой; на узких экранах прячем некритичное, чтобы панель не рвалась */}
             <div className="grid grid-cols-1 gap-x-5 gap-y-1.5 pt-1 text-left sm:grid-cols-2 lg:grid-cols-3" id="disk-tab-facts">
-              <Fact label={t("Путь")} mono value={disk.target} title={disk.target} />
-              <Fact label={t("Модель")} mono value={disk.model || "—"} title={disk.model} />
+              <Fact label={t("Путь")} mono value={disk.target} />
+              <Fact label={t("Модель")} mono value={disk.model || "—"} />
               <Fact label={t("Файловая система")} mono value={disk.fileSystem || "—"} className="hidden sm:block" />
               <Fact label={t("Тип носителя")} value={driveTypeLabel(disk.driveType)} />
               {disk.kind === "network" && (
                 <Fact label={t("Протокол")} mono value={`${details?.protocol ?? disk.protocol ?? "SMB"}${disk.latencyMs > 0 ? ` · ${disk.latencyMs.toFixed(1)} ${t("мс")}` : ""}`} />
               )}
               {/* серийник занимает остаток строки целиком — длинные NVMe-номера не обрезаются */}
-              <Fact label={t("Серийный номер")} mono wrap className="hidden sm:block lg:col-span-2" value={(disk.serialNumber ?? details?.serialNumber) || "—"} title={disk.serialNumber ?? details?.serialNumber ?? undefined} />
+              <Fact label={t("Серийный номер")} mono wrap className="hidden sm:block lg:col-span-2" value={(disk.serialNumber ?? details?.serialNumber) || "—"} />
             </div>
           </div>
 
-          {/* текущая скорость чтения/записи — живой график справа в шапке */}
+          {/* текущая активность — один совмещённый мини-график справа: нагрузка
+              сплошной линией, чтение и запись пунктиром; подробный график с осью
+              времени и карточками — на вкладке «История» */}
           {details && details.kind !== "network" && details.kind !== "portable" && (
-            <div className="min-w-0 w-full space-y-1.5 lg:w-[22rem] lg:shrink-0" id="disk-tab-activity">
-              <div className="flex items-center gap-1.5 text-xs font-semibold text-muted-foreground">
-                {t("Активность (сейчас)")}
-                <InfoHint id="hint-disk-activity" content={t("Скорость чтения и записи и нагрузка диска (% активного времени, как в диспетчере задач) в реальном времени; обновление раз в {v1} сек.", { v1: state.settings.pollActivitySec || 10 })} />
+            <div className="min-w-0 w-full shrink-0 space-y-1.5 sm:w-auto sm:min-w-[19rem] sm:flex-1 sm:basis-56 lg:max-w-md" id="disk-tab-activity">
+              <div className="flex items-center gap-x-2.5 whitespace-nowrap text-[11px] text-muted-foreground">
+                <span className="inline-flex min-w-0 items-center gap-1.5 truncate font-semibold">
+                  {t("Активность (сейчас)")}
+                  <InfoHint id="hint-disk-activity" content={t("Скорость чтения и записи и нагрузка диска (% активного времени, как в диспетчере задач) в реальном времени; обновление раз в {v1} сек.", { v1: pollActivitySec })} />
+                </span>
+                <span className="inline-flex shrink-0 items-center gap-1.5"><span aria-hidden className="h-1.5 w-1.5 rounded-full bg-warning" />{t("нагрузка")}</span>
+                <span className="inline-flex shrink-0 items-center gap-1.5"><span aria-hidden className="h-1.5 w-1.5 rounded-full bg-info" />{t("чтение")}</span>
+                <span className="inline-flex shrink-0 items-center gap-1.5"><span aria-hidden className="h-1.5 w-1.5 rounded-full bg-success" />{t("запись")}</span>
               </div>
-              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs">
-                <span className="inline-flex items-center gap-1.5 text-muted-foreground">
-                  <span aria-hidden className="h-1.5 w-1.5 rounded-full bg-info" />
-                  {t("чтение")} <b className="font-semibold text-foreground tabular-nums">{fmtRate(activity.at(-1)?.r ?? 0)}</b>
-                </span>
-                <span className="inline-flex items-center gap-1.5 text-muted-foreground">
-                  <span aria-hidden className="h-1.5 w-1.5 rounded-full bg-success" />
-                  {t("запись")} <b className="font-semibold text-foreground tabular-nums">{fmtRate(activity.at(-1)?.w ?? 0)}</b>
-                </span>
-                <span className="inline-flex items-center gap-1.5 text-muted-foreground">
-                  <span aria-hidden className="h-1.5 w-1.5 rounded-full bg-warning" />
-                  {t("нагрузка")} <b className="font-semibold text-foreground tabular-nums">{Math.round(activity.at(-1)?.u ?? 0)}%</b>
-                </span>
-              </div>
-              <ActivityChart points={activity} />
+              <ActivityMiniChart points={activity} height={96} />
             </div>
           )}
         </div>
       </Panel>
 
-      {/* содержимое */}
+      {/* содержимое — короткий фейд при смене под-вкладки (compositor-only) */}
+      <div key={tab} className="space-y-5">
       {notFound ? (
         <ErrorState
           id="disk-tab-error"
@@ -267,7 +320,7 @@ export function DiskSection({ state, diskId, onBack, onOpenCleanup, onCreateRule
       ) : details === null ? (
         <LoadingRows rows={3} />
       ) : tab === "history" ? (
-        <DiskHistoryTab details={details} disk={disk} activity={activity} range={range} setRange={setRange} loading={histLoading} pollActivitySec={pollActivitySec} />
+        <DiskHistoryTab details={details} disk={disk} activity={activity} temps={temps} range={range} setRange={setRange} loading={histLoading} pollActivitySec={pollActivitySec} />
       ) : (
         <>
           {/* прогноз по SMART — перед блоком ресурса и температурой */}
@@ -315,9 +368,8 @@ export function DiskSection({ state, diskId, onBack, onOpenCleanup, onCreateRule
           <DiskRulesBlock diskId={diskId} refresh={refresh} />
         </>
       )}
+      </div>
 
-      {/* анализ места: дерево папок с размерами, выделение, удаление */}
-      <SpaceAnalyzerDialog disk={disk} open={spaceOpen} onOpenChange={setSpaceOpen} onChanged={reloadDetails} />
     </div>
   );
 }

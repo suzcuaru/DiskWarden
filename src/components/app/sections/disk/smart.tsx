@@ -2,6 +2,7 @@
 
 // SMART-таблица диска и общая плашка «SMART недоступен» (сеть / нет прав драйвера).
 
+import { memo } from "react";
 import { t, plural, lazy } from "@/lib/i18n";
 
 import { AlertTriangle } from "lucide-react";
@@ -41,7 +42,8 @@ const SMART_STATUS_INFO: Record<string, string> = lazy({
   critical: () => t("Критично: порог превышен или есть неисправимые дефекты. Высокая вероятность отказа — срочно замените диск и восстановите данные из копии."),
 });
 
-export function SmartTableBlock({ smart }: { smart: DiskDetailsDTO["smart"] }) {
+// memo: таблица большая и статичная — не должна перерисовываться при поллах активности
+export const SmartTableBlock = memo(function SmartTableBlock({ smart }: { smart: DiskDetailsDTO["smart"] }) {
   const caution = smart.filter((s) => s.status !== "ok").length;
 
   return (
@@ -61,7 +63,10 @@ export function SmartTableBlock({ smart }: { smart: DiskDetailsDTO["smart"] }) {
       bodyClassName="space-y-2"
     >
       <DataTable
-        // без минимальной ширины: таблица подстраивается под панель, а не уезжает за её край
+        // без минимальной ширины: таблица подстраивается под панель, а не уезжает за её край;
+        // без внутреннего скролла (scrollClassName пустой): колесо над таблицей крутит вкладку,
+        // а не невидимую прокрутку контейнера (скроллбар таблиц скрыт глобально)
+        scrollClassName=""
         minWidth="min-w-0"
         className="[&_td:first-child]:pl-2.5 [&_td:last-child]:pr-2.5 [&_th:first-child]:pl-2.5 [&_th:last-child]:pr-2.5"
         head={
@@ -78,38 +83,34 @@ export function SmartTableBlock({ smart }: { smart: DiskDetailsDTO["smart"] }) {
           <>
             {smart.map((s) => {
               const st = SMART_STATUS[s.status] ?? SMART_STATUS.ok;
-              // столбца «Состояние» больше нет: проблемные атрибуты подкрашиваются
-              // текстом всей строки (жёлтый/красный), нормальные — без окраски
-              const tone = st.variant === "success" ? "" : toneText[st.variant];
+              // столбца «Состояние» больше нет: проблемная строка помечается цветной
+              // полосой слева, проблемное значение — цветом; вся строка не красится
+              const stripe = st.variant === "warning" ? "var(--warning)" : st.variant === "danger" ? "var(--destructive)" : null;
+              const info = SMART_ATTR_INFO[s.attrId];
               return (
                 <tr
                   key={s.attrId}
-                  className={cn(
-                    "border-t border-border transition-colors hover:bg-accent/40",
-                    tone,
-                  )}
+                  className="border-t border-border transition-colors hover:bg-accent/40 odd:bg-muted/20"
+                  style={stripe ? { boxShadow: `inset 3px 0 0 ${stripe}` } : undefined}
                   id={`smart-row-${s.attrId}`}
                   data-status={s.status}
                 >
-                  <td className="whitespace-nowrap px-2 py-1.5 font-mono text-xs text-muted-foreground">{String(s.attrId).padStart(2, "0")}</td>
-                  <td className="px-2 py-1.5">
-                    <CustomTooltip
-                      id={`smart-tt-${s.attrId}`}
-                      content={
-                        <span className="block max-w-xs space-y-1">
-                          <b className="font-semibold">{s.name}</b>
-                          <span className="block">{SMART_ATTR_INFO[s.attrId] ?? SMART_ATTR_INFO[0]}</span>
-                          {SMART_STATUS_INFO[s.status] && <span className={cn("block font-medium", st.variant === "danger" ? "text-destructive" : "text-warning")}>{SMART_STATUS_INFO[s.status]}</span>}
-                        </span>
-                      }
-                    >
-                      <span className="cursor-help whitespace-normal break-words">{s.name}</span>
-                    </CustomTooltip>
+                  <td className="whitespace-nowrap px-2 py-1.5">
+                    <span className="inline-flex h-5 min-w-7 items-center justify-center rounded bg-muted px-1 font-mono text-[10px] text-muted-foreground">{String(s.attrId).padStart(2, "0")}</span>
                   </td>
-                  <td className="whitespace-nowrap px-2 py-1.5 text-right font-mono text-xs tabular-nums">{s.value}</td>
-                  <td className={cn("whitespace-nowrap px-2 py-1.5 text-right font-mono text-xs tabular-nums", !tone && "text-muted-foreground")}>{s.worst}</td>
-                  <td className={cn("hidden whitespace-nowrap px-2 py-1.5 text-right font-mono text-xs tabular-nums sm:table-cell", !tone && "text-muted-foreground")}>{s.threshold}</td>
-                  <td className={cn("hidden whitespace-nowrap px-2 py-1.5 text-right font-mono text-xs tabular-nums sm:table-cell", !tone && "text-muted-foreground")}>{s.raw}</td>
+                  <td className="px-2 py-1.5">
+                    <span
+                      // имя проблемного атрибута красится в цвет проблемы (по просьбе пользователя)
+                      className={cn("cursor-help whitespace-normal break-words", st.variant !== "success" && toneText[st.variant])}
+                     
+                    >
+                      {s.name}
+                    </span>
+                  </td>
+                  <td className={cn("whitespace-nowrap px-2 py-1.5 text-right font-mono text-xs tabular-nums", st.variant !== "success" && toneText[st.variant])}>{s.value}</td>
+                  <td className="whitespace-nowrap px-2 py-1.5 text-right font-mono text-xs tabular-nums text-muted-foreground">{s.worst}</td>
+                  <td className="hidden whitespace-nowrap px-2 py-1.5 text-right font-mono text-xs tabular-nums text-muted-foreground sm:table-cell">{s.threshold}</td>
+                  <td className="hidden whitespace-nowrap px-2 py-1.5 text-right font-mono text-xs tabular-nums text-muted-foreground sm:table-cell">{s.raw}</td>
                 </tr>
               );
             })}
@@ -124,7 +125,8 @@ export function SmartTableBlock({ smart }: { smart: DiskDetailsDTO["smart"] }) {
       </div>
     </Panel>
   );
-}
+});
+
 // ─────────────── Общая плашка «SMART недоступен» (сеть / нет прав драйвера) ───────────────
 
 export function SmartUnavailableBox({ id, tone, icon, title, hintId, hint, body }: { id: string; tone: "teal" | "success"; icon: React.ReactNode; title: string; hintId: string; hint: string; body: React.ReactNode }) {

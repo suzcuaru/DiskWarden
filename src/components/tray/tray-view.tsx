@@ -3,12 +3,13 @@
 import { t, plural, lazy } from "@/lib/i18n";
 
 import { useCallback, useEffect, useState } from "react";
-import { AlertTriangle, Clock, HardDrive, LogOut, ScrollText, Settings, Sparkles } from "lucide-react";
+import { AlertTriangle, Clock, HardDrive, LogOut, Network, ScrollText, Settings, Sparkles, Usb, X } from "lucide-react";
 import { fmtBytes, fmtIn } from "@/lib/format";
-import { usageLevel, tempLevelTone, toneText, toneFill } from "@/lib/levels";
+import { usageLevel, setUsageThresholds, tempLevelTone, toneText, toneFill } from "@/lib/levels";
 import { Badge, ProgressBar, Spinner, TRIGGER_META } from "../app/ui-kit";
 import type { CleanupRuleDTO, DiskDTO, StateDTO } from "@/lib/types";
 import { fetchJson, fetchJsonOk } from "@/lib/client-api";
+import { NativeTips, NoContextMenu } from "../native-tip";
 
 async function post(path: string, body?: unknown) {
   try {
@@ -54,14 +55,20 @@ function DiskRow({ disk, onOpen }: { disk: DiskDTO; onOpen: () => void }) {
   const usageTone = usageLevel(disk.usagePercent);
   const tempTone = disk.temperatureC !== null ? tempLevelTone(disk.temperatureC) : null;
   const serial = disk.serialNumber?.trim() ?? "";
+  // у сетевых дисков бэкенд пишет «Сеть: имя (X:)» — буква дублируется с иконкой; чистим
+  const isNet = disk.kind === "network";
+  const cleanName = isNet ? disk.name.replace(/^(Сеть|Network):\s*/i, "").replace(/\s*\([A-Za-zА-Яа-я]:\)$/, "") : disk.name;
+  const Icon = isNet ? Network : disk.driveType === "removable" ? Usb : HardDrive;
   return (
     <button type="button" id={`tray-disk-${disk.code}`} onClick={onOpen} className="w-full rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-accent/50">
-      {/* шапка строки: буква · имя · занято */}
+      {/* шапка строки: иконка типа · имя · занято */}
       <span className="flex w-full items-center gap-2 text-xs">
-        <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded bg-muted font-mono text-[10px] font-semibold text-muted-foreground">{disk.code.toUpperCase()}</span>
+        <span className={"flex h-5 w-5 shrink-0 items-center justify-center rounded bg-muted " + (isNet ? "text-info" : "text-muted-foreground")}>
+          <Icon className="h-3 w-3" />
+        </span>
         <span className="flex min-w-0 items-center gap-1.5">
-          <span className="truncate text-foreground">{disk.name}</span>
-          {disk.isSystem && <span className="shrink-0 rounded bg-muted px-1 py-px text-[10px] text-muted-foreground">{t("системный")}</span>}
+          <span className="truncate text-foreground">{cleanName}</span>
+          {/* бейдж «системный» убран по просьбе пользователя */}
         </span>
         <span className={"ml-auto shrink-0 " + toneText[usageTone] + " font-mono font-semibold tabular-nums"}>{Math.round(disk.usagePercent)} % </span>
       </span>
@@ -83,7 +90,7 @@ function DiskRow({ disk, onOpen }: { disk: DiskDTO; onOpen: () => void }) {
       {/* модель и серийный номер */}
       {(disk.model || serial) && (
         <span className="mt-0.5 flex w-full items-center gap-1.5 font-mono text-[10px] text-muted-foreground/70">
-          <span className="truncate" title={disk.model ? `${disk.model}${serial ? ` · S/N ${serial}` : ""}` : serial ? `S/N ${serial}` : undefined}>
+          <span className="truncate">
             {disk.model}
             {serial && <>  · S/N {serial}</>}
           </span>
@@ -107,19 +114,25 @@ function RuleRow({ rule }: { rule: CleanupRuleDTO }) {
 
 function IconBtn({ id, label, onClick, disabled, danger, children }: { id: string; label: string; onClick: () => void; disabled?: boolean; danger?: boolean; children: React.ReactNode }) {
   return (
-    <button
-      type="button"
-      id={id}
-      aria-label={label}
-      onClick={onClick}
-      disabled={disabled}
-      className={
-        "flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-muted/50 text-muted-foreground transition-colors hover:bg-accent disabled:opacity-50 " +
-        (danger ? "border border-destructive/50 bg-destructive/20 text-destructive" : "")
-      }
-    >
-      {children}
-    </button>
+    <span className="group/tip relative flex shrink-0">
+      <button
+        type="button"
+        id={id}
+        aria-label={label}
+        onClick={onClick}
+        disabled={disabled}
+        className={
+          "flex h-9 w-9 items-center justify-center rounded-lg bg-muted/50 text-muted-foreground transition-colors hover:bg-accent disabled:opacity-50 " +
+          (danger ? "border border-destructive/50 bg-destructive/20 text-destructive" : "")
+        }
+      >
+        {children}
+      </button>
+      {/* своя подсказка: нативный title в WebviewWindow тормозит и безобразничает; CSS-only — мгновенный */}
+      <span role="tooltip" className="pointer-events-none absolute -top-1 left-1/2 z-30 -translate-x-1/2 -translate-y-full whitespace-nowrap rounded-md border border-border bg-popover px-2 py-1 text-[11px] font-medium text-popover-foreground opacity-0 shadow-md transition-opacity duration-150 group-hover/tip:opacity-100">
+        {label}
+      </span>
+    </span>
   );
 }
 
@@ -161,6 +174,13 @@ function PanelView() {
     return () => window.removeEventListener("keydown", onKey);
   }, [confirmExit]);
 
+  // настраиваемые пороги занятости: панель — отдельное окно со своей копией levels.ts
+  const warnPct = state?.settings.usageWarnPercent;
+  const critPct = state?.settings.usageCritPercent;
+  useEffect(() => {
+    if (warnPct !== undefined && critPct !== undefined) setUsageThresholds(warnPct, critPct);
+  }, [warnPct, critPct]);
+
 
   const flash = useCallback((msg: string) => {
     setNote(msg);
@@ -191,7 +211,11 @@ function PanelView() {
     }
   }, [state, load]);
 
-  const disks = (state?.disks ?? []).slice().sort((a, b) => Number(b.isSystem) - Number(a.isSystem) || b.usagePercent - a.usagePercent);
+  const sorted = (state?.disks ?? []).slice().sort((a, b) => Number(b.isSystem) - Number(a.isSystem) || b.usagePercent - a.usagePercent);
+  // режим панели: все диски или только системный + проблемные (настройка трея)
+  const disks = (state?.settings.trayDisksMode ?? "all") === "issues"
+    ? sorted.filter((d) => d.isSystem || d.health === "warning" || d.health === "critical" || usageLevel(d.usagePercent) !== "success")
+    : sorted;
   const warnings = disks.filter((d) => d.health === "warning" || d.health === "critical");
   const freeTotal = disks.reduce((a, d) => a + d.freeBytes, 0);
   const paused = state?.settings.rulesPaused ?? false;
@@ -199,7 +223,10 @@ function PanelView() {
   return (
     // панель трея всегда тёмная: локальная область видимости .dark поверх системной темы
     <div className="dark h-screen w-screen p-1" id="tray-panel" role="dialog" aria-label={t("Быстрая панель DiskWarden")}>
-      <div className="relative flex h-full flex-col overflow-hidden rounded-2xl border border-border bg-card text-foreground shadow-overlay">
+      <div className="dw-enter relative flex h-full flex-col overflow-hidden rounded-2xl border border-border bg-card text-foreground shadow-overlay">
+        {/* кастомные подсказки вместо нативных title (окно трея — отдельный документ) */}
+        <NativeTips />
+      <NoContextMenu />
       {confirmExit && (
         <div id="tray-exit-confirm" className="absolute inset-0 z-20 flex items-center justify-center rounded-xl bg-black/60 p-5 backdrop-blur-sm animate-in fade-in duration-150" role="alertdialog" aria-modal="true" aria-label={t("Выйти из DiskWarden?")} data-overlay="true">
           <div className="w-full max-w-xs rounded-xl border border-border bg-card p-4 shadow-overlay animate-in zoom-in-95 duration-150">
@@ -234,6 +261,9 @@ function PanelView() {
           <Badge variant={paused || warnings.length ? "warning" : "success"}>
             {paused ? t("правила на паузе") : warnings.length ? t("есть предупреждения") : t("всё в порядке")}
           </Badge>
+          <IconBtn id="tray-panel-close" label={t("Закрыть панель")} onClick={() => post("/api/tray/hide")}>
+            <X className="h-4 w-4" />
+          </IconBtn>
         </div>
 
         <div className="app-scroll flex-1 space-y-3 px-2 py-3">
@@ -243,7 +273,7 @@ function PanelView() {
           {disks.length === 0 ? (
             <div className="rounded-lg px-2 py-1.5 text-xs text-muted-foreground">{t("Загрузка…")}</div>
           ) : (
-            disks.slice(0, 4).map((d) => <DiskRow key={d.id} disk={d} onOpen={() => post("/api/app/open", { section: "overview", diskCode: d.code })} />)
+            disks.map((d) => <DiskRow key={d.id} disk={d} onOpen={() => post("/api/app/open", { section: "overview", diskCode: d.code })} />)
           )}
         </div>
 
