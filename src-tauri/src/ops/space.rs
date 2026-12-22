@@ -5,7 +5,7 @@ use crate::db::now_ms;
 use crate::dto::RealDisk;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Mutex;
 use walkdir::WalkDir;
 #[derive(Clone, serde::Serialize)]
@@ -137,18 +137,150 @@ fn space_progress_clear(target: &str) {
     SPACE_CANCEL_EARLY.lock().unwrap_or_else(|p| p.into_inner()).as_mut().map(|m| m.remove(target));
 }
 
+/// Общее состояние параллельного обхода: воркеры сливают прямые суммы своих
+/// папок под мьютексом, счётчики файлов/байт — атомарно.
+struct ScanShared {
+    agg: Mutex<std::collections::HashMap<String, (i64, i64)>>,
+    exts: Mutex<std::collections::HashMap<String, (i64, i64)>>,
+    files: AtomicI64,
+    bytes: AtomicI64,
+    last_dir: Mutex<String>,
+    observed: AtomicBool,
+}
+
+/// Расширение файла без точки (нижний регистр); пустая строка — без расширения.
+fn ext_key(name_lower: &str) -> String {
+    match name_lower.rsplit_once('.') {
+        Some((_, x)) if !x.is_empty() && x.len() <= 16 && x.chars().all(|c| c.is_ascii_alphanumeric()) => x.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Служебные каталоги Windows не обходим: корзина и метаданные тома.
+fn is_service_dir(e: &walkdir::DirEntry) -> bool {
+    if e.file_type().is_dir() {
+        let n = e.file_name().to_string_lossy().to_lowercase();
+        n == "$recycle.bin" || n == "system volume information"
+    } else {
+        false
+    }
+}
+
+/// Слить локальные суммы воркера в общие карты (последний накопленный путь —
+/// для прогресс-строки).
+fn flush_local(
+    agg: &mut std::collections::HashMap<String, (i64, i64)>,
+    exts: &mut std::collections::HashMap<String, (i64, i64)>,
+    shared: &ScanShared,
+    last_dir: &str,
+) {
+    if !last_dir.is_empty() {
+        *shared.last_dir.lock().unwrap_or_else(|p| p.into_inner()) = last_dir.to_string();
+    }
+    if agg.is_empty() && exts.is_empty() {
+        return;
+    }
+    {
+        let mut dst = shared.agg.lock().unwrap_or_else(|p| p.into_inner());
+        for (k, v) in agg.drain() {
+            let e = dst.entry(k).or_insert((0, 0));
+            e.0 += v.0;
+            e.1 += v.1;
+        }
+    }
+    let mut dst = shared.exts.lock().unwrap_or_else(|p| p.into_inner());
+    for (k, v) in exts.drain() {
+        let e = dst.entry(k).or_insert((0, 0));
+        e.0 += v.0;
+        e.1 += v.1;
+    }
+}
+
+/// Обход своей «кусок»-порции верхнеуровневых папок: каждый файл учитывается
+/// в его непосредственной папке (локально) и в расширениях; отмена/слив —
+/// не чаще раза в 150 мс.
+fn walk_chunk(tops: &[PathBuf], shared: &ScanShared, cancel: &std::sync::Arc<AtomicBool>) {
+    let mut agg: std::collections::HashMap<String, (i64, i64)> = std::collections::HashMap::new();
+    let mut exts: std::collections::HashMap<String, (i64, i64)> = std::collections::HashMap::new();
+    let mut last_dir = String::new();
+    let mut last_tick = std::time::Instant::now();
+    'tops: for top in tops {
+        for e in WalkDir::new(top)
+            .into_iter()
+            .filter_entry(|e| !is_service_dir(e))
+            .filter_map(|e| e.ok())
+        {
+            if !e.file_type().is_file() {
+                continue;
+            }
+            let Ok(md) = e.metadata() else { continue };
+            let sz = md.len() as i64;
+            shared.files.fetch_add(1, Ordering::Relaxed);
+            shared.bytes.fetch_add(sz, Ordering::Relaxed);
+            let Some(dir) = e.path().parent() else { continue };
+            let dir = dir.to_string_lossy().to_string();
+            let ent = agg.entry(dir.clone()).or_insert((0, 0));
+            ent.0 += sz;
+            ent.1 += 1;
+            last_dir = dir;
+            let name = e.file_name().to_string_lossy().to_lowercase();
+            let ee = exts.entry(ext_key(&name)).or_insert((0, 0));
+            ee.0 += sz;
+            ee.1 += 1;
+            if last_tick.elapsed().as_millis() >= 150 {
+                last_tick = std::time::Instant::now();
+                if cancel.load(Ordering::Relaxed) {
+                    shared.observed.store(true, Ordering::Relaxed);
+                    break 'tops;
+                }
+                flush_local(&mut agg, &mut exts, shared, &last_dir);
+            }
+        }
+    }
+    flush_local(&mut agg, &mut exts, shared, &last_dir);
+}
+
+/// Сложить прямые суммы папок вверх по цепочке предков до корня тома —
+/// семантика прежнего однопоточного обхода (каждая запись ровно один раз
+/// в каждой папке-предке).
+fn propagate(direct: Vec<(String, (i64, i64))>, root_s: &str) -> Vec<DirStat> {
+    let mut out: std::collections::HashMap<String, (i64, i64)> = std::collections::HashMap::new();
+    for (dir, (s, f)) in direct {
+        let ent = out.entry(dir.clone()).or_insert((0, 0));
+        ent.0 += s;
+        ent.1 += f;
+        let mut cur = dir;
+        loop {
+            let Some(par) = parent_of(&cur) else { break };
+            let ent = out.entry(par.clone()).or_insert((0, 0));
+            ent.0 += s;
+            ent.1 += f;
+            if par == root_s {
+                break;
+            }
+            cur = par;
+        }
+    }
+    out.into_iter().map(|(p, (s, f))| DirStat { p, s, f }).collect()
+}
+
 /// Полный обход тома: агрегирует размер и число файлов по каждой папке
 /// (включая промежуточных предков). Служебные каталоги Windows пропускаются.
-/// Ход обхода публикуется в SPACE_PROGRESS (~каждые 150 мс), отмена — через
+/// Верхнеуровневые папки раскладываются по нескольким потокам (сеть — один),
+/// ход обхода публикуется в SPACE_PROGRESS (~каждые 150 мс), отмена — через
 /// SPACE_CANCEL: остановка возвращает частичный результат с cancelled=true.
 pub fn scan_space(disk: &RealDisk) -> SpaceScan {
     let t0 = std::time::Instant::now();
     let root = PathBuf::from(&disk.target);
-    let mut agg: std::collections::HashMap<String, (i64, i64)> = std::collections::HashMap::new();
-    let mut exts: std::collections::HashMap<String, (i64, i64)> = std::collections::HashMap::new();
-    let mut files = 0i64;
-    let mut scanned_bytes = 0i64;
     let used = (disk.total_bytes - disk.free_bytes).max(1);
+    let shared = std::sync::Arc::new(ScanShared {
+        agg: Mutex::new(std::collections::HashMap::new()),
+        exts: Mutex::new(std::collections::HashMap::new()),
+        files: AtomicI64::new(0),
+        bytes: AtomicI64::new(0),
+        last_dir: Mutex::new(disk.target.clone()),
+        observed: AtomicBool::new(false),
+    });
     let cancel = std::sync::Arc::new(AtomicBool::new(false));
     // «Отменить» могли нажать раньше, чем обход зарегистрировал свой флаг, — уважаем эту просьбу
     // (свежую: старше 10 с записи не считаем, чтобы не отменять следующий скан)
@@ -171,97 +303,112 @@ pub fn scan_space(disk: &RealDisk) -> SpaceScan {
             SpaceProgress { files: 0, bytes: 0, used_bytes: used, percent: 0.0, path: disk.target.clone(), done: false, cancelled: false },
         );
     }
-    let skip_name = |e: &walkdir::DirEntry| -> bool {
-        if e.file_type().is_dir() {
-            let n = e.file_name().to_string_lossy().to_lowercase();
-            n == "$recycle.bin" || n == "system volume information"
-        } else {
-            false
-        }
-    };
     // отмена, пришедшая до регистрации флага (ранний «Отменить»): обход даже не начинается;
     // отмена, пришедшая после того как обход завершился сам, готовый результат не помечает
     let mut cancelled = cancel.load(Ordering::Relaxed);
-    let mut last_tick = std::time::Instant::now();
-    let mut last_partial = std::time::Instant::now();
-    for e in WalkDir::new(&root)
-        .into_iter()
-        .filter_entry(|e| !skip_name(e))
-        .filter_map(|e| e.ok())
-    {
-        if cancelled {
-            break;
-        }
-        if !e.file_type().is_file() {
-            continue;
-        }
-        let Ok(md) = e.metadata() else { continue };
-        let sz = md.len() as i64;
-        files += 1;
-        scanned_bytes += sz;
-        // типы файлов для сегментированной полосы занятости (#space-usage-bar)
-        {
-            let name = e.file_name().to_string_lossy().to_lowercase();
-            // расширение без точки; пустая строка — файлы без расширения;
-            // хвост «.tar.gz» учитывается по последнему расширению («gz»)
-            let ext = match name.rsplit_once('.') {
-                Some((_, x)) if !x.is_empty() && x.len() <= 16 && x.chars().all(|c| c.is_ascii_alphanumeric()) => x.to_string(),
-                _ => String::new(),
-            };
-            let ee = exts.entry(ext).or_insert((0, 0));
-            ee.0 += sz;
-            ee.1 += 1;
-        }
-        // начисляем размер папке самого файла и всем предкам вплоть до корня тома
-        let mut cur = e.path().to_path_buf();
-        loop {
-            let Some(par) = cur.parent() else { break };
-            let ps = par.to_string_lossy().to_string();
-            if ps.len() < 3 {
-                break; // ниже корня тома не бывает
-            }
-            let ent = agg.entry(ps).or_insert((0, 0));
-            ent.0 += sz;
-            ent.1 += 1;
-            if par == root {
-                break;
-            }
-            cur = par.to_path_buf();
-        }
-        // прогресс/отмена — не чаще раза в 150 мс, чтобы не молотить мьютекс
-        if last_tick.elapsed().as_millis() >= 150 {
-            last_tick = std::time::Instant::now();
-            if cancel.load(Ordering::Relaxed) {
+    // Верхний уровень читаем сами: папки раскладываем по потокам, корневые
+    // файлы учитываем сразу (их немного — блокировки дёшевы).
+    let mut tops: Vec<PathBuf> = Vec::new();
+    if let Ok(rd) = fs::read_dir(&root) {
+        for e in rd.flatten() {
+            if cancelled || cancel.load(Ordering::Relaxed) {
                 cancelled = true;
                 break;
             }
-            let cur_path = e.path().parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
-            let mut m = SPACE_PROGRESS.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(p) = m.get_or_insert_with(std::collections::HashMap::new).get_mut(&disk.target) {
-                p.files = files;
-                p.bytes = scanned_bytes;
-                p.path = cur_path;
-                // по байтам относительно занятого объёма; пока не готово — не выше 99
-                p.percent = (scanned_bytes as f64 * 100.0 / used as f64).min(99.0);
-            }
-            drop(m);
-            // раз в секунду отдаём накопленные размеры в «живое» дерево (/browse читает их,
-            // пока полный результат ещё не готов) — пользователь видит, как растут цифры
-            if last_partial.elapsed().as_millis() >= 1000 {
-                last_partial = std::time::Instant::now();
-                let mut dirs: Vec<DirStat> = agg
-                    .iter()
-                    .map(|(p, (s, f))| DirStat { p: p.clone(), s: *s, f: *f })
-                    .collect();
-                dirs.sort_by(|a, b| a.p.cmp(&b.p));
-                SPACE_PARTIAL
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .get_or_insert_with(std::collections::HashMap::new)
-                    .insert(disk.target.clone(), SpacePartial { dirs, files, bytes: scanned_bytes });
+            let Ok(ft) = e.file_type() else { continue };
+            let n = e.file_name().to_string_lossy().to_lowercase();
+            if ft.is_dir() {
+                if n == "$recycle.bin" || n == "system volume information" {
+                    continue;
+                }
+                tops.push(e.path());
+            } else if ft.is_file() {
+                let Ok(md) = e.metadata() else { continue };
+                let sz = md.len() as i64;
+                shared.files.fetch_add(1, Ordering::Relaxed);
+                shared.bytes.fetch_add(sz, Ordering::Relaxed);
+                {
+                    let mut a = shared.agg.lock().unwrap_or_else(|p| p.into_inner());
+                    let ent = a.entry(disk.target.clone()).or_insert((0, 0));
+                    ent.0 += sz;
+                    ent.1 += 1;
+                }
+                let mut x = shared.exts.lock().unwrap_or_else(|p| p.into_inner());
+                let ee = x.entry(ext_key(&n)).or_insert((0, 0));
+                ee.0 += sz;
+                ee.1 += 1;
             }
         }
     }
+    // Сеть — один поток (нагрузка на NAS не оправдана), локальный том —
+    // до 8 воркеров по числу ядер.
+    let workers = if disk.kind == "network" {
+        1
+    } else {
+        std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8).max(1)
+    };
+    tops.sort();
+    let mut buckets: Vec<Vec<PathBuf>> = (0..workers).map(|_| Vec::new()).collect();
+    for (i, t) in tops.into_iter().enumerate() {
+        buckets[i % workers].push(t);
+    }
+    let mut handles = Vec::with_capacity(buckets.len());
+    for b in buckets {
+        let shared = std::sync::Arc::clone(&shared);
+        let cancel = std::sync::Arc::clone(&cancel);
+        handles.push(std::thread::spawn(move || walk_chunk(&b, &shared, &cancel)));
+    }
+    // Пока воркеры трудятся — публикуем прогресс и «живой» частичный срез
+    let mut last_tick = std::time::Instant::now();
+    let mut last_partial = std::time::Instant::now();
+    while handles.iter().any(|h| !h.is_finished()) {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        if last_tick.elapsed().as_millis() < 150 {
+            continue;
+        }
+        last_tick = std::time::Instant::now();
+        let seen_files = shared.files.load(Ordering::Relaxed);
+        let seen_bytes = shared.bytes.load(Ordering::Relaxed);
+        if cancel.load(Ordering::Relaxed) {
+            cancelled = true;
+        }
+        let cur_path = shared.last_dir.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        {
+            let mut m = SPACE_PROGRESS.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(p) = m.get_or_insert_with(std::collections::HashMap::new).get_mut(&disk.target) {
+                p.files = seen_files;
+                p.bytes = seen_bytes;
+                p.path = cur_path;
+                // по байтам относительно занятого объёма; пока не готово — не выше 99
+                p.percent = (seen_bytes as f64 * 100.0 / used as f64).min(99.0);
+            }
+        }
+        // раз в секунду отдаём накопленные размеры в «живое» дерево (/browse читает их,
+        // пока полный результат ещё не готов) — пользователь видит, как растут цифры
+        if last_partial.elapsed().as_millis() >= 1000 {
+            last_partial = std::time::Instant::now();
+            let direct: Vec<(String, (i64, i64))> = shared
+                .agg
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+                .map(|(p, (s, f))| (p.clone(), (*s, *f)))
+                .collect();
+            let mut dirs = propagate(direct, &disk.target);
+            dirs.sort_by(|a, b| a.p.cmp(&b.p));
+            SPACE_PARTIAL
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get_or_insert_with(std::collections::HashMap::new)
+                .insert(disk.target.clone(), SpacePartial { dirs, files: seen_files, bytes: seen_bytes });
+        }
+    }
+    for h in handles {
+        let _ = h.join();
+    }
+    cancelled = cancelled || shared.observed.load(Ordering::Relaxed);
+    let files = shared.files.load(Ordering::Relaxed);
+    let scanned_bytes = shared.bytes.load(Ordering::Relaxed);
     {
         let mut m = SPACE_PROGRESS.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(p) = m.get_or_insert_with(std::collections::HashMap::new).get_mut(&disk.target) {
@@ -275,16 +422,15 @@ pub fn scan_space(disk: &RealDisk) -> SpaceScan {
     }
     space_progress_clear(&disk.target);
     space_partial_clear(&disk.target);
-    let mut dirs: Vec<DirStat> = agg
-        .into_iter()
-        .map(|(p, (s, f))| DirStat { p, s, f })
-        .collect();
+    let agg_map: std::collections::HashMap<String, (i64, i64)> =
+        std::mem::take(&mut *shared.agg.lock().unwrap_or_else(|p| p.into_inner()));
+    let mut dirs = propagate(agg_map.into_iter().collect(), &disk.target);
     dirs.sort_by(|a, b| a.p.cmp(&b.p));
     // типы файлов: крупные сверху, не больше 32 записей — остальное фронтенд
     // сложит в «Прочее»
-    let mut ext_stats: Vec<ExtStat> = exts
+    let mut ext_stats: Vec<ExtStat> = std::mem::take(&mut *shared.exts.lock().unwrap_or_else(|p| p.into_inner()))
         .into_iter()
-        .map(|(ext, (bytes, files))| ExtStat { ext, bytes, files })
+        .map(|(ext, (bytes, n))| ExtStat { ext, bytes, files: n })
         .collect();
     ext_stats.sort_by(|a, b| b.bytes.cmp(&a.bytes).then(a.ext.cmp(&b.ext)));
     ext_stats.truncate(32);
@@ -301,6 +447,68 @@ pub fn scan_space(disk: &RealDisk) -> SpaceScan {
         ext_stats,
     }
 }
+/// Статистика расширений выбранной папки (рекурсивно) — редактор правил:
+/// список «что лежит в папке» и оценка «сколько освободится».
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtsDirStat {
+    pub total_bytes: i64,
+    pub total_files: i64,
+    /// обход остановлен по лимиту файлов — цифры занижены
+    pub truncated: bool,
+    pub duration_ms: i64,
+    /// крупные расширения сверху, не больше 64 записей
+    pub exts: Vec<ExtStat>,
+}
+
+/// Рекурсивный сбор расширений по папке (кэш анализа не трогается).
+/// Лимит — 1 млн файлов, чтобы запрос из редактора правил не висел вечно.
+pub fn exts_dir(root: &str) -> Result<ExtsDirStat, String> {
+    let t0 = std::time::Instant::now();
+    let pb = PathBuf::from(root);
+    if !pb.is_dir() {
+        return Err(format!("Папка не найдена: {root}"));
+    }
+    let mut exts: std::collections::HashMap<String, (i64, i64)> = std::collections::HashMap::new();
+    let mut total_files = 0i64;
+    let mut total_bytes = 0i64;
+    let mut truncated = false;
+    for e in WalkDir::new(&pb)
+        .into_iter()
+        .filter_entry(|e| !is_service_dir(e))
+        .filter_map(|e| e.ok())
+    {
+        if !e.file_type().is_file() {
+            continue;
+        }
+        if total_files >= 1_000_000 {
+            truncated = true;
+            break;
+        }
+        let Ok(md) = e.metadata() else { continue };
+        let sz = md.len() as i64;
+        total_files += 1;
+        total_bytes += sz;
+        let name = e.file_name().to_string_lossy().to_lowercase();
+        let ee = exts.entry(ext_key(&name)).or_insert((0, 0));
+        ee.0 += sz;
+        ee.1 += 1;
+    }
+    let mut list: Vec<ExtStat> = exts
+        .into_iter()
+        .map(|(ext, (bytes, files))| ExtStat { ext, bytes, files })
+        .collect();
+    list.sort_by(|a, b| b.bytes.cmp(&a.bytes).then(a.ext.cmp(&b.ext)));
+    list.truncate(64);
+    Ok(ExtsDirStat {
+        total_bytes,
+        total_files,
+        truncated,
+        duration_ms: t0.elapsed().as_millis() as i64,
+        exts: list,
+    })
+}
+
 /// Непосредственные дети папки из кэша анализа (только папки; файлы отдаёт list).
 pub fn space_children(scan: &SpaceScan, path: &str) -> Vec<DirStat> {
     scan.dirs

@@ -19,6 +19,30 @@ pub(crate) async fn api_settings_get(State(st): State<SharedState>, Extension(ac
     Json(settings_dto(&st, access == Access::Full)).into_response()
 }
 
+/// Экспорт текущих настроек в JSON по схеме установщика (docs/SERVER-INSTALL.md):
+/// файл можно скормить мастеру серверной установки (install-config.json).
+/// Пароль не экспортируется (хранится только хэш), ключ API — экспортируется.
+pub(crate) async fn api_settings_export(State(st): State<SharedState>, Extension(access): Extension<Access>) -> Response {
+    if access != Access::Full {
+        return err("экспорт настроек требует полного доступа (пароль)", StatusCode::FORBIDDEN);
+    }
+    let conn = st.db.0.lock().unwrap_or_else(|p| p.into_inner());
+    let s = db::get_settings(&conn);
+    Json(json!({
+        "webEnabled": s.web_enabled,
+        "lanAccess": s.lanAccess,
+        "webPort": s.webPort,
+        "localApiEnabled": s.local_api_enabled,
+        "mcpEnabled": s.mcp_enabled,
+        "apiEnabled": s.apiEnabled,
+        "apiKey": s.apiKey,
+        "dwmServer": s.dwm_server,
+        "dwmPort": s.dwm_port,
+        "webWhitelist": s.web_whitelist,
+    }))
+    .into_response()
+}
+
 pub(crate) async fn api_settings_put(State(st): State<SharedState>, body: Option<Json<Value>>) -> Response {
     let Json(body) = body.unwrap_or(Json(json!({})));
     let conn = st.db.0.lock().unwrap_or_else(|p| p.into_inner());
@@ -32,6 +56,7 @@ pub(crate) async fn api_settings_put(State(st): State<SharedState>, body: Option
     }
     if let Some(v) = b("startMinimized") { db::set_setting(&conn, "startMinimized", &v.to_string()); }
     if let Some(v) = b("confirmCleanup") { db::set_setting(&conn, "confirmCleanup", &v.to_string()); }
+    if let Some(v) = b("animationsEnabled") { db::set_setting(&conn, "animationsEnabled", &v.to_string()); }
     if let Some(v) = b("rulesPaused") { db::set_setting(&conn, "rulesPaused", &v.to_string()); }
     if let Some(v) = b("watchNetworkChanges") { db::set_setting(&conn, "watchNetworkChanges", &v.to_string()); }
     if let Some(v) = b("notifyProblems") { db::set_setting(&conn, "notifyProblems", &v.to_string()); }
@@ -105,6 +130,31 @@ pub(crate) async fn api_settings_put(State(st): State<SharedState>, body: Option
     if let Some(v) = b("lanAccess") { db::set_setting(&conn, "lanAccess", &v.to_string()); }
     if let Some(v) = n("webPort") { db::set_setting(&conn, "webPort", &v.round().clamp(1024.0, 65535.0).to_string()); }
     if let Some(v) = b("apiEnabled") { db::set_setting(&conn, "apiEnabled", &v.to_string()); }
+    // простой локальный API (п.3.2): localhost без пароля, пока включён
+    if let Some(v) = b("localApiEnabled") { db::set_setting(&conn, "localApiEnabled", &v.to_string()); }
+    // MCP-сервер (п.3.3): отдельный ручной переключатель
+    if let Some(v) = b("mcpEnabled") { db::set_setting(&conn, "mcpEnabled", &v.to_string()); }
+    // веб-интерфейс целиком (п.4): false = headless «только DWM»
+    if let Some(v) = b("webEnabled") { db::set_setting(&conn, "webEnabled", &v.to_string()); }
+    // белый список IP веб-доступа (п.3.4): массив строк "IP" или "IP/маска";
+    // пустой массив = доступ из сети не ограничен адресом (пароль остаётся)
+    if let Some(list) = body.get("webWhitelist").and_then(|v| v.as_array()) {
+        let mut entries: Vec<String> = list
+            .iter()
+            .filter_map(|x| x.as_str().map(String::from))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        for e in &entries {
+            if !crate::webaccess::valid_whitelist_entry(e) {
+                drop(conn);
+                return bad(&format!("Неверный адрес в белом списке: «{e}» — ждётся IP вида 192.168.1.5 или подсеть 10.0.0.0/24"));
+            }
+        }
+        entries.sort();
+        entries.dedup();
+        db::set_setting(&conn, "webWhitelist", &serde_json::to_string(&entries).unwrap_or_else(|_| "[]".into()));
+    }
     // сервер DWM: приложению достаточно адреса — связь держит служба
     if let Some(v) = body.get("dwmServer").and_then(|v| v.as_str()) {
         let v = v.trim();

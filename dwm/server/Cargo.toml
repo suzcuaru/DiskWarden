@@ -1,0 +1,17 @@
+[package]
+name = "dwm-server"
+version = "0.1.0"
+edition = "2021"
+description = "DWM (DiskWarden Monitor) — сервер axum + SQLite + веб-интерфейс"
+
+[dependencies]
+dwm-core = { path = "../core" }
+axum = { version = "0.8", features = ["ws"] }
+tower-http = { version = "0.6", features = ["fs"] }
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+uuid = { version = "1", features = ["v4"] }
+sha2 = "0.10"
+futures-util = "0.3"

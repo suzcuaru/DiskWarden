@@ -3,15 +3,16 @@
 import { t, plural, numberLocale , lazy } from "@/lib/i18n";
 
 import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
-import { Braces, CalendarDays, ChevronDown, FileDown, RefreshCw, ScrollText, Search, Trash2 } from "lucide-react";
+import { Braces, CalendarDays, ChevronDown, FileDown, ScrollText, Search, Trash2 } from "lucide-react";
 import { toast } from "@/hooks/use-toast";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
-import { fmtBytes, fmtTime } from "@/lib/format";
+import { fmtBytes, fmtDateTime, fmtTime } from "@/lib/format";
 import { fetchJson } from "@/lib/client-api";
 import { CustomSelect, Segmented } from "../custom-select";
-import { MonthHeatmapGrid, type MonthCell } from "./heatmap";
+import { CustomTooltip, InfoHint } from "../custom-tooltip";
+import { YearHeatmapGrid, type MonthCell } from "./heatmap";
 import { CAT_META, ConfirmOverlay, DataTable, EmptyState, PageHeader, Panel, Spinner, Th } from "../ui-kit";
 import type { SelectOption } from "../custom-select";
 import type { LogDTO, StateDTO } from "@/lib/types";
@@ -48,6 +49,25 @@ interface DetailRow {
   label: string;
   value: string;
   mono?: boolean;
+}
+
+/** Удалённый файл из деталей события очистки (deletedFiles: [{name, size}]). */
+interface DeletedFile {
+  name: string;
+  size: number;
+}
+
+interface ParsedDetails {
+  rows: DetailRow[];
+  deletedFiles: DeletedFile[];
+  /** Старый формат: samples — только имена, без размеров (таблица из одной колонки). */
+  samples: string[];
+  /** Полное число удалённых файлов (поле files), если событие его сообщило. */
+  totalFiles: number | null;
+  /** Освобождено всего (freedBytes), если событие сообщило — для «Итого» в samples-таблице. */
+  freedBytes: number | null;
+  /** Список урезан до 200 записей (deletedTruncated). */
+  truncated: boolean;
 }
 
 function humanRow(key: string, v: unknown): DetailRow {
@@ -119,8 +139,9 @@ function humanRow(key: string, v: unknown): DetailRow {
   }
 }
 
-/** Разобрать details в читаемые строки; не-JSON или пустой объект — null (показываем как есть). */
-function parseDetails(details: string): DetailRow[] | null {
+/** Разобрать details в читаемые строки + таблицу удалённых файлов;
+ *  не-JSON или пустой объект — null (показываем как есть). */
+function parseDetails(details: string): ParsedDetails | null {
   let obj: unknown;
   try {
     obj = JSON.parse(details);
@@ -128,13 +149,108 @@ function parseDetails(details: string): DetailRow[] | null {
     return null;
   }
   if (obj === null || typeof obj !== "object" || Array.isArray(obj)) return null;
-  const rows = Object.entries(obj as Record<string, unknown>).map(([k, v]) => humanRow(k, v));
-  return rows.length ? rows : null;
+  const rec = { ...(obj as Record<string, unknown>) };
+  const rawFiles = rec.deletedFiles;
+  const truncated = rec.deletedTruncated === true;
+  const totalFiles = typeof rec.files === "number" ? rec.files : null;
+  const freedBytes = typeof rec.freedBytes === "number" ? rec.freedBytes : null;
+  const rawSamples = rec.samples;
+  delete rec.deletedFiles;
+  delete rec.deletedTruncated;
+  delete rec.samples;
+  const deletedFiles: DeletedFile[] = Array.isArray(rawFiles)
+    ? rawFiles
+        .filter((x): x is Record<string, unknown> => !!x && typeof x === "object" && typeof (x as Record<string, unknown>).name === "string")
+        .map((x) => ({ name: String(x.name), size: Number(x.size) || 0 }))
+    : [];
+  // старые события: samples — только имена файлов, без размеров
+  const samples = Array.isArray(rawSamples) ? rawSamples.filter((x): x is string => typeof x === "string") : [];
+  const rows = Object.entries(rec).map(([k, v]) => humanRow(k, v));
+  if (!rows.length && !deletedFiles.length && !samples.length) return null;
+  return { rows, deletedFiles, samples, totalFiles, freedBytes, truncated };
+}
+
+/** Таблица удалённых файлов: «Имя файла / Размер», последняя строка — «Итого». */
+function DeletedFilesTable({ files, totalFiles, truncated }: { files: DeletedFile[]; totalFiles: number | null; truncated: boolean }) {
+  const listedBytes = files.reduce((s, f) => s + f.size, 0);
+  const count = truncated && totalFiles !== null ? totalFiles : files.length;
+  return (
+    <div className="overflow-hidden rounded-lg border border-border" data-testid="log-deleted-files">
+      <table className="w-full table-fixed border-collapse text-xs">
+        <thead>
+          <tr className="border-b border-border bg-muted/40 text-left text-muted-foreground">
+            <th className="px-3 py-1.5 font-medium">{t("Имя файла")}</th>
+            <th className="w-28 px-3 py-1.5 text-right font-medium">{t("Размер")}</th>
+          </tr>
+        </thead>
+        <tbody>
+          {files.map((f, i) => (
+            <tr key={`${f.name}-${i}`} className="border-b border-border/60 last:border-b-0">
+              <td className="break-all px-3 py-1 font-mono text-[11px] text-foreground/90">{f.name}</td>
+              <td className="px-3 py-1 text-right tabular-nums text-muted-foreground">{fmtBytes(f.size)}</td>
+            </tr>
+          ))}
+        </tbody>
+        <tfoot>
+          <tr className="border-t border-border bg-muted/40 font-medium">
+            <td className="px-3 py-1.5 text-foreground">{t("Итого")}</td>
+            <td className="px-3 py-1.5 text-right tabular-nums text-foreground">
+              {fmtBytes(listedBytes)}
+              {count > 0 && (
+                <span className="ml-1 text-muted-foreground">
+                  · {count.toLocaleString(numberLocale)} {plural(count, "файл", "файла", "файлов")}
+                </span>
+              )}
+            </td>
+          </tr>
+        </tfoot>
+      </table>
+      {truncated && (
+        <div className="border-t border-border/60 px-3 py-1.5 text-[11px] text-muted-foreground">
+          {t("Показаны первые {v1} записей — полный список сокращён", { v1: files.length.toLocaleString(numberLocale) })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** Таблица старого формата (samples): имена файлов; размеры для старых записей не
+ *  сохранялись — в колонке «Размер» честный прочерк (данных нет). */
+function SamplesTable({ names, freedBytes }: { names: string[]; freedBytes: number | null }) {
+  return (
+    <div className="overflow-hidden rounded-lg border border-border" data-testid="log-sample-files">
+      <table className="w-full table-fixed border-collapse text-xs">
+        <thead>
+          <tr className="border-b border-border bg-muted/40 text-left text-muted-foreground">
+            <th className="px-3 py-1.5 font-medium">{t("Имя файла")}</th>
+            <th className="w-28 px-3 py-1.5 text-right font-medium">{t("Размер")}</th>
+          </tr>
+        </thead>
+        <tbody>
+          {names.map((n, i) => (
+            <tr key={`${n}-${i}`} className="border-b border-border/60 last:border-b-0">
+              <td className="break-all px-3 py-1 font-mono text-[11px] text-foreground/90">{n}</td>
+              <td className="px-3 py-1 text-right text-muted-foreground">—</td>
+            </tr>
+          ))}
+        </tbody>
+        <tfoot>
+          <tr className="border-t border-border bg-muted/40 font-medium">
+            <td className="px-3 py-1.5 text-foreground">{t("Итого")}</td>
+            <td className="px-3 py-1.5 text-right tabular-nums text-foreground">
+              {names.length.toLocaleString(numberLocale)} {plural(names.length, "файл", "файла", "файлов")}
+              {freedBytes !== null && <> · {fmtBytes(freedBytes)}</>}
+            </td>
+          </tr>
+        </tfoot>
+      </table>
+    </div>
+  );
 }
 
 function LogDetails({ details }: { details: string }) {
-  const rows = useMemo(() => parseDetails(details), [details]);
-  if (!rows) {
+  const parsed = useMemo(() => parseDetails(details), [details]);
+  if (!parsed) {
     return (
       <pre className="app-scroll max-h-52 overflow-auto whitespace-pre-wrap break-all rounded-lg bg-muted/50 p-3 font-mono text-[11px] leading-relaxed text-foreground/80">
         {details}
@@ -142,13 +258,21 @@ function LogDetails({ details }: { details: string }) {
     );
   }
   return (
-    <div className="flex flex-wrap items-stretch gap-2" data-testid="log-details-rows">
-      {rows.map((r) => (
-        <div key={r.label} className="max-w-full rounded-lg border border-border bg-muted/40 px-3 py-1.5 text-xs">
-          <span className="text-muted-foreground">{r.label}:{" "}</span>
-          <span className={cn("font-medium text-foreground", r.mono && "break-all font-mono text-[11px]")}>{r.value}</span>
+    <div className="flex flex-col gap-2">
+      {parsed.rows.length > 0 && (
+        <div className="flex flex-wrap items-stretch gap-2" data-testid="log-details-rows">
+          {parsed.rows.map((r) => (
+            <div key={r.label} className="max-w-full rounded-lg border border-border bg-muted/40 px-3 py-1.5 text-xs">
+              <span className="text-muted-foreground">{r.label}:{" "}</span>
+              <span className={cn("font-medium text-foreground", r.mono && "break-all font-mono text-[11px]")}>{r.value}</span>
+            </div>
+          ))}
         </div>
-      ))}
+      )}
+      {parsed.deletedFiles.length > 0 && (
+        <DeletedFilesTable files={parsed.deletedFiles} totalFiles={parsed.totalFiles} truncated={parsed.truncated} />
+      )}
+      {parsed.samples.length > 0 && <SamplesTable names={parsed.samples} freedBytes={parsed.freedBytes} />}
     </div>
   );
 }
@@ -185,7 +309,7 @@ function rangeParams(range: LogRange): { from?: string; to?: string } {
 
 export function LogsSection({ state, refresh }: LogsSectionProps) {
   const [logs, setLogs] = useState<LogDTO[] | null>(null);
-  const [range, setRange] = useState<LogRange>("today");
+  const [range, setRange] = useState<LogRange>("month");
   const [category, setCategory] = useState("all");
   const [severity, setSeverity] = useState("all");
   const [q, setQ] = useState("");
@@ -227,11 +351,12 @@ export function LogsSection({ state, refresh }: LogsSectionProps) {
     return () => clearInterval(t);
   }, [load]);
 
-  // месячная карта событий: отдельный запрос на 30 дней — не зависит от фильтров списка
+  // годовая карта событий (7×53): данные за текущий год, будущие дни — пустые ячейки
   const [heatLogs, setHeatLogs] = useState<LogDTO[] | null>(null);
   const loadHeat = useCallback(async () => {
-    const from = String(Date.now() - 29 * 86400000);
-    const data = await fetchJson<{ logs: LogDTO[] }>(`/api/logs?from=${from}&limit=500`);
+    const now = new Date();
+    const from = String(new Date(now.getFullYear(), 0, 1).getTime());
+    const data = await fetchJson<{ logs: LogDTO[] }>(`/api/logs?from=${from}&limit=2000`);
     if (data) setHeatLogs(data.logs);
   }, []);
 
@@ -241,14 +366,16 @@ export function LogsSection({ state, refresh }: LogsSectionProps) {
     return () => clearInterval(t);
   }, [loadHeat]);
 
-  const month = useMemo(() => {
+  const year = useMemo(() => {
     const nowMs = Date.now();
     const today = new Date();
     today.setHours(0, 0, 0, 0);
-    const start0 = today.getTime() - 29 * 86400000; // первый из 30 дней (сегодня — последний)
+    const yearNum = today.getFullYear();
+    const jan1 = new Date(yearNum, 0, 1).getTime();
+    const dec31 = new Date(yearNum, 11, 31).getTime();
     const buckets = new Map<number, { n: number; error: number; warning: number; success: number; info: number }>();
     for (const log of heatLogs ?? []) {
-      if (log.createdAt < start0 || log.createdAt > nowMs) continue;
+      if (log.createdAt < jan1 || log.createdAt > nowMs) continue;
       const d = new Date(log.createdAt);
       const dayStart = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
       const b = buckets.get(dayStart) ?? { n: 0, error: 0, warning: 0, success: 0, info: 0 };
@@ -257,31 +384,102 @@ export function LogsSection({ state, refresh }: LogsSectionProps) {
       buckets.set(dayStart, b);
     }
     const max = Math.max(1, ...[...buckets.values()].map((b) => b.n));
-    // сетка выравнивается по понедельнику, как карта контрибуций GitHub
-    const dow = (new Date(start0).getDay() + 6) % 7;
-    const gridStart = start0 - dow * 86400000;
-    const weeks = Math.ceil((30 + dow) / 7);
+    // сетка 7×53 по текущему году: выравнивание по понедельнику, будущие дни — пустые ячейки
+    const dow = (new Date(jan1).getDay() + 6) % 7;
+    const gridStart = jan1 - dow * 86400000;
+    const weeks = Math.ceil((Math.round((dec31 - gridStart) / 86400000) + 1) / 7);
     const cells: (MonthCell | null)[] = [];
     const monthLabels: (string | null)[] = Array.from({ length: weeks }, () => null);
     let lastMonth = -1;
+    const wdName = (d: Date) => d.toLocaleDateString(numberLocale, { weekday: "long" });
+    const dateStr = (d: Date) => d.toLocaleDateString(numberLocale);
     for (let i = 0; i < weeks * 7; i++) {
       const dayMs = gridStart + i * 86400000;
       const d = new Date(dayMs);
-      if (dayMs >= start0 && d.getMonth() !== lastMonth) {
+      if (dayMs <= dec31 && d.getMonth() !== lastMonth) {
         monthLabels[Math.floor(i / 7)] = d.toLocaleDateString(numberLocale, { month: "short" });
         lastMonth = d.getMonth();
       }
-      if (dayMs < start0 || dayMs > today.getTime()) { cells.push(null); continue; }
+      if (dayMs < jan1 || dayMs > dec31) { cells.push(null); continue; }
+      if (dayMs > today.getTime()) {
+        // будущие дни года: пустая ячейка с обводкой
+        cells.push({ day: dateStr(d), label: `${wdName(d)}, ${dateStr(d)}\n${t("данные появятся позже")}`, tone: "empty" });
+        continue;
+      }
       const b = buckets.get(dayMs);
-      const tone: MonthCell["tone"] = !b || b.n === 0 ? "muted" : b.error > 0 ? "danger" : b.warning > 0 ? "warning" : b.success > 0 ? "success" : "info";
-      const when = d.toLocaleDateString(numberLocale);
-      const label = !b || b.n === 0
-        ? `${when} — ${t("Нет данных")}`
-        : `${when} — ${t("событий:")} ${b.n}` + (b.error ? ` · ${t("Ошибка")}: ${b.error}` : "") + (b.warning ? ` · ${t("Внимание")}: ${b.warning}` : "");
-      cells.push({ day: when, label, tone, intensity: b ? b.n / max : 0 });
+      // пустые дни (0 событий): без подсказки — ячейка «empty» гасит data-tip (просьба пользователя)
+      if (!b || b.n === 0) {
+        cells.push({ day: dateStr(d), label: "", tone: "empty", dayNum: d.getDate() });
+        continue;
+      }
+      const tone: MonthCell["tone"] = b.error > 0 ? "danger" : b.warning > 0 ? "warning" : b.success > 0 ? "success" : "info";
+      const wd = wdName(d);
+      const parts: string[] = [`${wd.charAt(0).toUpperCase() + wd.slice(1)}, ${dateStr(d)}`];
+      parts.push(`${t("Событий:")} ${b.n}`);
+      if (b.error > 0) parts.push(`${t("Ошибка")}: ${b.error}`);
+      if (b.warning > 0) parts.push(`${t("Внимание")}: ${b.warning}`);
+      if (b.success > 0) parts.push(`${t("Успех")}: ${b.success}`);
+      if (b.info > 0) parts.push(`${t("Сведения")}: ${b.info}`);
+      // 3 уровня яркости в зависимости от количества событий за день (третьи от максимума)
+      const level = b ? (b.n <= max / 3 ? 0.25 : b.n <= (2 * max) / 3 ? 0.55 : 0.9) : 0;
+      cells.push({ day: dateStr(d), label: parts.join("\n"), tone, intensity: level, dayNum: d.getDate(), count: b?.n });
     }
-    return { cells, weeks, monthLabels };
+    // сводка по месяцам для подсказок над метками месяцев
+    const monthAgg = new Map<number, { n: number; error: number; warning: number; success: number; info: number }>();
+    for (const [dayStart, b] of buckets) {
+      const m = new Date(dayStart).getMonth();
+      const a = monthAgg.get(m) ?? { n: 0, error: 0, warning: 0, success: 0, info: 0 };
+      a.n += b.n;
+      a.error += b.error;
+      a.warning += b.warning;
+      a.success += b.success;
+      a.info += b.info;
+      monthAgg.set(m, a);
+    }
+    const monthTips: (string | null)[] = monthLabels.map((label, w) => {
+      if (!label) return null;
+      // месяц метки: первый день той же недели сетки
+      const wDay = gridStart + w * 7 * 86400000;
+      const m = new Date(wDay).getMonth();
+      const a = monthAgg.get(m);
+      if (!a || a.n === 0) return `${label}\n${t("Событий:")} 0`;
+      const lines = [`${label}\n${t("Событий:")} ${a.n.toLocaleString(numberLocale)}`];
+      if (a.error > 0) lines.push(`${t("Ошибка")}: ${a.error}`);
+      if (a.warning > 0) lines.push(`${t("Внимание")}: ${a.warning}`);
+      if (a.success > 0) lines.push(`${t("Успех")}: ${a.success}`);
+      if (a.info > 0) lines.push(`${t("Сведения")}: ${a.info}`);
+      return lines.join("\n");
+    });
+    return { cells, weeks, monthLabels, monthTips };
   }, [heatLogs, numberLocale]);
+
+  /** Одинаковые записи (например, повторные запуски/очистки) сворачиваются в одну строку
+      со счётчиком — журнал показывает суть происходящего, а не деревья повторов. */
+  const grouped = useMemo(() => {
+    interface Group { key: string; log: LogDTO; count: number; firstAt: number; lastAt: number }
+    const map = new Map<string, Group>();
+    for (const log of logs ?? []) {
+      const key = `${log.category}|${log.severity}|${log.message}`;
+      const g = map.get(key);
+      if (g) {
+        g.count += 1;
+        g.firstAt = Math.min(g.firstAt, log.createdAt);
+        g.lastAt = Math.max(g.lastAt, log.createdAt);
+      } else {
+        map.set(key, { key, log, count: 1, firstAt: log.createdAt, lastAt: log.createdAt });
+      }
+    }
+    return [...map.values()];
+  }, [logs]);
+
+  const stats = useMemo(() => {
+    const list = logs ?? [];
+    return {
+      total: list.length,
+      errors: list.filter((l) => l.severity === "error").length,
+      warnings: list.filter((l) => l.severity === "warning").length,
+    };
+  }, [logs]);
 
   const clearLogs = async () => {
     setClearing(true);
@@ -324,13 +522,13 @@ export function LogsSection({ state, refresh }: LogsSectionProps) {
         hintId="hint-logs-retention"
         actions={
           <>
-            <Button id="btn-logs-export-md" variant="outline" size="sm" onClick={() => exportLogs("md")} className="gap-1.5">
+            <Button id="btn-logs-export-md" variant="bare" size="sm" onClick={() => exportLogs("md")} className="gap-1.5">
               {exporting === "md" ? <Spinner className="h-3.5 w-3.5" /> : <FileDown className="h-3.5 w-3.5" />}
                MD </Button>
-            <Button id="btn-logs-export-json" variant="outline" size="sm" onClick={() => exportLogs("json")} className="gap-1.5">
+            <Button id="btn-logs-export-json" variant="bare" size="sm" onClick={() => exportLogs("json")} className="gap-1.5">
               {exporting === "json" ? <Spinner className="h-3.5 w-3.5" /> : <Braces className="h-3.5 w-3.5" />}
                JSON </Button>
-            <Button id="btn-logs-clear" variant="outline" size="sm" className="gap-1.5 border-destructive/40 text-destructive hover:bg-destructive/10" onClick={() => setClearOpen(true)}>
+            <Button id="btn-logs-clear" variant="bare" size="sm" className="gap-1.5 text-destructive hover:bg-destructive/10" onClick={() => setClearOpen(true)}>
               <Trash2 className="h-3.5 w-3.5" />
               {t("Очистить")}</Button>
           </>
@@ -339,51 +537,58 @@ export function LogsSection({ state, refresh }: LogsSectionProps) {
 
       {/* панель фильтров */}
       <div className="flex flex-wrap items-center gap-2" id="logs-filters">
-        <Segmented<LogRange>
-          id="logs-range"
-          ariaLabel={t("Период журнала")}
-          value={range}
-          onChange={setRange}
-          options={[
-            { value: "today", label: t("Сегодня") },
-            { value: "week", label: t("7 дней") },
-            { value: "month", label: t("30 дней") },
-            { value: "all", label: t("Всё") },
-          ]}
-        />
+        <div className="flex items-center gap-1.5">
+          <Segmented<LogRange>
+            id="logs-range"
+            ariaLabel={t("Период журнала")}
+            value={range}
+            onChange={setRange}
+            options={[
+              { value: "today", label: t("Сегодня") },
+              { value: "week", label: t("7 дней") },
+              { value: "month", label: t("30 дней") },
+              { value: "all", label: t("Всё") },
+            ]}
+          />
+          <InfoHint id="hint-logs-range" content={t("Период влияет только на таблицу событий; карта всегда показывает весь год.")} />
+        </div>
         <CustomSelect id="logs-category" value={category} onChange={setCategory} options={CATEGORY_OPTIONS} ariaLabel={t("Категория")} className="w-44" compact />
         <CustomSelect id="logs-severity" value={severity} onChange={setSeverity} options={SEVERITY_OPTIONS} ariaLabel={t("Уровень")} className="w-36" compact />
         <div className="relative min-w-44 flex-1 sm:max-w-xs">
           <Search className="absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
           <Input id="logs-search" value={q} onChange={(e) => setQ(e.target.value)} placeholder={t("Поиск по тексту…")} className="h-8 pl-8 text-xs" aria-label={t("Поиск в журнале")} />
         </div>
-        <Button id="btn-logs-refresh" variant="ghost" size="sm" onClick={load} aria-label={t("Обновить журнал")}>
-          <RefreshCw className="h-3.5 w-3.5" />
-        </Button>
-        <span
-          className="ml-auto shrink-0 tabular-nums text-[11px] text-muted-foreground"
-          title={t("автообновление 15 с · ретенция {n} дн", { n: state.settings.logRetentionDays })}
-        >
-          {t("Показано")}{" "}{logs?.length ?? 0} {t("записей")}
-        </span>
+        <CustomTooltip id="tip-logs-refresh" content={t("автообновление 15 с · ретенция {n} дн", { n: state.settings.logRetentionDays })}>
+          <span className="ml-auto shrink-0 tabular-nums text-[11px] text-muted-foreground">
+            {t("Показано")}{" "}{logs?.length ?? 0} {t("записей")}
+          </span>
+        </CustomTooltip>
       </div>
 
-      {/* карта событий: последний месяц по дням, тон — самый серьёзный уровень за день */}
+      {/* карта событий: год сразу, 7×53, тон — самый серьёзный уровень за день */}
       <Panel
         id="logs-heatmap"
         title={t("Карта событий")}
         hintId="hint-logs-heatmap"
-        hint={t("События за последние 30 дней по дням. Цвет — самый серьёзный уровень за день, яркость — количество записей.")}
+        hint={t("События за год по дням. Цвет — самый серьёзный уровень за день, яркость — количество записей. Подробности — в подсказке при наведении.")}
         icon={<CalendarDays className="h-4 w-4 text-info" />}
-        bodyClassName="space-y-2"
+        bodyClassName="space-y-1.5 py-2.5"
       >
-        <MonthHeatmapGrid id="logs-heatmap-grid" cells={month.cells} weeks={month.weeks} monthLabels={month.monthLabels} />
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-muted-foreground">
-          <span className="inline-flex items-center gap-1"><span className="h-2 w-2 rounded-[2px] bg-info" />{t("Сведения")}</span>
-          <span className="inline-flex items-center gap-1"><span className="h-2 w-2 rounded-[2px] bg-success" />{t("Норма")}</span>
-          <span className="inline-flex items-center gap-1"><span className="h-2 w-2 rounded-[2px] bg-warning" />{t("Внимание")}</span>
-          <span className="inline-flex items-center gap-1"><span className="h-2 w-2 rounded-[2px] bg-destructive" />{t("Ошибка")}</span>
-          <span className="inline-flex items-center gap-1"><span className="h-2 w-2 rounded-[2px] bg-muted" />{t("Нет данных")}</span>
+        <YearHeatmapGrid id="logs-heatmap-grid" cells={year.cells} weeks={year.weeks} monthLabels={year.monthLabels} monthTips={year.monthTips} />
+        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[10px] text-muted-foreground">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+            <span className="inline-flex items-center gap-1"><span className="h-2 w-2 rounded-[2px] bg-info" />{t("Сведения")}</span>
+            <span className="inline-flex items-center gap-1"><span className="h-2 w-2 rounded-[2px] bg-success" />{t("Норма")}</span>
+            <span className="inline-flex items-center gap-1"><span className="h-2 w-2 rounded-[2px] bg-warning" />{t("Внимание")}</span>
+            <span className="inline-flex items-center gap-1"><span className="h-2 w-2 rounded-[2px] bg-destructive" />{t("Ошибка")}</span>
+            <span className="inline-flex items-center gap-1"><span className="h-2 w-2 rounded-[2px] bg-muted" />{t("Нет данных")}</span>
+          </div>
+          <div id="logs-summary" className="flex flex-wrap items-center gap-x-3 gap-y-1 tabular-nums">
+            <span>{t("Событий")}: <span className="font-semibold text-foreground">{stats.total}</span></span>
+            <span>{t("Ошибок")}: <span className="font-semibold text-destructive">{stats.errors}</span></span>
+            <span>{t("Предупреждений")}: <span className="font-semibold text-warning">{stats.warnings}</span></span>
+            <span>{t("Уникальных")}: <span className="font-semibold text-foreground">{grouped.length}</span></span>
+          </div>
         </div>
       </Panel>
 
@@ -417,48 +622,77 @@ export function LogsSection({ state, refresh }: LogsSectionProps) {
             }
             rows={
               <>
-                {logs.map((log) => (
-                  <Fragment key={log.id}>
-                    <tr
-                      id={`log-row-${log.id}`}
-                      data-testid="log-row"
-                      onClick={() => setExpanded(expanded === log.id ? null : log.id)}
-                      aria-expanded={expanded === log.id}
-                      className={cn("cursor-pointer border-b border-border transition-colors hover:bg-accent/40", expanded === log.id && "bg-accent/30")}
-                    >
-                      <td
-                        className="whitespace-nowrap px-3 py-2 pl-4 font-mono text-[11px] text-muted-foreground tabular-nums"
-                        style={{ boxShadow: `inset 3px 0 0 ${SEV_STRIPE[log.severity] ?? "var(--muted)"}` }}
-                       
+                {grouped.map((g) => {
+                  const log = g.log;
+                  const on = expanded === g.key;
+                  return (
+                    <Fragment key={g.key}>
+                      <tr
+                        id={`log-row-${log.id}`}
+                        data-testid="log-row"
+                        onClick={() => {
+                          // без деталей и без повторов разворачивать нечего (просьба пользователя)
+                          if (!log.details && g.count <= 1) return;
+                          setExpanded(on ? null : g.key);
+                        }}
+                        aria-expanded={on}
+                        className={cn(
+                          "border-b border-border transition-colors",
+                          (log.details || g.count > 1) && "cursor-pointer hover:bg-accent/40",
+                          on && "bg-accent/30",
+                        )}
                       >
-                        {fmtTime(log.createdAt)}
-                      </td>
-                      <td className="truncate px-2 py-2 text-xs text-muted-foreground">
-                        {CAT_META[log.category]?.label ?? log.category}
-                      </td>
-                      <td className="w-full max-w-0 px-3 py-2 text-xs">
-                        <span className="block truncate">{log.message}</span>
-                      </td>
-                      <td className="px-2 py-2 text-muted-foreground">
-                        {log.details && <ChevronDown className={cn("h-3.5 w-3.5 transition-transform", expanded === log.id && "rotate-180")} />}
-                      </td>
-                    </tr>
-                    {expanded === log.id && (
-                      <tr id={`log-details-${log.id}`}>
-                        <td colSpan={4} className="border-b border-border bg-muted/20 px-4 py-3">
-                          {log.details ? (
-                            <LogDetails details={log.details} />
-                          ) : (
-                            <div className="text-xs text-muted-foreground">{t("Дополнительных данных нет")}</div>
-                          )}
-                          <div className="mt-2 font-mono text-[10px] text-muted-foreground/60">
-                            {new Date(log.createdAt).toLocaleString(numberLocale)}  · {log.category}  · {log.severity}
+                        <td
+                          className="whitespace-nowrap px-3 py-2 pl-4 font-mono text-[11px] text-muted-foreground tabular-nums"
+                          style={{ boxShadow: `inset 3px 0 0 ${SEV_STRIPE[log.severity] ?? "var(--muted)"}` }}
+                        >
+                          <div>{fmtTime(log.createdAt)}</div>
+                          <div className="text-[10px] leading-none text-muted-foreground/70 tabular-nums">
+                            {new Date(log.createdAt).toLocaleDateString(numberLocale, { day: "2-digit", month: "2-digit" })}
                           </div>
                         </td>
+                        <td className="truncate px-2 py-2 text-xs text-muted-foreground">
+                          {CAT_META[log.category]?.label ?? log.category}
+                        </td>
+                        <td className="w-full max-w-0 px-3 py-2 text-xs">
+                          <span className="flex items-center gap-1.5">
+                            <span className="block truncate">{log.message}</span>
+                            {g.count > 1 && (
+                              <span
+                                id={`log-count-${log.id}`}
+                                className="shrink-0 rounded-full bg-muted px-1.5 py-0.5 text-[10px] font-medium leading-none tabular-nums text-muted-foreground"
+                              >
+                                ×{g.count}
+                              </span>
+                            )}
+                          </span>
+                        </td>
+                        <td className="px-2 py-2 text-muted-foreground">
+                          {(log.details || g.count > 1) && <ChevronDown className={cn("h-3.5 w-3.5 transition-transform", on && "rotate-180")} />}
+                        </td>
                       </tr>
-                    )}
-                  </Fragment>
-                ))}
+                      {on && (
+                        <tr id={`log-details-${log.id}`}>
+                          <td colSpan={4} className="border-b border-border bg-muted/20 px-4 py-3">
+                            {g.count > 1 && (
+                              <div className="mb-2 text-[11px] text-muted-foreground" id={`log-repeat-${log.id}`}>
+                                {t("Повторов")}: <span className="font-semibold text-foreground">{g.count}</span> · {fmtDateTime(g.firstAt)} — {fmtDateTime(g.lastAt)}
+                              </div>
+                            )}
+                            {log.details ? (
+                              <LogDetails details={log.details} />
+                            ) : (
+                              <div className="text-xs text-muted-foreground">{t("Дополнительных данных нет")}</div>
+                            )}
+                            <div className="mt-2 font-mono text-[10px] text-muted-foreground/60">
+                              {new Date(log.createdAt).toLocaleString(numberLocale)}  · {log.category}  · {log.severity}
+                            </div>
+                          </td>
+                        </tr>
+                      )}
+                    </Fragment>
+                  );
+                })}
               </>
             }
           />

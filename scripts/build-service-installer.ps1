@@ -71,7 +71,8 @@ try {
     Sign-File $stageExe
 
     $nsi = Join-Path $root 'installer\DiskWardenService.nsi'
-    & $nsis /V2 "/DDWVER=$ver" "/DDW_OUT=$stageOut" "/DDW_EXE=$stageExe" "/DDW_UI=$stageUi" $nsi
+    $assetsDir = Join-Path $root 'installer\assets'
+    & $nsis /V2 "/DDWVER=$ver" "/DDW_OUT=$stageOut" "/DDW_EXE=$stageExe" "/DDW_UI=$stageUi" "/DDW_ASSETS=$assetsDir" $nsi
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path $stageOut)) { throw 'makensis failed' }
 
     Sign-File $stageOut

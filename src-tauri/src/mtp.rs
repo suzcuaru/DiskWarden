@@ -209,7 +209,25 @@ pub fn enumerate() -> Vec<RealDisk> {
             Err(_) => continue,
         };
         let device_path = item_path(&item);
-        if !device_path.to_ascii_lowercase().contains(WPD_MARKER) {
+        let lp = device_path.to_ascii_lowercase();
+        // буквы дисков и сетевые тома — это не MTP-устройства
+        let bytes = lp.as_bytes();
+        let is_drive_root = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && !lp.starts_with("::{");
+        if lp.is_empty() || is_drive_root {
+            continue;
+        }
+        // разные прошивки/драйверы представляют телефон по-разному: WPD-маркер,
+        // USB VID/PID, MTP/PTP, Android/iPhone — узнаём по любому из признаков
+        let looks_portable = lp.contains(WPD_MARKER)
+            || lp.contains("wpd")
+            || lp.contains("usb#")
+            || lp.contains("vid_")
+            || lp.contains("mtp")
+            || lp.contains("ptp")
+            || lp.contains("android")
+            || lp.contains("iphone")
+            || lp.contains("apple");
+        if !looks_portable {
             continue;
         }
         let name = item_name(&item);
@@ -247,6 +265,9 @@ pub fn enumerate() -> Vec<RealDisk> {
             is_system: false,
             temperature_c: None,
             smart_supported: false,
+            smart_source: "unavailable".into(),
+            smart_unavailable_reason: Some("mtp".into()),
+            virtual_disk: false,
             health: "unknown".into(),
             health_cause: None,
             latency_ms: 0.0,

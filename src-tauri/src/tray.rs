@@ -16,6 +16,13 @@ pub(crate) struct TrayRefs {
     pub(crate) m_exit: MenuItem<tauri::Wry>,
     pub(crate) m_autostart: CheckMenuItem<tauri::Wry>,
 }
+static PENDING_SHOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Забрать отложенный запрос на показ окна (повторный запуск до создания окна).
+pub(crate) fn take_pending_show() -> bool {
+    PENDING_SHOW.swap(false, std::sync::atomic::Ordering::SeqCst)
+}
+
 pub(crate) fn show_window(app: &tauri::AppHandle, section: Option<&str>) {
     show_window_for(app, section, None);
 }
@@ -25,7 +32,13 @@ pub(crate) fn show_window_for(app: &tauri::AppHandle, section: Option<&str>, dis
     // панель трея — Windows-механика
     #[cfg(windows)]
     tray_panel::hide_panel(app);
-    if let Some(w) = app.get_webview_window("main") {
+    let Some(w) = app.get_webview_window("main") else {
+        if section.is_none() {
+            PENDING_SHOW.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        return;
+    };
+    {
         let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_focus();

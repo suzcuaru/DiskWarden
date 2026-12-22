@@ -56,6 +56,7 @@ export function RingGauge({ percent, size = 112, stroke = 11, className }: { per
 
 export function RingGaugeCenter({ percent, total, used, size = 112 }: { percent: number; total: string; used: string; size?: number }) {
   const tone = usageLevel(percent);
+  const big = size >= 140;
   // внутри круга только процент: «занято/всего» не помещается по ширине,
   // длинные числа вылезали за круг; подробности — строкой под кольцом
   return (
@@ -66,9 +67,9 @@ export function RingGaugeCenter({ percent, total, used, size = 112 }: { percent:
         stroke={11}
         arcClassName={toneText[tone]}
         testId="ring-gauge-center"
-        center={<span className={cn("text-2xl font-semibold tracking-tight leading-none tabular-nums", toneText[tone])}>{percent.toFixed(0)}<span className="align-top text-sm font-medium text-muted-foreground"> %</span></span>}
+        center={<span className={cn("font-mono font-bold tracking-tighter leading-none tabular-nums", big ? "text-4xl" : "text-2xl", toneText[tone])}>{percent.toFixed(0)}<span className={cn("ml-0.5 align-top font-semibold text-muted-foreground", big ? "text-base" : "text-xs")}> %</span></span>}
       />
-      <div className="max-w-full text-center text-[10px] leading-tight tabular-nums">
+      <div className={cn("max-w-full text-center leading-tight tabular-nums", big ? "text-sm" : "text-[11px]")}>
         <span className="font-medium text-muted-foreground">{used}</span>{" "}
         <span className="text-muted-foreground/70">{t("из")}{" "}{total}</span>
       </div>
@@ -625,18 +626,20 @@ export function DiskPicker({ id, label, disks, value, onChange }: { id: string; 
               type="button"
               id={`${id}-${d.code}`}
               aria-pressed={on}
-              onClick={(e) => {
-                // выделение чипа — только Ctrl+клик (ставит и снимает); ПКМ не используется
+              // выделение сразу на нажатие (не дожидаясь отпускания); Ctrl+нажатие —
+              // ставит и снимает; ПКМ ничего не делает, текст не выделяется
+              onMouseDown={(e) => {
                 if (!e.ctrlKey && !e.metaKey) return;
+                e.preventDefault();
                 toggle(d.id);
               }}
+              onContextMenu={(e) => e.preventDefault()}
               className={cn(
-                "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs transition-colors",
+                "inline-flex select-none items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs transition-colors",
                 on ? "border-success/50 bg-success/10 text-success" : "border-border bg-muted/30 text-muted-foreground hover:bg-accent hover:text-foreground"
               )}
             >
-              <span className="font-mono font-medium">{d.code.toUpperCase()}</span>
-              <span className="max-w-[10rem] truncate">{d.name}</span>
+              <span className="max-w-[10rem] truncate">{d.name || d.code}</span>
             </button>
           );
         })}

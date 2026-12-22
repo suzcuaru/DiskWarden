@@ -3,8 +3,9 @@ import { t } from "@/lib/i18n";
 
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Info, Plus, X } from "lucide-react";
+import { Info, Plus, RefreshCw, X } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { fmtBytes } from "@/lib/format";
 
 // ─────────────── Кастомная подсказка (portal + clamp по вьюпорту) ───────────────
 
@@ -239,26 +240,75 @@ interface CustomMultiSelectProps {
   presets?: string[];
   placeholder?: string;
   ariaLabel?: string;
+  /** Пользователь вводит/видит расширения без точки и звёздочки: zip, rar; пусто = все файлы */
+  plainExts?: boolean;
+  emptyLabel?: string;
+  /** Статистика типов файлов в выбранной папке (крупные слева) */
+  folderTypes?: { ext: string; bytes: number; files: number }[];
+  folderScanBusy?: boolean;
+  onScanFolder?: () => void;
+  scanFolderDisabled?: boolean;
 }
 
-export function CustomMultiSelect({ id, value, onChange, presets = [], placeholder, ariaLabel }: CustomMultiSelectProps) {
+const cleanPlainExt = (raw: string) => raw.trim().toLowerCase().replace(/^\*\.?/, "").replace(/^\.+/, "");
+
+export function CustomMultiSelect({
+  id,
+  value,
+  onChange,
+  presets = [],
+  placeholder,
+  ariaLabel,
+  plainExts = false,
+  emptyLabel,
+  folderTypes,
+  folderScanBusy = false,
+  onScanFolder,
+  scanFolderDisabled = false,
+}: CustomMultiSelectProps) {
   const [draft, setDraft] = useState("");
 
-  const add = (v: string) => {
-    const t = v.trim();
-    if (!t) return;
-    const norm = t.startsWith("*.") || t === "*" ? t : `*${t.startsWith(".") ? "" : "."}${t}`;
-    if (!value.includes(norm)) onChange([...value, norm]);
+  const add = (raw: string) => {
+    const tokens = plainExts ? raw.split(/[,;\s]+/) : [raw];
+    const hasStar = plainExts && tokens.some((x) => x.trim() === "*");
+    if (hasStar) {
+      onChange([]);
+      setDraft("");
+      return;
+    }
+    let changed = false;
+    const next = [...value];
+    for (const token of tokens) {
+      const t = token.trim();
+      if (!t) continue;
+      let norm: string;
+      if (plainExts) {
+        norm = cleanPlainExt(t);
+        if (!norm) continue;
+      } else {
+        norm = t.startsWith("*.") || t === "*" ? t : `*${t.startsWith(".") ? "" : "."}${t}`;
+      }
+      if (!next.includes(norm)) {
+        next.push(norm);
+        changed = true;
+      }
+    }
+    if (changed) onChange(next);
     setDraft("");
   };
 
   const remove = (v: string) => onChange(value.filter((x) => x !== v));
-  const unselectedPresets = presets.filter((p) => !value.includes(p));
+  const cleanPreset = (p: string) => (plainExts ? cleanPlainExt(p) : p);
+  const shownPresets = Array.from(new Set(presets.map(cleanPreset))).filter((p) => p && (!plainExts || p !== "*"));
+  const unselectedPresets = shownPresets.filter((p) => !value.includes(p));
+  const sortedFolderTypes = folderTypes ? [...folderTypes].sort((a, b) => b.bytes - a.bytes) : [];
 
   return (
     <div id={id} data-testid={id} className="space-y-2" aria-label={ariaLabel}>
       <div className="flex min-h-[38px] flex-wrap items-center gap-1.5 rounded-md border border-input bg-card px-2 py-1.5">
-        {value.length === 0 && <span className="px-1 text-xs text-muted-foreground">{t("Все файлы (*)")}</span>}
+        {value.length === 0 && (
+          <span className="px-1 text-xs text-muted-foreground">{plainExts ? emptyLabel ?? t("Все файлы") : t("Все файлы (*)")}</span>
+        )}
         {value.map((v) => (
           <span key={v} className="inline-flex items-center gap-1 rounded-md bg-accent px-2 py-0.5 text-xs font-medium">
             {v}
@@ -271,6 +321,9 @@ export function CustomMultiSelect({ id, value, onChange, presets = [], placehold
           id={id ? `${id}-input` : undefined}
           value={draft}
           onChange={(e) => setDraft(e.target.value)}
+          onBlur={() => {
+            if (plainExts && draft.trim()) add(draft);
+          }}
           onKeyDown={(e) => {
             if (e.key === "Enter" || e.key === ",") {
               e.preventDefault();
@@ -279,26 +332,74 @@ export function CustomMultiSelect({ id, value, onChange, presets = [], placehold
               remove(value[value.length - 1]);
             }
           }}
-          placeholder={placeholder ?? t("*.zip и Enter…")}
+          placeholder={placeholder ?? (plainExts ? t("zip, rar, 7z и Enter…") : t("*.zip и Enter…"))}
           className="min-w-[7rem] flex-1 bg-transparent px-1 py-0.5 text-sm outline-none placeholder:text-muted-foreground/60"
-          aria-label={ariaLabel ?? t("Добавить шаблон")}
+          aria-label={ariaLabel ?? (plainExts ? t("Добавить тип файла") : t("Добавить шаблон"))}
         />
       </div>
-      {unselectedPresets.length > 0 && (
-        <div className="flex flex-wrap items-center gap-1.5">
-          <span className="text-[11px] text-muted-foreground">{t("Быстро:")}</span>
-          {unselectedPresets.map((p) => (
+      {(unselectedPresets.length > 0 || onScanFolder) && (
+        <div className="flex items-center gap-1.5">
+          {unselectedPresets.length > 0 && (
+            <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto whitespace-nowrap pb-0.5 [scrollbar-width:thin]">
+              <span className="shrink-0 text-[11px] text-muted-foreground">{t("Быстро:")}</span>
+              {unselectedPresets.map((p) => (
+                <button
+                  key={p}
+                  type="button"
+                  id={id ? `${id}-preset-${p.replace(/[*.]/g, "-")}` : undefined}
+                  onClick={() => add(p)}
+                  className="inline-flex shrink-0 items-center gap-0.5 rounded-md border border-dashed border-border px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:border-primary/50 hover:text-foreground"
+                >
+                  <Plus className="h-3 w-3" />
+                  {p}
+                </button>
+              ))}
+            </div>
+          )}
+          {onScanFolder && (
             <button
-              key={p}
               type="button"
-              id={id ? `${id}-preset-${p.replace(/[*.]/g, "-")}` : undefined}
-              onClick={() => add(p)}
-              className="inline-flex items-center gap-0.5 rounded-md border border-dashed border-border px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:border-primary/50 hover:text-foreground"
+              id={id ? `${id}-scan-folder` : undefined}
+              onClick={onScanFolder}
+              disabled={folderScanBusy || scanFolderDisabled}
+              className="inline-flex shrink-0 items-center gap-1 rounded-md border border-border bg-muted/40 px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:border-primary/50 hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
             >
-              <Plus className="h-3 w-3" />
-              {p}
+              <RefreshCw className={cn("h-3 w-3", folderScanBusy && "animate-spin")} />
+              {t("Типы из папки")}
             </button>
-          ))}
+          )}
+        </div>
+      )}
+      {sortedFolderTypes.length > 0 && (
+        <div
+          id={id ? `${id}-folder-types` : undefined}
+          className="flex max-h-24 flex-wrap items-center gap-1.5 overflow-y-auto pr-1 [scrollbar-width:thin]"
+        >
+          <span className="shrink-0 text-[11px] text-muted-foreground">{t("В папке:")}</span>
+          {sortedFolderTypes.map((s) => {
+            const ext = cleanPlainExt(s.ext);
+            const selected = !!ext && value.includes(ext);
+            return (
+              <button
+                key={s.ext || "_none"}
+                type="button"
+                id={id ? `${id}-folder-type-${(ext || "none").replace(/[^a-z0-9а-яё_-]+/gi, "-")}` : undefined}
+                disabled={!ext || selected}
+                onClick={() => add(ext)}
+                className={cn(
+                  "inline-flex shrink-0 items-center gap-0.5 rounded-md border px-1.5 py-0.5 text-[11px] transition-colors",
+                  selected
+                    ? "cursor-default border-primary/40 bg-primary/10 text-foreground opacity-70"
+                    : "border-dashed border-border text-muted-foreground hover:border-primary/50 hover:text-foreground",
+                  !ext && "cursor-default opacity-50",
+                )}
+              >
+                <Plus className="h-3 w-3" />
+                <span>{ext || t("без расширения")}</span>
+                <span className="text-[10px] opacity-70">{fmtBytes(s.bytes)}</span>
+              </button>
+            );
+          })}
         </div>
       )}
     </div>

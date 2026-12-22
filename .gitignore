@@ -73,3 +73,10 @@ suzucaru.pfx
 /src-tauri/nsis-languages/
 # личные скилы агента (перенесены из ZCode, в публичный репозиторий не идут)
 /.opencode/skills/
+
+# — мусор и черновики агента (в публичный репозиторий не идут) —
+llama-*.zip
+/AGENTS_SESSION_SUMMARY.md
+/FIX_SUMMARY.md
+/dwm/target/
+/dwm/ui/.next/

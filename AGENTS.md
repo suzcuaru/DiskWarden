@@ -62,7 +62,7 @@ backup-source.bat /keep N    :: хранить N последних архиво
 
 - **Коммиты и пуш — только по явной просьбе пользователя.** Идентичность в git уже настроена (`suzcuaru <suzcuaru@users.noreply.github.com>`) — глобальную `user.name/email` НЕ настраивать и не менять.
 - **Публичный репозиторий**: никогда не коммитить `suzucaru.pfx`, ключи, пароли, `dst/`, `target/`, `node_modules/`, `backup/` (всё в `.gitignore` — проверять `git status` перед коммитом).
-- **Версия** (2.6.0 на момент написания) указана в 4 местах: `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`, `README.md`, `src-tauri/src/routes/mod.rs` (`pub const VERSION`). Поднимать все вместе.
+- **Версия** задаётся в одном файле — `VERSION` в корне репозитория. После правки запускать `node scripts/sync-version.cjs` (обновляет `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`, `README.md`, `src-tauri/Cargo.lock`; `build.rs` падает при расхождении с Cargo.toml). Код берёт версию через `env!("DW_VERSION")` в `routes/mod.rs`, `build-release.bat` читает `VERSION` напрямую. `package.json` → `version` (1.4.2) — версия **фронтенд-пакета**, не приложения; её не трогать.
 - `package.json` → `version` (1.4.2) — версия **фронтенд-пакета**, не приложения; её не трогать.
 
 ## Проверка перед отчётом (минимум)
@@ -131,3 +131,13 @@ src/lib/
 - Скилы агента лежат в `.opencode/skills/` (gitignored, личные), MCP — в `opencode.jsonc`.
 - **Hover-подсказки — только кастомные.** Нативные `title`/`tooltip` в UI не использовать вообще (по просьбе пользователя): пояснения — `InfoHint`, обрезанный текст — `TruncateTooltipProvider`, кнопки панели трея — CSS-подсказка `IconBtn` (tray-view.tsx), ячейки сеток-хитмап — паттерн `data-tip` + fixed-tooltip (heatmap.tsx, MonthHeatmapGrid). `aria-label` оставлять для доступности.
 - **Анимации появления — короткие и без «волны».** Один compositor-only класс `.dw-enter` (globals.css, ~90мс, opacity+transform, guard prefers-reduced-motion) на контейнере секции в app-shell и на корне окна трея. Вложенные dw-enter (секция + под-вкладка) дают волну — не дублировать. Старые animate-in/fade-in убраны из-за лага первого открытия.
+
+<!-- BEGIN:nextjs-agent-rules -->
+
+## This is NOT the Next.js you know
+
+This version has breaking changes — APIs, conventions, and file structure may all differ from your training data. Read the relevant guide in `node_modules/next/dist/docs/` (resolved from this file's directory; in monorepos the `next` package may not be visible from the repo root) before writing any code. Heed deprecation notices.
+
+This block is written and re-added by `next dev` — verify at `node_modules/next/dist/server/lib/generate-agent-files.js`. Removing it from a diff only re-creates the uncommitted change; committing it with your work keeps the tree clean.
+
+<!-- END:nextjs-agent-rules -->

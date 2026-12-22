@@ -21,9 +21,25 @@ ShowUninstDetails show
 !include "FileFunc.nsh"
 
 !define MUI_ABORTWARNING
+; ── Брендинг под приложение: тёмный фон, изумрудный акцент, свои шапки ──
+; ресурсы лежат в installer\assets; при сборке из другого CWD задаётся /DDW_ASSETS
+!ifndef DW_ASSETS
+  !define DW_ASSETS "assets"
+!endif
+!define MUI_ICON "${DW_ASSETS}\icon.ico"
+!define MUI_UNICON "${DW_ASSETS}\icon.ico"
+!define MUI_WELCOMEFINISHPAGE_BITMAP "${DW_ASSETS}\welcome.bmp"
+!define MUI_HEADERIMAGE
+!define MUI_HEADERIMAGE_BITMAP "${DW_ASSETS}\header.bmp"
+!define MUI_HEADERIMAGE_RIGHT
+!define MUI_BGCOLOR "08080A"
+!define MUI_TEXTCOLOR "EDEDF0"
+!define MUI_HEADERTEXTCOLOR "EDEDF0"
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
 Page custom ServiceSettingsPage ServiceSettingsLeave
+Page custom ServiceApiPage ServiceApiLeave
+Page custom ServiceJsonPage ServiceJsonLeave
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
@@ -78,10 +94,22 @@ Var DwmServer
 Var WebPassword
 Var LanAccess
 Var ApiEnabled
+Var WebEnabled
+Var WebPort
+Var LocalApiEnabled
+Var McpEnabled
+Var Whitelist
+Var JsonConfig
 Var hLan
 Var hApi
 Var hPwd
 Var hDwm
+Var hWeb
+Var hPort
+Var hLocalApi
+Var hMcp
+Var hWl
+Var hJson
 
 Function .onInit
   ; ── разрядность: служба собирается только x64 ──
@@ -114,45 +142,118 @@ Function .onInit
   StrCpy $ApiEnabled "0"
   StrCpy $DwmServer ""
   StrCpy $WebPassword ""
+  StrCpy $WebEnabled "1"
+  StrCpy $WebPort "8477"
+  StrCpy $LocalApiEnabled "1"
+  StrCpy $McpEnabled "0"
+  StrCpy $Whitelist ""
+  StrCpy $JsonConfig ""
 FunctionEnd
 
+; ── Страница 1: веб-интерфейс (вкл/выкл = режим «только DWM», порт, LAN, локальный API, пароль) ──
 Function ServiceSettingsPage
-  !insertmacro MUI_HEADER_TEXT "Настройки службы" "Параметры веб-доступа, API и сервера DWM"
+  !insertmacro MUI_HEADER_TEXT "Веб-интерфейс" "Порт, доступ и пароль (или задайте всё JSON-файлом на третьей странице)"
   nsDialogs::Create 1018
   Pop $0
   ${If} $0 == error
     Abort
   ${EndIf}
-  ${NSD_CreateLabel} 0 0 100% 24u "Служба работает в фоне и управляет системой, даже когда приложение закрыто. Здесь можно сразу задать её параметры (позже их можно изменить в настройках)."
+  ${NSD_CreateLabel} 0 0 100% 18u "Веб-интерфейс открывается в браузере. Снимите галочку для режима «только DWM» — служба будет отвечать исключительно приватному API DWM."
   Pop $0
-  ${NSD_CreateCheckbox} 0 30u 100% 12u "Доступ к веб-интерфейсу из локальной сети"
+  ${NSD_CreateCheckbox} 0 24u 100% 12u "Включить веб-интерфейс"
+  Pop $hWeb
+  ${If} $WebEnabled == "1"
+    ${NSD_Check} $hWeb
+  ${EndIf}
+  ${NSD_CreateLabel} 0 42u 100% 10u "Порт веб-сервера (по умолчанию 8477)"
+  Pop $0
+  ${NSD_CreateText} 0 54u 120u 14u "$WebPort"
+  Pop $hPort
+  ${NSD_CreateCheckbox} 0 76u 100% 12u "Доступ к веб-интерфейсу из локальной сети"
   Pop $hLan
   ${If} $LanAccess == "1"
     ${NSD_Check} $hLan
   ${EndIf}
-  ${NSD_CreateLabel} 0 48u 100% 10u "Пароль веб-интерфейса (пусто — без пароля)"
-  Pop $0
-  ${NSD_CreateText} 0 60u 100% 14u "$WebPassword"
-  Pop $hPwd
-  ${NSD_CreateCheckbox} 0 82u 100% 12u "Включить API для DWM"
-  Pop $hApi
-  ${If} $ApiEnabled == "1"
-    ${NSD_Check} $hApi
+  ${NSD_CreateCheckbox} 0 94u 100% 12u "Локальный API — доступ с этого компьютера (localhost) без пароля"
+  Pop $hLocalApi
+  ${If} $LocalApiEnabled == "1"
+    ${NSD_Check} $hLocalApi
   ${EndIf}
-  ${NSD_CreateLabel} 0 100u 100% 10u "Сервер DWM (IP или host:port; пусто — не подключаться)"
+  ${NSD_CreateLabel} 0 112u 100% 10u "Пароль веб-интерфейса (пусто — без пароля)"
   Pop $0
-  ${NSD_CreateText} 0 112u 100% 14u "$DwmServer"
-  Pop $hDwm
+  ${NSD_CreateText} 0 124u 100% 14u "$WebPassword"
+  Pop $hPwd
   nsDialogs::Show
 FunctionEnd
 
 Function ServiceSettingsLeave
+  ${NSD_GetState} $hWeb $0
+  StrCpy $WebEnabled $0
+  ${NSD_GetText} $hPort $WebPort
   ${NSD_GetState} $hLan $0
   StrCpy $LanAccess $0
+  ${NSD_GetState} $hLocalApi $0
+  StrCpy $LocalApiEnabled $0
+  ${NSD_GetText} $hPwd $WebPassword
+FunctionEnd
+
+; ── Страница 2: приватный API для DWM, MCP и белый список адресов ──
+Function ServiceApiPage
+  !insertmacro MUI_HEADER_TEXT "API и интеграции" "Приватный API для DWM, MCP-сервер и белый список адресов"
+  nsDialogs::Create 1018
+  Pop $0
+  ${If} $0 == error
+    Abort
+  ${EndIf}
+  ${NSD_CreateLabel} 0 0 100% 16u "Приватный API принимает только подписанные мониторы DWM. MCP-сервер — локальный JSON-RPC на 127.0.0.1."
+  Pop $0
+  ${NSD_CreateCheckbox} 0 22u 100% 12u "Включить API для DWM"
+  Pop $hApi
+  ${If} $ApiEnabled == "1"
+    ${NSD_Check} $hApi
+  ${EndIf}
+  ${NSD_CreateLabel} 0 40u 100% 10u "Сервер DWM (IP или host:port; пусто — не подключаться)"
+  Pop $0
+  ${NSD_CreateText} 0 52u 100% 14u "$DwmServer"
+  Pop $hDwm
+  ${NSD_CreateCheckbox} 0 74u 100% 12u "Включить MCP-сервер"
+  Pop $hMcp
+  ${If} $McpEnabled == "1"
+    ${NSD_Check} $hMcp
+  ${EndIf}
+  ${NSD_CreateLabel} 0 92u 100% 18u "Белый список IP веб-доступа (через запятую: IP или IP/префикс; пусто — доступ с любого адреса)"
+  Pop $0
+  ${NSD_CreateText} 0 112u 100% 14u "$Whitelist"
+  Pop $hWl
+  nsDialogs::Show
+FunctionEnd
+
+Function ServiceApiLeave
   ${NSD_GetState} $hApi $0
   StrCpy $ApiEnabled $0
-  ${NSD_GetText} $hPwd $WebPassword
   ${NSD_GetText} $hDwm $DwmServer
+  ${NSD_GetState} $hMcp $0
+  StrCpy $McpEnabled $0
+  ${NSD_GetText} $hWl $Whitelist
+FunctionEnd
+
+; ── Страница 3: установка из готового JSON-файла (перекрывает значения страниц выше) ──
+Function ServiceJsonPage
+  !insertmacro MUI_HEADER_TEXT "Готовая конфигурация" "Установка из JSON-файла (необязательно)"
+  nsDialogs::Create 1018
+  Pop $0
+  ${If} $0 == error
+    Abort
+  ${EndIf}
+  ${NSD_CreateLabel} 0 0 100% 36u "Можно указать JSON-файл со всеми настройками — установщик передаст его службе, и она применит значения автоматически: порт и пароль веб-интерфейса, белый список IP, адрес DWM, локальный API, MCP и т.д. Схема файла описана в docs/SERVER-INSTALL.md в составе программы. Пусто — используются значения с предыдущих страниц."
+  Pop $0
+  ${NSD_CreateFileRequest} 0 44u 100% 14u "$JsonConfig"
+  Pop $hJson
+  nsDialogs::Show
+FunctionEnd
+
+Function ServiceJsonLeave
+  ${NSD_GetText} $hJson $JsonConfig
 FunctionEnd
 
 Section "DiskWarden Service" SecMain
@@ -178,19 +279,37 @@ Section "DiskWarden Service" SecMain
   WriteRegDWORD HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\DiskWardenService" "NoModify" 1
   WriteRegDWORD HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\DiskWardenService" "NoRepair" 1
 
-  ; Настройки службы: Rust (dwm::apply_install_settings) применит их при первом
-  ; старте службы и удалит файл. Пароль хэшируется сразу, в открытом виде не хранится.
+  ; Настройки службы: Rust (dwm::apply_install_settings / apply_install_config)
+  ; применит их при первом старте службы и удалит файл. JSON-конфиг имеет приоритет:
+  ; при заданном файле install-config.json INI не пишется вовсе.
+  ; Пароль хэшируется при применении, в открытом виде не хранится.
   CreateDirectory "$APPDATA\DiskWarden"
-  ClearErrors
-  FileOpen $2 "$APPDATA\DiskWarden\install-settings.ini" w
-  ${If} $2 != ""
-    FileWrite $2 "lanAccess=$LanAccess$\r$\n"
-    FileWrite $2 "apiEnabled=$ApiEnabled$\r$\n"
-    FileWrite $2 "dwmServer=$DwmServer$\r$\n"
-    ${If} $WebPassword != ""
-      FileWrite $2 "webPassword=$WebPassword$\r$\n"
+  ${If} $JsonConfig != ""
+    ClearErrors
+    CopyFiles /SILENT "$JsonConfig" "$APPDATA\DiskWarden\install-config.json"
+    ${If} ${Errors}
+      MessageBox MB_ICONEXCLAMATION|MB_OK "Не удалось скопировать файл конфигурации: $JsonConfig$\r$\nCould not copy the configuration file: $JsonConfig"
+      SetErrorLevel 1
     ${EndIf}
-    FileClose $2
+  ${Else}
+    ClearErrors
+    FileOpen $2 "$APPDATA\DiskWarden\install-settings.ini" w
+    ${If} $2 != ""
+      FileWrite $2 "webEnabled=$WebEnabled$\r$\n"
+      FileWrite $2 "webPort=$WebPort$\r$\n"
+      FileWrite $2 "localApiEnabled=$LocalApiEnabled$\r$\n"
+      FileWrite $2 "mcpEnabled=$McpEnabled$\r$\n"
+      FileWrite $2 "lanAccess=$LanAccess$\r$\n"
+      FileWrite $2 "apiEnabled=$ApiEnabled$\r$\n"
+      FileWrite $2 "dwmServer=$DwmServer$\r$\n"
+      ${If} $WebPassword != ""
+        FileWrite $2 "webPassword=$WebPassword$\r$\n"
+      ${EndIf}
+      ${If} $Whitelist != ""
+        FileWrite $2 "webWhitelist=$Whitelist$\r$\n"
+      ${EndIf}
+      FileClose $2
+    ${EndIf}
   ${EndIf}
 
   ; остановить старую службу перед переустановкой, затем установить и запустить новую

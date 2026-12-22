@@ -146,7 +146,8 @@ pub fn archive_run_with(
 ) -> Option<(i64, i64, i64, Vec<ArchiveMovedFile>, Vec<String>)> {
     let t0 = std::time::Instant::now();
     let (name, src_rule, dst, file_types, date_source, action_rule) = archive_candidates(rule_id, conn)?;
-    let src = source_override.filter(|s| !s.trim().is_empty()).unwrap_or(&src_rule).to_string();
+    let src = crate::disks::resolve_net_path(source_override.filter(|s| !s.trim().is_empty()).unwrap_or(&src_rule));
+    let dst = crate::disks::resolve_net_path(&dst);
     let action = action_override.filter(|s| !s.trim().is_empty()).unwrap_or(&action_rule);
     let files = list_candidates(Path::new(&src), &file_types);
 

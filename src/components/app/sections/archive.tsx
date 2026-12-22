@@ -15,6 +15,7 @@ import { ARCHIVE_TYPE_PRESETS } from "@/lib/presets";
 import { Badge, ConfirmOverlay, Dialog, EmptyState, FormField, LoadingRows, PageHeader, Panel, Spinner, StatTile, SwitchRow } from "../ui-kit";
 import { CustomMultiSelect } from "../custom-tooltip";
 import { CustomSelect } from "../custom-select";
+import { EditorDialog } from "../editor-dialog";
 import { daysLabel, ScheduleMode, SchedulePicker } from "../schedule-fields";
 import type { ArchivePreviewDTO, ArchiveRuleDTO, ArchiveRunResultDTO, StateDTO } from "@/lib/types";
 
@@ -63,6 +64,7 @@ type PreviewTab = "global" | "year" | "month" | "day";
 export function ArchiveSection({ state, refresh }: ArchiveSectionProps) {
   const [rules, setRules] = useState<ArchiveRuleDTO[] | null>(null);
   const [dialogOpen, setDialogOpen] = useState(false);
+  const [archiveTab, setArchiveTab] = useState<"main" | "schedule">("main");
   const [editing, setEditing] = useState<ArchiveRuleDTO | null>(null);
   const [draft, setDraft] = useState<ArchiveDraft>(emptyDraft);
   const [saving, setSaving] = useState(false);
@@ -93,6 +95,7 @@ export function ArchiveSection({ state, refresh }: ArchiveSectionProps) {
   const openCreate = () => {
     setEditing(null);
     setDraft(emptyDraft);
+    setArchiveTab("main");
     setDialogOpen(true);
   };
 
@@ -112,6 +115,7 @@ export function ArchiveSection({ state, refresh }: ArchiveSectionProps) {
       originalAction: r.originalAction ?? "move",
       enabled: r.enabled,
     });
+    setArchiveTab("main");
     setDialogOpen(true);
   };
 
@@ -203,31 +207,11 @@ export function ArchiveSection({ state, refresh }: ArchiveSectionProps) {
         hint={t("Файлы перемещаются в папку-приёмник и раскладываются по структуре Год/Месяц/День. В каждом уровне автоматически ведётся wiki-индекс index.MD.")}
         hintId="hint-archive"
         actions={
-          <Button id="btn-archive-create" onClick={openCreate}>
-            <Plus className="h-4 w-4" />
+          <Button id="btn-archive-create" variant="bare" size="sm" className="gap-1.5" onClick={openCreate}>
+            <Plus className="h-3.5 w-3.5" />
             {t("Создать правило")}</Button>
         }
       />
-
-      {/* визуальная схема структуры */}
-      <div className="rounded-xl border border-border bg-muted/30 px-4 py-3" id="archive-structure-hint">
-        <div className="flex flex-wrap items-center gap-1.5 font-mono text-xs text-muted-foreground">
-          <FolderTree className="h-3.5 w-3.5 shrink-0 text-success" />
-          <span className="break-all text-foreground">{rules && rules.length > 0 ? rules[0].targetPath : "\\NAS\\Archive"}</span>
-          <span> \index.MD </span>
-          <span> → </span>
-          <span className="text-foreground"> 2026 </span>
-          <span> \index.MD </span>
-          <span> → </span>
-          <span className="text-foreground"> 02 </span>
-          <span> \index.MD </span>
-          <span> → </span>
-          <span className="text-foreground"> 14 </span>
-          <span> \index.MD </span>
-          <span> → </span>
-          <span>{t("файлы")}</span>
-        </div>
-      </div>
 
       {rules === null ? (
         <LoadingRows rows={2} />
@@ -238,8 +222,8 @@ export function ArchiveSection({ state, refresh }: ArchiveSectionProps) {
           title={t("Правил архивации нет")}
           description={t("Создайте правило — например, «*.zip из загрузок раскладывать по дате создания». Файлы переедут в архив и получат структуру Год/Месяц/День с index.MD.")}
           action={
-            <Button id="btn-archive-create-empty" onClick={openCreate}>
-              <Plus className="h-4 w-4" />
+            <Button id="btn-archive-create-empty" variant="bare" size="sm" className="gap-1.5" onClick={openCreate}>
+              <Plus className="h-3.5 w-3.5" />
               {t("Создать первое правило")}</Button>
           }
         />
@@ -485,16 +469,26 @@ export function ArchiveSection({ state, refresh }: ArchiveSectionProps) {
       )}
 
       {/* диалог создания/редактирования */}
-      <Dialog
+      <EditorDialog
         open={dialogOpen}
         onOpenChange={setDialogOpen}
         id="archive-dialog"
-        testId="archive-dialog"
         closeId="btn-archive-dialog-close"
-        title={editing ? t("Редактирование правила архивации") : t("Новое правило архивации")}
-        description={draft.originalAction === "keep" ? t("Файлы копируются в архив и раскладываются по датам; оригиналы остаются") : t("Файлы раскладываются в архиве по датам; оригинал может быть перемещён или удалён")}
-        size="md"
         busy={saving}
+        name={draft.name}
+        nameInputId="archive-name-input"
+        nameAriaLabel={t("Название правила")}
+        namePlaceholder={t("Архив загрузок → NAS")}
+        onNameChange={(v) => setDraft({ ...draft, name: v })}
+        tabs={[
+          { id: "main", label: "Основное", icon: <FileText /> },
+          { id: "schedule", label: "Когда запускать", icon: <Play /> },
+        ]}
+        activeTab={archiveTab}
+        onTabChange={(v) => setArchiveTab(v as "main" | "schedule")}
+        sidebar={
+          <SwitchRow id="archive-enabled" mutedLabel label={t("Правило включено")} checked={draft.enabled} onChange={(v) => setDraft({ ...draft, enabled: v })} />
+        }
         footer={
           <div className="flex justify-end gap-2">
             <Button id="btn-archive-cancel" variant="outline" onClick={() => setDialogOpen(false)}>{t("Отмена")}</Button>
@@ -505,79 +499,81 @@ export function ArchiveSection({ state, refresh }: ArchiveSectionProps) {
           </div>
         }
       >
-        <div className="space-y-4">
-          <FormField label={t("Название")} hint={t("Как будет называться правило в списке")} hintId="archive-name-hint" htmlFor="archive-name-input">
-            <Input id="archive-name-input" value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} placeholder={t("Архив загрузок → NAS")} />
-          </FormField>
-          <FormField label={t("Источник")} hint={draft.scheduleMode === "onconnect" ? t("Папка на устройстве; пусто — вся память телефона или корень флешки") : t("Папка, из которой перемещаются файлы")} hintId="archive-source-hint" htmlFor="archive-source-input">
-            <div className="flex items-center gap-2">
-              <Input id="archive-source-input" value={draft.sourcePath} onChange={(e) => setDraft({ ...draft, sourcePath: e.target.value })} placeholder={draft.scheduleMode === "onconnect" ? t("DCIM/Camera") : "\\NAS-HOME\\Media\\Downloads"} className="font-mono text-xs" />
-              <Button id="archive-source-browse" variant="outline" size="icon" disabled={pickingField !== null || draft.scheduleMode === "onconnect"} aria-label={t("Выбрать папку")} onClick={async () => { setPickingField("source"); try { const picked = await pickFolder(); if (picked) setDraft((d) => ({ ...d, sourcePath: picked })); } finally { setPickingField(null); } }}>
-                {pickingField === "source" ? <Spinner className="h-4 w-4" /> : <FolderOpen className="h-4 w-4" />}
-              </Button>
-            </div>
-          </FormField>
-          <FormField label={t("Приёмник")} hint={t("Корень архива; внутри создаются Год\\Месяц\\День + index.MD")} hintId="archive-target-hint" htmlFor="archive-target-input">
-            <div className="flex items-center gap-2">
-              <Input id="archive-target-input" value={draft.targetPath} onChange={(e) => setDraft({ ...draft, targetPath: e.target.value })} placeholder="\\NAS-HOME\Archive" className="font-mono text-xs" />
-              <Button id="archive-target-browse" variant="outline" size="icon" disabled={pickingField !== null} aria-label={t("Выбрать папку")} onClick={async () => { setPickingField("target"); try { const picked = await pickFolder(); if (picked) setDraft((d) => ({ ...d, targetPath: picked })); } finally { setPickingField(null); } }}>
-                {pickingField === "target" ? <Spinner className="h-4 w-4" /> : <FolderOpen className="h-4 w-4" />}
-              </Button>
-            </div>
-          </FormField>
-          <FormField label={t("Типы файлов")} hint={t("Какие файлы архивировать, например *.zip; * — все")} hintId="archive-types-hint">
-            <CustomMultiSelect id="archive-types-multiselect" value={draft.fileTypes} onChange={(v) => setDraft({ ...draft, fileTypes: v })} presets={ARCHIVE_TYPE_PRESETS} />
-          </FormField>
-          <FormField label={t("Дата для структуры")} hint={t("Какая дата определяет папку Год\\Месяц\\День")} hintId="archive-datesource-hint">
-            <CustomSelect
-              id="archive-datesource-select"
-              value={draft.dateSource}
-              onChange={(v) => setDraft({ ...draft, dateSource: v as "created" | "moved" })}
-              options={[
-                { value: "created", label: t("По дате создания файла"), hint: t("структура из даты создания") },
-                { value: "moved", label: t("По дате перемещения"), hint: t("структура из дня архивации") },
-              ]}
-              ariaLabel={t("Основание даты")}
-            />
-          </FormField>
-          <FormField label={t("Что делать с оригиналами")} hint={t("После копирования файла в архив") } hintId="archive-original-hint">
-            <CustomSelect
-              id="archive-original-select"
-              value={draft.originalAction}
-              onChange={(v) => setDraft({ ...draft, originalAction: v as "move" | "keep" | "delete" })}
-              options={[
-                { value: "move", label: t("Перемещать в архив"), hint: t("оригинал исчезает с источника") },
-                { value: "keep", label: t("Оставлять оригиналы"), hint: t("в архив копия, источник не трогается") },
-                { value: "delete", label: t("Удалять после копирования"), hint: t("сначала копия, потом удаление") },
-              ]}
-              ariaLabel={t("Действие с оригиналами")}
-            />
-          </FormField>
-          <SchedulePicker
-            idPrefix="archive"
-            value={{ intervalHours: draft.intervalHours, scheduleDays: draft.scheduleDays, scheduleTime: draft.scheduleTime, mode: draft.scheduleMode }}
-            onChange={(v) => setDraft({ ...draft, intervalHours: v.intervalHours, scheduleDays: v.scheduleDays, scheduleTime: v.scheduleTime, scheduleMode: v.mode })}
-            intervalLabel={t("Интервал проверки, ч")}
-            intervalHint={t("Как часто правило проверяет папку-источник")}
-            allowOnConnect
-          />
-          {draft.scheduleMode === "onconnect" && (
-            <FormField label={t("Устройство")} hint={t("Подключите флешку или телефон — правило сработает само; пусто — любое съёмное устройство")} hintId="archive-device-hint" htmlFor="archive-device-select">
+        {archiveTab === "main" && (
+          <div className="space-y-3">
+            <FormField label={t("Источник")} hint={draft.scheduleMode === "onconnect" ? t("Папка на устройстве; пусто — вся память телефона или корень флешки") : t("Папка, из которой перемещаются файлы")} hintId="archive-source-hint" htmlFor="archive-source-input">
+              <div className="flex items-center gap-2">
+                <Input id="archive-source-input" value={draft.sourcePath} onChange={(e) => setDraft({ ...draft, sourcePath: e.target.value })} placeholder={draft.scheduleMode === "onconnect" ? t("DCIM/Camera") : "\\NAS-HOME\\Media\\Downloads"} className="h-8 font-mono text-xs" />
+                <Button id="archive-source-browse" size="icon" variant="outline" disabled={pickingField !== null || draft.scheduleMode === "onconnect"} aria-label={t("Выбрать папку")} className="h-8 w-8 shrink-0" onClick={async () => { setPickingField("source"); try { const picked = await pickFolder(); if (picked) setDraft((d) => ({ ...d, sourcePath: picked })); } finally { setPickingField(null); } }}>
+                  {pickingField === "source" ? <Spinner className="h-4 w-4" /> : <FolderOpen className="h-4 w-4" />}
+                </Button>
+              </div>
+            </FormField>
+            <FormField label={t("Приёмник")} hint={t("Корень архива; внутри создаются Год\\Месяц\\День + index.MD")} hintId="archive-target-hint" htmlFor="archive-target-input">
+              <div className="flex items-center gap-2">
+                <Input id="archive-target-input" value={draft.targetPath} onChange={(e) => setDraft({ ...draft, targetPath: e.target.value })} placeholder="\\NAS-HOME\Archive" className="h-8 font-mono text-xs" />
+                <Button id="archive-target-browse" size="icon" variant="outline" disabled={pickingField !== null} aria-label={t("Выбрать папку")} className="h-8 w-8 shrink-0" onClick={async () => { setPickingField("target"); try { const picked = await pickFolder(); if (picked) setDraft((d) => ({ ...d, targetPath: picked })); } finally { setPickingField(null); } }}>
+                  {pickingField === "target" ? <Spinner className="h-4 w-4" /> : <FolderOpen className="h-4 w-4" />}
+                </Button>
+              </div>
+            </FormField>
+            <FormField label={t("Типы файлов")} hint={t("Какие файлы архивировать, например *.zip; * — все")} hintId="archive-types-hint">
+              <CustomMultiSelect id="archive-types-multiselect" value={draft.fileTypes} onChange={(v) => setDraft({ ...draft, fileTypes: v })} presets={ARCHIVE_TYPE_PRESETS} />
+            </FormField>
+            <FormField label={t("Дата для структуры")} hint={t("Какая дата определяет папку Год\\Месяц\\День")} hintId="archive-datesource-hint">
               <CustomSelect
-                id="archive-device-select"
-                value={draft.deviceKey}
-                onChange={(v) => setDraft({ ...draft, deviceKey: v })}
+                id="archive-datesource-select"
+                value={draft.dateSource}
+                onChange={(v) => setDraft({ ...draft, dateSource: v as "created" | "moved" })}
                 options={[
-                  { value: "", label: t("Любое съёмное устройство") },
-                  ...connectDevices.map((d) => ({ value: d.id, label: d.name })),
+                  { value: "created", label: t("По дате создания файла"), hint: t("структура из даты создания") },
+                  { value: "moved", label: t("По дате перемещения"), hint: t("структура из дня архивации") },
                 ]}
-                ariaLabel={t("Устройство для запуска")}
+                ariaLabel={t("Основание даты")}
               />
             </FormField>
-          )}
-          <SwitchRow id="archive-enabled" mutedLabel label={t("Правило включено")} checked={draft.enabled} onChange={(v) => setDraft({ ...draft, enabled: v })} />
-        </div>
-      </Dialog>
+            <FormField label={t("Что делать с оригиналами")} hint={t("После копирования файла в архив")} hintId="archive-original-hint">
+              <CustomSelect
+                id="archive-original-select"
+                value={draft.originalAction}
+                onChange={(v) => setDraft({ ...draft, originalAction: v as "move" | "keep" | "delete" })}
+                options={[
+                  { value: "move", label: t("Перемещать в архив"), hint: t("оригинал исчезает с источника") },
+                  { value: "keep", label: t("Оставлять оригиналы"), hint: t("в архив копия, источник не трогается") },
+                  { value: "delete", label: t("Удалять после копирования"), hint: t("сначала копия, потом удаление") },
+                ]}
+                ariaLabel={t("Действие с оригиналами")}
+              />
+            </FormField>
+          </div>
+        )}
+        {archiveTab === "schedule" && (
+          <div className="space-y-3">
+            <SchedulePicker
+              idPrefix="archive"
+              value={{ intervalHours: draft.intervalHours, scheduleDays: draft.scheduleDays, scheduleTime: draft.scheduleTime, mode: draft.scheduleMode }}
+              onChange={(v) => setDraft({ ...draft, intervalHours: v.intervalHours, scheduleDays: v.scheduleDays, scheduleTime: v.scheduleTime, scheduleMode: v.mode })}
+              intervalLabel={t("Интервал проверки, ч")}
+              intervalHint={t("Как часто правило проверяет папку-источник")}
+              allowOnConnect
+            />
+            {draft.scheduleMode === "onconnect" && (
+              <FormField label={t("Устройство")} hint={t("Подключите флешку или телефон — правило сработает само; пусто — любое съёмное устройство")} hintId="archive-device-hint" htmlFor="archive-device-select">
+                <CustomSelect
+                  id="archive-device-select"
+                  value={draft.deviceKey}
+                  onChange={(v) => setDraft({ ...draft, deviceKey: v })}
+                  options={[
+                    { value: "", label: t("Любое съёмное устройство") },
+                    ...connectDevices.map((d) => ({ value: d.id, label: d.name })),
+                  ]}
+                  ariaLabel={t("Устройство для запуска")}
+                />
+              </FormField>
+            )}
+          </div>
+        )}
+      </EditorDialog>
     </div>
   );
 }

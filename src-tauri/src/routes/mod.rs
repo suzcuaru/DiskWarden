@@ -11,7 +11,7 @@ mod archive;
 mod auth;
 mod cleanup;
 mod disks;
-mod dto;
+pub(crate) mod dto;
 mod index;
 mod logs;
 mod mon;
@@ -36,8 +36,8 @@ use index::{
 use logs::{api_logs_delete, api_logs_export, api_logs_get};
 use maint::{api_maintenance_backup, api_maintenance_backup_delete, api_maintenance_backup_restore, api_maintenance_compact, api_maintenance_get, api_maintenance_summarize};
 use mon::{api_monitor_approve, api_monitor_delete, api_monitors, api_v1_disk, api_v1_disks, api_v1_logs, api_v1_overview, api_v1_pair, api_v1_ping};
-use space::{api_space_browse, api_space_cancel, api_space_compress, api_space_delete, api_space_list, api_space_move, api_space_open, api_space_progress, api_space_scan};
-use system::{api_app_exit, api_service_restart, api_service_status, api_app_open, api_app_window, api_locales, api_locale_dict, api_open_url, api_pick_folder, api_root, api_settings_get, api_settings_put, api_tray_hide, api_update_check, api_update_install, api_update_status};
+use space::{api_space_browse, api_space_cancel, api_space_compress, api_space_delete, api_space_exts, api_space_exts_dir, api_space_list, api_space_move, api_space_open, api_space_progress, api_space_scan};
+use system::{api_app_exit, api_service_restart, api_service_status, api_app_open, api_app_window, api_locales, api_locale_dict, api_open_url, api_pick_folder, api_root, api_settings_get, api_settings_put, api_settings_export, api_tray_hide, api_update_check, api_update_install, api_update_status};
 
 use crate::db::Db;
 use axum::extract::{ConnectInfo, State};
@@ -73,7 +73,8 @@ pub struct AppState {
     pub port: std::sync::Arc<std::sync::atomic::AtomicU16>,
 }
 
-pub const VERSION: &str = "2.7.3";
+/// Версия приложения — из файла VERSION в корне репозитория (см. build.rs).
+pub const VERSION: &str = env!("DW_VERSION");
 
 /// Уровень доступа запроса: полный или только просмотр (сеть без пароля).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -144,7 +145,9 @@ pub async fn gate(
         }
         let s = settings_dto(&st, true);
         let key = req.headers().get("x-diskwarden-key").and_then(|v| v.to_str().ok()).unwrap_or("").trim();
-        if !s.apiEnabled || s.apiKey.is_empty() || key != s.apiKey {
+        // приватный API для DWM активен только при включённом переключателе,
+        // сгенерированном ключе и ЗАДАННОМ адресе сервера DWM (п.3.1 задачи)
+        if !s.apiEnabled || s.apiKey.is_empty() || s.dwm_server.trim().is_empty() || key != s.apiKey {
             return with_cors(
                 (StatusCode::FORBIDDEN, Json(json!({ "error": "нужен действующий ключ API (заголовок X-DiskWarden-Key)" }))).into_response(),
             );
@@ -152,7 +155,39 @@ pub async fn gate(
         return with_cors(next.run(req).await);
     }
 
-    let full = peer.ip().is_loopback() || is_authenticated(&st, req.headers());
+    let is_loop = peer.ip().is_loopback();
+    let s = settings_dto(&st, true);
+    // белый список IP закрывает веб-интерфейс из сети (localhost не ограничивает —
+    // иначе пользователь запирает собственный браузер; см. docs/WEB-ACCESS.md)
+    if !is_loop && !crate::webaccess::ip_allowed(peer.ip(), &s.web_whitelist) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": "адрес не входит в белый список веб-доступа" }))).into_response();
+    }
+    // MCP-сервер: только localhost и только при явном включении (п.3.3)
+    if path == "/api/mcp" && (!is_loop || !s.mcp_enabled) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "MCP-сервер выключен или недоступен с этого адреса" })),
+        )
+            .into_response();
+    }
+    // веб-интерфейс целиком выключен (п.4: headless «только DWM») — статику и прочий
+    // API не отдаём; /api/v1/* уже обработан выше. Исключение — /api/settings с
+    // localhost (полный доступ): аварийный выход, иначе выключение запирает само
+    // себя — в headless у администратора не остаётся способа включить веб обратно.
+    if !s.web_enabled {
+        if is_loop && (path == "/api/settings" || path == "/api/settings/export") {
+            req.extensions_mut().insert(Access::Full);
+            return next.run(req).await;
+        }
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "веб-интерфейс отключён — доступ только для DWM" })),
+        )
+            .into_response();
+    }
+    // локальный API выключен: localhost отвечает по тем же правилам, что и сеть
+    // (нужен пароль для полного доступа)
+    let full = (is_loop && s.local_api_enabled) || is_authenticated(&st, req.headers());
     // интерфейс открыт и опрашивает API — служба работает в полном темпе,
     // а не в щадящем режиме «приложение закрыто»
     if full && path.starts_with("/api/") {
@@ -247,6 +282,7 @@ fn api_routes() -> Router<SharedState> {
         .route("/disks/{id}/temps", get(api_disk_temps))
         .route("/disks/{id}/analytics", get(api_disk_analytics))
         .route("/settings", get(api_settings_get).put(api_settings_put))
+        .route("/settings/export", get(api_settings_export))
         .route("/service/status", get(api_service_status))
         .route("/service/restart", post(api_service_restart))
         .route("/junk/categories", get(api_junk_categories))
@@ -290,6 +326,8 @@ fn api_routes() -> Router<SharedState> {
         .route("/space/progress", get(api_space_progress))
         .route("/space/cancel", post(api_space_cancel))
         .route("/space/list", get(api_space_list))
+        .route("/space/exts", get(api_space_exts))
+        .route("/space/exts-dir", post(api_space_exts_dir))
         .route("/space/delete", post(api_space_delete))
         .route("/space/open", post(api_space_open))
         .route("/space/move", post(api_space_move))
@@ -313,6 +351,7 @@ fn api_routes() -> Router<SharedState> {
         .route("/access/apikey", post(api_access_apikey))
         .route("/auth/login", post(api_auth_login))
         .route("/auth/logout", post(api_auth_logout))
+        .route("/mcp", post(crate::mcp::api_mcp))
         .route("/locales", get(api_locales))
         .route("/locales/{code}", get(api_locale_dict))
         .route("/v1/overview", get(api_v1_overview))
@@ -380,7 +419,9 @@ mod tests {
 
     #[test]
     fn version_is_current() {
-        assert_eq!(VERSION, "2.7.3");
+        // VERSION — единственный источник версии; константа берётся из него через build.rs.
+        let file = std::fs::read_to_string("../VERSION").expect("файл VERSION в корне репозитория");
+        assert_eq!(VERSION, file.trim());
     }
 
     #[tokio::test]

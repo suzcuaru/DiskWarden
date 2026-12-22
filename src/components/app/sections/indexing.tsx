@@ -197,9 +197,6 @@ function FileSearch() {
     <Panel
       id="index-search-card"
       testId="index-search"
-      icon={<Search className="h-4 w-4 text-success" />}
-      title={t("Мгновенный поиск файлов")}
-      subtitle={t("Ищет по индексу, сами диски не опрашиваются")}
     >
       <div className="space-y-3">
         <div className="flex flex-wrap items-center gap-2">
@@ -235,8 +232,8 @@ function FileSearch() {
           </div>
           <CustomSelect
             id="index-search-source"
-            compact
-            className="w-56"
+            className="w-40 shrink-0"
+            triggerClassName="h-9 px-2.5 text-xs"
             ariaLabel={t("Источник для поиска")}
             value={sourceId}
             onChange={setSourceId}
@@ -375,6 +372,10 @@ function IndexSetup({ onChanged }: { onChanged?: () => Promise<void> | void }) {
   const [newAuto, setNewAuto] = useState(true);
   const [adding, setAdding] = useState(false);
   const [picking, setPicking] = useState(false);
+  // установка/обновление OCR-пака из zip-архива
+  const [packPath, setPackPath] = useState("");
+  const [packBusy, setPackBusy] = useState(false);
+  const [packPicking, setPackPicking] = useState(false);
 
   const loadSources = useCallback(async () => {
     const d = await fetchJson<IndexSourceDTO[]>("/api/index/sources");
@@ -390,6 +391,46 @@ function IndexSetup({ onChanged }: { onChanged?: () => Promise<void> | void }) {
     const d = await fetchJsonOk<OcrPackDTO>("/api/index/ocr-pack");
     if (d) setOcrPack(d);
   }, []);
+
+  /** Установка/обновление OCR-пака из zip-архива: бэкенд проверяет состав
+      (llama-server.exe, модель и mmproj GGUF, манифест PACK.json с SHA-256),
+      распаковывает в %ProgramData%\DiskWarden\ocr-pack\ и поднимает sidecar. */
+  const installPack = async () => {
+    const p = packPath.trim();
+    if (!p) {
+      toast({ title: t("Укажите путь к zip-архиву OCR-пака"), variant: "destructive" });
+      return;
+    }
+    setPackBusy(true);
+    try {
+      const res = await fetchJson<{ ok?: boolean; version?: string | null; error?: string }>("/api/index/ocr-pack/install", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ zipPath: p }),
+      });
+      if (!res?.ok) throw new Error(res?.error ?? t("Не удалось установить OCR-пак"));
+      toast({ title: res.version ? t("OCR-пак установлен, версия: {v1}", { v1: res.version }) : t("OCR-пак установлен") });
+      setPackPath("");
+      await loadOcrPack();
+    } catch (e) {
+      toast({ title: t("Ошибка установки OCR-пака"), description: e instanceof Error ? e.message : undefined, variant: "destructive" });
+    } finally {
+      setPackBusy(false);
+    }
+  };
+
+  /** нативный выбор zip-архива (в веб-режиме кнопка скрыта) */
+  const browsePack = async () => {
+    setPackPicking(true);
+    try {
+      const p = await pickFolder();
+      if (p) setPackPath(p);
+    } catch {
+      toast({ title: t("Не удалось открыть диалог выбора папки"), variant: "destructive" });
+    } finally {
+      setPackPicking(false);
+    }
+  };
 
   // первичная загрузка при открытии вкладки
   useEffect(() => {
@@ -607,17 +648,50 @@ function IndexSetup({ onChanged }: { onChanged?: () => Promise<void> | void }) {
             <Spinner className="h-3 w-3" />
             {t("Проверяем…")}
           </div>
-        ) : ocrPack.installed ? (
-          <div className="space-y-1 text-xs leading-relaxed text-muted-foreground" data-testid="index-ocr-installed">
-            <div>
-              {t("Распознавание текста на картинках и в PDF включено.")}
-              {ocrPack.version ? " " + t("Версия: {v1}", { v1: (ocrPack.version) }) : ""}
-            </div>
-            {ocrPack.path && <div className="truncate font-mono text-[11px]">{ocrPack.path}</div>}
-          </div>
         ) : (
-          <div className="text-xs leading-relaxed text-muted-foreground" data-testid="index-ocr-missing">
-            {t("OCR-пак не установлен — поиск по тексту работает, распознавание картинок/PDF появится после установки пака.")}
+          <div className="space-y-3" data-testid={ocrPack.installed ? "index-ocr-installed" : "index-ocr-missing"}>
+            {ocrPack.installed ? (
+              <div className="space-y-1 text-xs leading-relaxed text-muted-foreground">
+                <div>
+                  {t("Распознавание текста на картинках и в PDF включено.")}
+                  {ocrPack.version ? " " + t("Версия: {v1}", { v1: (ocrPack.version) }) : ""}
+                  {ocrPack.model ? " · " + t("Модель: {v1}", { v1: ocrPack.model }) : ""}
+                </div>
+                {ocrPack.path && <div className="truncate font-mono text-[11px]">{ocrPack.path}</div>}
+                {(ocrPack.missing?.length ?? 0) > 0 && (
+                  <div className="text-warning">{t("В папке пака не хватает файлов: {v1}", { v1: ocrPack.missing.join(", ") })}</div>
+                )}
+              </div>
+            ) : (
+              <div className="text-xs leading-relaxed text-muted-foreground">
+                {t("OCR-пак не установлен — поиск по тексту работает, распознавание картинок/PDF появится после установки пака.")}
+              </div>
+            )}
+
+            {/* установка/обновление из zip-архива: путь до архива указывается здесь,
+                распаковку, проверку манифеста и контрольных сумм делает бэкенд */}
+            <div className="flex flex-wrap items-center gap-2" id="index-ocr-install-row">
+              <Input
+                id="index-ocr-zip"
+                value={packPath}
+                onChange={(e) => setPackPath(e.target.value)}
+                onKeyDown={(e) => { if (e.key === "Enter" && packPath.trim()) void installPack(); }}
+                placeholder={t("Путь к zip-архиву OCR-пака")}
+                className="min-w-0 flex-1 font-mono text-xs"
+                aria-label={t("Путь к zip-архиву OCR-пака")}
+                data-testid="index-ocr-zip"
+              />
+              <Button id="index-ocr-browse" variant="outline" size="icon" disabled={packPicking || packBusy} aria-label={t("Выбрать архив")} onClick={() => void browsePack()} data-testid="index-ocr-browse">
+                {packPicking ? <Spinner className="h-4 w-4" /> : <FolderOpen className="h-4 w-4" />}
+              </Button>
+              <Button id="index-ocr-install" disabled={packBusy || !packPath.trim()} onClick={() => void installPack()} data-testid="index-ocr-install">
+                {packBusy ? <Spinner className="h-3.5 w-3.5" /> : <HardDriveDownload className="h-3.5 w-3.5" />}
+                {ocrPack.installed ? t("Обновить пак") : t("Установить")}
+              </Button>
+            </div>
+            <div className="text-[11px] leading-relaxed text-muted-foreground" id="index-ocr-hint">
+              {t("Архив должен содержать llama-server.exe, модели .gguf и манифест PACK.json (версия и SHA-256). Установка поверх обновляет пак; повреждённые файлы отбраковываются по контрольным суммам.")}
+            </div>
           </div>
         )}
       </Panel>

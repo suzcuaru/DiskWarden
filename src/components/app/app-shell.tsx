@@ -8,7 +8,7 @@ import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { Activity, Archive, Brush, Database, DatabaseZap, HardDrive, LayoutDashboard, MonitorSmartphone, ScrollText, Settings, Minus, Square, X, Lock } from "lucide-react";
 import { toast } from "@/hooks/use-toast";
 import { Button } from "@/components/ui/button";
-import { cn } from "@/lib/utils";
+import { cn, isWebMode } from "@/lib/utils";
 import { fmtBytes } from "@/lib/format";
 import { setUsageThresholds } from "@/lib/levels";
 import { fetchJson } from "@/lib/client-api";
@@ -17,6 +17,7 @@ import { UpdatePill } from "./update-pill";
 import { BarSep, ErrorState, Spinner } from "./ui-kit";
 import { NativeTips, NoContextMenu } from "../native-tip";
 import { type SectionId, OverviewSection, DiskSection, CleanupSection, RulesSection, ArchiveSection, IndexSection, LogsSection, SettingsSection } from "./sections";
+import { RuleEditorDialog } from "./sections/rules/rule-editor";
 import type { StateDTO } from "@/lib/types";
 
 const NAV: { id: SectionId; label: string; desc: string; icon: React.ReactNode }[] = lazy([
@@ -66,6 +67,8 @@ export function AppShell() {
   const [serviceIssue, setServiceIssue] = useState<string | null>(null);
   const [section, setSection] = useState<SectionId>("overview");
   const [createRuleDiskId, setCreateRuleDiskId] = useState<string | null>(null);
+  // счётчик: после сохранения правила из модалки перезагрузить блок правил на вкладке диска
+  const [rulesReload, setRulesReload] = useState(0);
   const [selectedDiskId, setSelectedDiskId] = useState<string | null>(null);
   const [cleaning, setCleaning] = useState(false);
   const mainRef = useRef<HTMLElement>(null);
@@ -98,6 +101,35 @@ export function AppShell() {
   }, []);
   const rail = !navWide || !isLg;
 
+  // двухфазная смена вкладки: короткий dw-exit на старом контенте, затем смена
+  // (shown) и dw-enter на новом; направление — по порядку пунктов навигации.
+  // При выключенных анимациях (настройка) переключаем мгновенно.
+  const [shown, setShown] = useState(section);
+  const [fade, setFade] = useState(false);
+  const [dir, setDir] = useState<"fwd" | "back">("fwd");
+  useEffect(() => {
+    if (section === shown) return;
+    const order = ["overview", "disk", "cleanup", "rules", "archive", "index", "logs", "settings"];
+    setDir(order.indexOf(section) >= order.indexOf(shown) ? "fwd" : "back");
+    if (typeof document !== "undefined" && document.documentElement.classList.contains("dw-no-anim")) {
+      setShown(section);
+      setFade(false);
+      return;
+    }
+    setFade(true);
+    const t = setTimeout(() => {
+      setShown(section);
+      setFade(false);
+    }, 100);
+    return () => clearTimeout(t);
+  }, [section, shown]);
+
+  // настройка «Анимации интерфейса»: класс на <html> гасит все переходы и анимации
+  useEffect(() => {
+    const off = state?.settings?.animationsEnabled === false;
+    document.documentElement.classList.toggle("dw-no-anim", off);
+  }, [state?.settings?.animationsEnabled]);
+
   // журнал и настройки живут в нижней группе панели
   const navButton = (item: (typeof NAV)[number]) => {
     const active = section === item.id;
@@ -121,7 +153,7 @@ export function AppShell() {
           // без items-start: span-ы растягиваются на ширину колонки, и truncate
           // обрезает описание ровно по границе кнопки; text-left — явное выравнивание
           // подписей влево (наверху по цепочке наследуется center, из-за него текст стоял по центру)
-          <span className="flex min-w-0 flex-1 flex-col text-left">
+          <span className="dw-enter flex min-w-0 flex-1 flex-col text-left">
             <span className="truncate leading-tight">{item.label}</span>
           </span>
         )}
@@ -207,11 +239,11 @@ export function AppShell() {
     mainRef.current?.scrollTo({ top: 0, behavior: "instant" as ScrollBehavior });
   }, []);
 
-  // вкладка диска → очистка с предвыбранным диском
+  // «Создать правило» с вкладки диска: модалка редактора поверх текущего раздела,
+  // без перехода на вкладку «Правила» и без отдельного окна
   const createRuleFor = useCallback((diskId: string) => {
     setCreateRuleDiskId(diskId);
-    navigate("rules");
-  }, [navigate]);
+  }, []);
   const openCleanupFor = useCallback((diskId: string) => {
     setSelectedDiskId(diskId);
     setSection("cleanup");
@@ -309,10 +341,19 @@ export function AppShell() {
             onDoubleClick={() => postWindow("maximize")}
           >
             <span id="app-logo" className="truncate text-lg font-bold tracking-tight">DiskWarden</span>
+            {/* веб-версия: справа от названия — имя ПК */}
+            {isWebMode() && (
+              <span id="app-pc-name" className="flex shrink-0 items-center gap-1.5 rounded-md border border-border/70 bg-muted/40 px-2 py-0.5 font-mono text-[11px] text-muted-foreground">
+                <MonitorSmartphone className="h-3 w-3 shrink-0" aria-hidden="true" />
+                {state?.hostName || "—"}
+              </span>
+            )}
           </div>
           <div className="flex shrink-0 items-center gap-2">
             {/* пилюлю статуса движка в шапке убрали по просьбе пользователя — статус виден в статус-баре */}
-            <div className="ml-1 hidden items-center pl-2 sm:flex" id="window-controls">
+            {/* оконные кнопки — только десктоп (окно Tauri); в веб-версии шапка без оконных элементов */}
+            {!isWebMode() && (
+              <div className="ml-1 hidden items-center pl-2 sm:flex" id="window-controls">
               <button type="button" id="btn-win-min" aria-label={t("Свернуть окно")} className="flex h-8 w-10 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground" onClick={() => postWindow("minimize")}>
                 <Minus className="h-4 w-4" />
               </button>
@@ -322,7 +363,8 @@ export function AppShell() {
               <button type="button" id="btn-win-close" aria-label={t("Закрыть окно — программа останется в трее")} className="flex h-8 w-10 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-red-500 hover:text-white" onClick={() => postWindow("close")}>
                 <X className="h-4 w-4" />
               </button>
-            </div>
+              </div>
+            )}
           </div>
         </div>
       </header>
@@ -334,7 +376,7 @@ export function AppShell() {
             не отделяются от панели. Подсказки — только в свёрнутом виде, кастомные. */}
         <aside
           className={cn(
-            "app-scroll flex shrink-0 flex-col overflow-y-auto overflow-x-hidden bg-transparent py-3 transition-[width] duration-200",
+            "app-scroll flex shrink-0 flex-col overflow-y-auto overflow-x-hidden bg-transparent py-3 transition-[width] duration-300 ease-[cubic-bezier(0.22,0.61,0.36,1)]",
             rail ? "w-16" : "w-44",
           )}
           id="app-sidebar"
@@ -367,7 +409,11 @@ export function AppShell() {
         <div className="flex min-h-0 min-w-0 flex-1 flex-col">
           <main
           ref={mainRef}
-          className="app-scroll min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden py-4 pl-3 pr-3 sm:pl-4 sm:pr-4"
+          className={cn(
+            "app-scroll min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden py-4 pr-3 sm:pr-4",
+            // в свёрнутой панели зазор до контента компактнее: иконка 40px + отступ 8px
+            rail ? "pl-1.5" : "pl-3 sm:pl-4",
+          )}
           id="app-main"
         >
           {state !== null && loadFailed && serviceIssue && (
@@ -409,12 +455,14 @@ export function AppShell() {
               </div>
             )
           ) : (
-            // Появление вкладки: короткий compositor-only фейд (opacity+transform),
-            // без animate-in из tw-animate-css — тот давал лаг первого открытия
-            // и чёрный артефакт при ресайзе панели (см. globals.css .dw-enter).
-            <div key={section} className={cn("dw-enter mx-auto max-w-[110rem]", section === "logs" && "flex h-full flex-col")}>
-              {section === "overview" && <OverviewSection state={state} onOpenDisk={openDisk} />}
-              {section === "disk" && selectedDiskId && (
+            <>
+            {/* Появление вкладки: короткий compositor-only фейд (opacity+transform),
+                без animate-in из tw-animate-css — тот давал лаг первого открытия
+                и чёрный артефакт при ресайзе панели (см. globals.css .dw-enter).
+                Смена вкладки двухфазная: короткий .dw-exit, затем контент и .dw-enter. */}
+            <div key={shown} data-dir={dir} className={cn("dw-enter mx-auto max-w-[110rem]", shown === "logs" && "flex h-full flex-col", fade && "dw-exit")}>
+              {shown === "overview" && <OverviewSection state={state} onOpenDisk={openDisk} />}
+              {shown === "disk" && selectedDiskId && (
                 <DiskSection
                   key={selectedDiskId}
                   state={state}
@@ -423,16 +471,28 @@ export function AppShell() {
                   onOpenCleanup={openCleanupFor}
                   onCreateRule={createRuleFor}
                   refresh={refresh}
+                  rulesReload={rulesReload}
                 />
               )}
-              {section === "cleanup" && <CleanupSection state={state} refresh={refresh} selectedDiskId={selectedDiskId} />}
-              {section === "rules" && <RulesSection state={state} refresh={refresh} createDiskId={createRuleDiskId} onConsumedCreate={() => setCreateRuleDiskId(null)} />}
-              {section === "archive" && <ArchiveSection state={state} refresh={refresh} />}
-              {section === "index" && <IndexSection refresh={refresh} />}
-              {section === "logs" && <LogsSection state={state} refresh={refresh} />}
+              {shown === "cleanup" && <CleanupSection state={state} refresh={refresh} selectedDiskId={selectedDiskId} />}
+              {shown === "rules" && <RulesSection state={state} refresh={refresh} />}
+              {shown === "archive" && <ArchiveSection state={state} refresh={refresh} />}
+              {shown === "index" && <IndexSection refresh={refresh} />}
+              {shown === "logs" && <LogsSection state={state} refresh={refresh} />}
               {/* в режиме просмотра настройки недоступны вовсе */}
-              {section === "settings" && (readonly ? <OverviewSection state={state} onOpenDisk={openDisk} /> : <SettingsSection state={state} refresh={refresh} />)}
+              {shown === "settings" && (readonly ? <OverviewSection state={state} onOpenDisk={openDisk} /> : <SettingsSection state={state} refresh={refresh} />)}
             </div>
+            {/* «Создать правило» с вкладки диска: модалка редактора поверх текущего раздела */}
+            <RuleEditorDialog
+              open={createRuleDiskId !== null}
+              onOpenChange={(o) => { if (!o) setCreateRuleDiskId(null); }}
+              state={state}
+              editing={null}
+              presetDiskId={createRuleDiskId}
+              refresh={refresh}
+              onSaved={() => setRulesReload((n) => n + 1)}
+            />
+            </>
           )}
         </main>
         {/* глобальный хост кастомных подсказок: нативных title в UI быть не должно */}

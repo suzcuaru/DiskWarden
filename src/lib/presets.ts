@@ -5,5 +5,8 @@
 /** Пресеты типов файлов для правил очистки (секция «Правила»). */
 export const TYPE_PRESETS = ["*", "*.zip", "*.rar", "*.7z", "*.pdf", "*.jpg", "*.png", "*.mp4", "*.log", "*.tmp"];
 
+/** Пресеты для редактора правил очистки: расширения без точки и звёздочки. */
+export const RULE_TYPE_PRESETS = ["zip", "rar", "7z", "pdf", "jpg", "png", "mp4", "log", "tmp"];
+
 /** Пресеты типов файлов для правил архивации (секция «Архив»). */
 export const ARCHIVE_TYPE_PRESETS = ["*", "*.zip", "*.rar", "*.7z", "*.pdf", "*.jpg", "*.docx"];

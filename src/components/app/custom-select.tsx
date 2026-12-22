@@ -22,6 +22,8 @@ interface CustomSelectProps {
   onChange: (value: string) => void;
   placeholder?: string;
   className?: string;
+  /** доп. классы кнопки-триггера (высота/ширина/текст) */
+  triggerClassName?: string;
   ariaLabel?: string;
   compact?: boolean;
 }
@@ -30,7 +32,7 @@ interface CustomSelectProps {
  * Полностью кастомный выпадающий список (без Radix):
  * клавиатура, aria-роли, анимация, кастомные id.
  */
-export function CustomSelect({ id, value, options, onChange, placeholder, className, ariaLabel, compact }: CustomSelectProps) {
+export function CustomSelect({ id, value, options, onChange, placeholder, className, triggerClassName, ariaLabel, compact }: CustomSelectProps) {
   const [open, setOpen] = useState(false);
   const [hi, setHi] = useState(-1);
   const [dropUp, setDropUp] = useState(false);
@@ -98,7 +100,8 @@ export function CustomSelect({ id, value, options, onChange, placeholder, classN
         aria-label={ariaLabel}
         className={cn(
           "flex w-full items-center justify-between gap-2 rounded-md border border-input bg-card px-3 py-2 text-sm shadow-sm transition-colors hover:bg-accent/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-          compact && "px-2.5 py-1.5 text-xs"
+          compact && "px-2.5 py-1.5 text-xs",
+          triggerClassName,
         )}
         onClick={toggle}
         onKeyDown={onKeyDown}

@@ -164,6 +164,19 @@ pub(crate) async fn api_archive_run(State(st): State<SharedState>, Path(id): Pat
     let body = body.map(|Json(v)| v).unwrap_or_else(|| json!({}));
     let src_override = body.get("sourcePath").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty());
     let action_override = body.get("originalAction").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty());
+    let exists: bool = conn.query_row("SELECT 1 FROM ArchiveRule WHERE id=?1", [&id], |_| Ok(true)).unwrap_or(false);
+    if !exists {
+        return not_found("Правило архивации не найдено");
+    }
+    let (rule_src, rule_dst): (String, String) = conn
+        .query_row("SELECT COALESCE(sourcePath,''), COALESCE(targetPath,'') FROM ArchiveRule WHERE id=?1", [&id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap_or_default();
+    let net = src_override.is_none()
+        && (crate::disks::is_network_path(&rule_src) || crate::disks::is_network_path(&rule_dst));
+    if net {
+        db::enqueue_client_job(&conn, "archive", &id, "вручную из панели");
+        return Json(json!({ "ok": true, "movedCount": 0, "movedBytes": 0, "durationMs": 0, "files": [], "indexesCreated": [], "queued": true })).into_response();
+    }
     match ops::archive_run_with(&conn, &id, src_override, action_override) {
         Some((count, bytes, ms, files, indexes)) => Json(json!({
             "ok": true, "movedCount": count, "movedBytes": bytes, "durationMs": ms,

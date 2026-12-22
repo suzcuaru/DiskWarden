@@ -104,19 +104,21 @@
 }
 
 .dark {
-  --background: oklch(0.172 0.005 250);
+  /* Максимально чёрная тема (по просьбе пользователя): фон у самого чёрного,
+     панели лишь на ступень выше — разница видна, но обе глубоко тёмные. */
+  --background: oklch(0.065 0.005 250);
   --foreground: oklch(0.93 0.004 250);
-  --card: oklch(0.212 0.006 250);
+  --card: oklch(0.105 0.006 250);
   --card-foreground: oklch(0.93 0.004 250);
-  --popover: oklch(0.228 0.006 250);
+  --popover: oklch(0.125 0.006 250);
   --popover-foreground: oklch(0.93 0.004 250);
   --primary: oklch(0.696 0.17 162.48);
   --primary-foreground: oklch(0.985 0 0);
-  --secondary: oklch(0.27 0.006 250);
+  --secondary: oklch(0.18 0.006 250);
   --secondary-foreground: oklch(0.93 0.004 250);
-  --muted: oklch(0.262 0.006 250);
+  --muted: oklch(0.165 0.006 250);
   --muted-foreground: oklch(0.7 0.006 250);
-  --accent: oklch(0.282 0.008 250);
+  --accent: oklch(0.19 0.008 250);
   --accent-foreground: oklch(0.95 0.004 250);
   --destructive: oklch(0.704 0.191 22.216);
   --success: oklch(0.696 0.17 162.48);
@@ -135,11 +137,11 @@
   --chart-3: oklch(0.769 0.188 70.08);
   --chart-4: oklch(0.627 0.265 303.9);
   --chart-5: oklch(0.645 0.246 16.439);
-  --sidebar: oklch(0.19 0.006 250);
+  --sidebar: oklch(0.08 0.006 250);
   --sidebar-foreground: oklch(0.93 0.004 250);
   --sidebar-primary: oklch(0.696 0.17 162.48);
   --sidebar-primary-foreground: oklch(0.985 0 0);
-  --sidebar-accent: oklch(0.27 0.008 250);
+  --sidebar-accent: oklch(0.17 0.008 250);
   --sidebar-accent-foreground: oklch(0.95 0.004 250);
   --sidebar-border: oklch(1 0 0 / 8.5%);
   --sidebar-ring: oklch(0.696 0.17 162.48);
@@ -161,6 +163,17 @@
   }
   body {
     @apply bg-background text-foreground;
+  }
+  /* Главное окно Tauri создаётся с прозрачным фоном (main.rs .transparent(true)) —
+     скруглённые углы окна рисует CSS: корень приложения #app-root получает радиус,
+     overflow: hidden не даёт содержимому вылезти за скругление. Веб и окна
+     /tray /space /cleanup атрибут не получают и остаются квадратными. */
+  html[data-dw-desktop="1"] body {
+    background: transparent;
+  }
+  html[data-dw-desktop="1"] #app-root {
+    border-radius: 20px;
+    overflow: hidden;
   }
   /* текст в интерфейсе не выделяется мышью — это приложение, а не документ;
      ввод и подсказку по обрезанному тексту не трогаем */
@@ -233,7 +246,27 @@
 @keyframes dw-section-in {
   from {
     opacity: 0;
-    transform: translateY(3px);
+    transform: translate3d(0, 8px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+@keyframes dw-section-in-fwd {
+  from {
+    opacity: 0;
+    transform: translate3d(14px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+@keyframes dw-section-in-back {
+  from {
+    opacity: 0;
+    transform: translate3d(-14px, 0, 0);
   }
   to {
     opacity: 1;
@@ -241,11 +274,177 @@
   }
 }
 .dw-enter {
-  animation: dw-section-in 90ms ease-out both;
+  animation: dw-section-in 160ms cubic-bezier(0.22, 0.61, 0.36, 1) both;
+}
+.dw-enter[data-dir="fwd"] {
+  animation-name: dw-section-in-fwd;
+}
+.dw-enter[data-dir="back"] {
+  animation-name: dw-section-in-back;
+}
+/* Исчезание перед сменой содержимого (вкладки, панель трея): симметрично dw-enter,
+   тот же compositor-only стиль — без layout-эффектов и без «волны». */
+@keyframes dw-section-out {
+  from {
+    opacity: 1;
+    transform: none;
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(0, -5px, 0);
+  }
+}
+@keyframes dw-section-out-fwd {
+  from {
+    opacity: 1;
+    transform: none;
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(-8px, 0, 0);
+  }
+}
+@keyframes dw-section-out-back {
+  from {
+    opacity: 1;
+    transform: none;
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(8px, 0, 0);
+  }
+}
+.dw-exit {
+  animation: dw-section-out 100ms ease-in both;
+}
+.dw-exit[data-dir="fwd"] {
+  animation-name: dw-section-out-fwd;
+}
+.dw-exit[data-dir="back"] {
+  animation-name: dw-section-out-back;
+}
+
+/* Модальные окна: мягкое появление/закрытие оверлея и поверхности (только opacity/transform). */
+@keyframes dw-overlay-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+@keyframes dw-overlay-out {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+.dw-overlay-anim[data-state="open"] {
+  animation: dw-overlay-in 180ms ease-out both;
+}
+.dw-overlay-anim[data-state="closed"] {
+  animation: dw-overlay-out 130ms ease-in both;
+}
+@keyframes dw-dialog-in {
+  from {
+    opacity: 0;
+    transform: scale(0.96) translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+@keyframes dw-dialog-out {
+  from {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+  to {
+    opacity: 0;
+    transform: scale(0.97) translateY(2px);
+  }
+}
+.dw-dialog-anim[data-state="open"] {
+  animation: dw-dialog-in 210ms cubic-bezier(0.22, 0.61, 0.36, 1) both;
+}
+.dw-dialog-anim[data-state="closed"] {
+  animation: dw-dialog-out 140ms ease-in both;
+}
+
+/* Переход «график ↔ карта» в истории: короткое всплытие нового вида. */
+@keyframes dw-swap-in {
+  from {
+    opacity: 0;
+    transform: scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+.dw-history-swap {
+  animation: dw-swap-in 200ms cubic-bezier(0.22, 0.61, 0.36, 1) both;
+}
+
+/* Анимации выключены пользователем (настройка «Анимации интерфейса»):
+   гасим все переходы и анимации — экономия ресурсов и мгновенный отклик. */
+html.dw-no-anim *,
+html.dw-no-anim *::before,
+html.dw-no-anim *::after {
+  animation: none !important;
+  transition: none !important;
+  scroll-behavior: auto !important;
 }
 @media (prefers-reduced-motion: reduce) {
-  .dw-enter {
+  .dw-enter,
+  .dw-exit,
+  .dw-overlay-anim,
+  .dw-dialog-anim,
+  .dw-history-swap {
     animation: none;
+  }
+}
+
+/* «Анализ места»: бегущая полоса поверх карточки прогресса скана и плавное
+   появление строк дерева при раскрытии. Только opacity/transform (compositor). */
+@keyframes dw-sweep {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(400%);
+  }
+}
+.dw-scan-shimmer::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: linear-gradient(90deg, transparent, oklch(1 0 0 / 0.07), transparent);
+  animation: dw-sweep 1.6s linear infinite;
+}
+#space-tree tbody tr {
+  transition: opacity 120ms ease;
+}
+#space-tree tbody tr {
+  @starting-style {
+    opacity: 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .dw-scan-shimmer::after {
+    animation: none;
+  }
+  #space-tree tbody tr {
+    transition: none;
+  }
+  #space-tree tbody tr {
+    @starting-style {
+      opacity: 1;
+    }
   }
 }
 

@@ -18,6 +18,8 @@ mod smart_core_stub {
         pub attrs: Vec<SmartDTO>,
         pub drive_life: Option<DriveLifeDTO>,
         pub source: String,
+        pub virtual_disk: bool,
+        pub unavailable_reason: Option<String>,
     }
 
     pub fn smart_for(_id: &str) -> DiskSmart {
@@ -29,6 +31,8 @@ mod smart_core_stub {
             attrs: Vec::new(),
             drive_life: None,
             source: "unavailable".into(),
+            virtual_disk: false,
+            unavailable_reason: Some("unsupported_os".into()),
         }
     }
 }

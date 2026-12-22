@@ -248,11 +248,12 @@ fn system_uses_light_theme() -> bool {
 }
 
 /// Перекрасить подложку окон под тему, которую реально показал интерфейс.
-/// Панель трея прозрачная по замыслу — её не трогаем.
+/// Панель трея прозрачная по замыслу; главное окно «main» тоже не трогаем —
+/// оно создано с .transparent(true), скруглённые углы рисует CSS (#app-root).
 pub fn set_windows_background(dark: bool) {
     let Some(app) = crate::client_routes::app_handle() else { return };
     let color = background_color(dark);
-    for label in ["main", "space", "cleanup"] {
+    for label in ["space", "cleanup"] {
         if let Some(w) = app.get_webview_window(label) {
             let _ = w.set_background_color(Some(color));
         }

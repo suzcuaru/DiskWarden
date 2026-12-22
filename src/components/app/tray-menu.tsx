@@ -5,7 +5,7 @@ import { t } from "@/lib/i18n";
 import { useEffect, useRef, useState } from "react";
 import { ChevronsLeft, ChevronsRight, Clock, MoreHorizontal, Power, Sparkles } from "lucide-react";
 import { Spinner } from "./ui-kit";
-import { cn } from "@/lib/utils";
+import { cn, isWebMode } from "@/lib/utils";
 import type { SettingsDTO } from "@/lib/types";
 
 interface TrayMenuProps {
@@ -58,7 +58,7 @@ export function TrayMenu({ compact, settings, onQuickClean, onTogglePause, clean
   const candidates: { item: TrayItem; enabled: boolean }[] = [
     { enabled: settings.trayItemQuick, item: { id: "tray-quick", icon: cleaning ? <Spinner className="h-4 w-4" /> : <Sparkles className="h-4 w-4" />, label: cleaning ? t("Очистка…") : t("Быстрая очистка"), hint: t("корзина, temp, кэш"), action: () => onQuickClean() } },
     { enabled: settings.trayItemPause, item: { id: "tray-pause", icon: <Clock className="h-4 w-4" />, label: settings.rulesPaused ? t("Возобновить правила") : t("Пауза правил"), hint: settings.rulesPaused ? t("правила остановлены") : t("правила активны"), action: () => onTogglePause() } },
-    { enabled: settings.trayItemExit, item: { id: "tray-exit", icon: <Power className="h-4 w-4" />, label: t("Свернуть в трей"), hint: t("движок продолжит работу"), action: onCollapse } },
+    { enabled: settings.trayItemExit && !isWebMode(), item: { id: "tray-exit", icon: <Power className="h-4 w-4" />, label: t("Свернуть в трей"), hint: t("движок продолжит работу"), action: onCollapse } },
   ];
   const items = candidates.filter((c) => c.enabled).map((c) => c.item);
 

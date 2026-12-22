@@ -42,6 +42,9 @@ pub(crate) fn disk_dto(_conn: &rusqlite::Connection, d: &RealDisk, sparkline: Ve
         freeBytes: d.free_bytes.max(0),
         usagePercent: if d.total_bytes > 0 { used as f64 * 100.0 / d.total_bytes as f64 } else { 0.0 },
         smartSupported: d.smart_supported,
+        smartSource: if d.smart_source.is_empty() { "unavailable".into() } else { d.smart_source.clone() },
+        smartUnavailableReason: d.smart_unavailable_reason.clone(),
+        virtualDisk: d.virtual_disk,
         health: d.health.clone(),
         healthCause: d.health_cause.clone(),
         isSystem: d.is_system,
@@ -50,7 +53,87 @@ pub(crate) fn disk_dto(_conn: &rusqlite::Connection, d: &RealDisk, sparkline: Ve
         scanSlow: net,
         sparkline,
         driveLife: d.drive_life.clone(),
+        connected: true,
+        lastSeenAt: None,
     }
+}
+
+/// Запомнить подключённые диски (флешки, сетевые, локальные) в таблице RememberedDisk.
+pub(crate) fn remember_disks(conn: &rusqlite::Connection, disks: &[RealDisk], now: i64) {
+    for d in disks {
+        let used = (d.total_bytes - d.free_bytes).max(0);
+        let pct = if d.total_bytes > 0 { used as f64 * 100.0 / d.total_bytes as f64 } else { 0.0 };
+        let life_json = d.drive_life.as_ref().and_then(|v| serde_json::to_string(v).ok());
+        let _ = conn.execute(
+            "INSERT INTO RememberedDisk(diskId,code,name,target,kind,protocol,driveType,model,serialNumber,fileSystem,totalBytes,usedBytes,freeBytes,usagePercent,smartSupported,health,healthCause,isSystem,temperatureC,latencyMs,driveLife,firstSeenAt,lastSeenAt)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?22)
+             ON CONFLICT(diskId) DO UPDATE SET code=excluded.code,name=excluded.name,target=excluded.target,kind=excluded.kind,protocol=excluded.protocol,driveType=excluded.driveType,model=excluded.model,serialNumber=excluded.serialNumber,fileSystem=excluded.fileSystem,totalBytes=excluded.totalBytes,usedBytes=excluded.usedBytes,freeBytes=excluded.freeBytes,usagePercent=excluded.usagePercent,smartSupported=excluded.smartSupported,health=excluded.health,healthCause=excluded.healthCause,isSystem=excluded.isSystem,temperatureC=excluded.temperatureC,latencyMs=excluded.latencyMs,driveLife=excluded.driveLife,lastSeenAt=excluded.lastSeenAt",
+            params![
+                d.id, d.code, d.name, d.target, d.kind, d.protocol, d.drive_type, d.model, d.serial, d.file_system,
+                d.total_bytes, used, d.free_bytes.max(0), pct, d.smart_supported as i64, d.health, d.health_cause,
+                d.is_system as i64, d.temperature_c, d.latency_ms, life_json, now
+            ],
+        );
+    }
+}
+
+/// Запомненные, сейчас отсутствующие диски (connected=false).
+pub(crate) fn remembered_disks(conn: &rusqlite::Connection, present: &[String]) -> Vec<DiskDTO> {
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT diskId,code,name,target,kind,protocol,driveType,model,serialNumber,fileSystem,totalBytes,usedBytes,freeBytes,usagePercent,smartSupported,health,healthCause,isSystem,temperatureC,latencyMs,driveLife,lastSeenAt FROM RememberedDisk ORDER BY lastSeenAt DESC",
+    ) else { return Vec::new() };
+    let rows = stmt
+        .query_map([], |r| {
+            let life_json: Option<String> = r.get(20)?;
+            let drive_life = life_json.and_then(|j| serde_json::from_str::<DriveLifeDTO>(&j).ok());
+            Ok(DiskDTO {
+                id: r.get(0)?,
+                code: r.get(1)?,
+                name: r.get(2)?,
+                target: r.get(3)?,
+                kind: r.get(4)?,
+                protocol: r.get(5)?,
+                driveType: r.get(6)?,
+                model: r.get(7)?,
+                serialNumber: r.get(8)?,
+                fileSystem: r.get(9)?,
+                totalBytes: r.get(10)?,
+                usedBytes: r.get(11)?,
+                freeBytes: r.get(12)?,
+                usagePercent: r.get(13)?,
+                smartSupported: r.get::<_, i64>(14)? != 0,
+                smartSource: "unavailable".into(),
+                smartUnavailableReason: Some("remembered".into()),
+                virtualDisk: false,
+                health: r.get(15)?,
+                healthCause: r.get(16)?,
+                isSystem: r.get::<_, i64>(17)? != 0,
+                temperatureC: r.get(18)?,
+                latencyMs: r.get(19)?,
+                scanSlow: false,
+                sparkline: Vec::new(),
+                driveLife: drive_life,
+                connected: false,
+                lastSeenAt: Some(r.get(21)?),
+            })
+        })
+        .ok();
+    let mut out = Vec::new();
+    if let Some(rows) = rows {
+        for d in rows.flatten() {
+            if !present.contains(&d.id) {
+                let mut d = d;
+                d.sparkline = sparkline_for(conn, &d.id);
+                out.push(d);
+            }
+        }
+    }
+    out
+}
+
+/// Один запомненный диск по id или коду.
+pub(crate) fn remembered_disk(conn: &rusqlite::Connection, id: &str) -> Option<DiskDTO> {
+    remembered_disks(conn, &[]).into_iter().find(|d| d.id == id || d.code == id)
 }
 
 /// Буква тома из target ("C:\"): "C"
@@ -172,6 +255,9 @@ pub(crate) fn api_disk_brief(d: &RealDisk) -> Value {
         "temperatureC": d.temperature_c,
         "health": d.health,
         "smartSupported": d.smart_supported,
+        "smartSource": if d.smart_source.is_empty() { "unavailable" } else { d.smart_source.as_str() },
+        "smartUnavailableReason": d.smart_unavailable_reason,
+        "virtualDisk": d.virtual_disk,
         "lifeLeftPercent": life.and_then(|l| l.lifeLeftPercent),
         "powerOnHours": life.and_then(|l| l.powerOnHours),
         "powerCycles": life.and_then(|l| l.powerCycles),
@@ -232,10 +318,15 @@ pub(crate) fn rule_dto(disks: &[RealDisk], row: &rusqlite::Row) -> rusqlite::Res
         diskIds: serde_json::from_str(&row.get::<_, Option<String>>(17)?.unwrap_or_else(|| "[]".into())).unwrap_or_default(),
         junkCategories: serde_json::from_str(&row.get::<_, Option<String>>(18)?.unwrap_or_else(|| "[]".into())).unwrap_or_default(),
         archiveRuleId: row.get(21)?,
+        archiveEnabled: row.get::<_, Option<bool>>(22)?.unwrap_or(false),
+        archivePath: row.get::<_, Option<String>>(23)?.unwrap_or_default(),
+        archiveFormat: row.get::<_, Option<String>>(24)?.unwrap_or_else(|| "zip".into()),
+        archiveLevel: row.get::<_, Option<i64>>(25)?.unwrap_or(6),
+        archiveKeep: row.get::<_, Option<i64>>(26)?.unwrap_or(5),
     })
 }
 
-pub(crate) const RULE_COLS: &str = "id,name,diskId,path,fileTypes,olderThanDays,triggerType,intervalHours,usagePercent,freeSpaceMb,includeSubfolders,deleteEmptyFolders,enabled,lastRunAt,lastRunResult,createdAt,kind,diskIds,junkCategories,scheduleDays,scheduleTime,archiveRuleId";
+pub(crate) const RULE_COLS: &str = "id,name,diskId,path,fileTypes,olderThanDays,triggerType,intervalHours,usagePercent,freeSpaceMb,includeSubfolders,deleteEmptyFolders,enabled,lastRunAt,lastRunResult,createdAt,kind,diskIds,junkCategories,scheduleDays,scheduleTime,archiveRuleId,archiveEnabled,archivePath,archiveFormat,archiveLevel,archiveKeep";
 
 /// Список из тела запроса: массив строк (или пусто).
 pub(crate) fn json_list(body: &Value, key: &str) -> String {

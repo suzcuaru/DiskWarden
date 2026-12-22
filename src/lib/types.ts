@@ -45,6 +45,12 @@ export interface DiskDTO {
   freeBytes: number;
   usagePercent: number;
   smartSupported: boolean;
+  /** Источник SMART: ata | wmi | nvme | temperature | unavailable */
+  smartSource?: string;
+  /** Причина недоступности SMART: virtual_disk | removable | driver | no_data | network | mtp | unsupported_os */
+  smartUnavailableReason?: string | null;
+  /** Виртуальный диск: гипервизор обычно не передаёт SMART */
+  virtualDisk?: boolean;
   health: Health;
   /** Показатель, из-за которого статус «Внимание/Критично»: имя SMART-атрибута, «Температура», «Занятость». */
   healthCause?: string | null;
@@ -55,6 +61,10 @@ export interface DiskDTO {
   sparkline: HistoryPoint[];
   /** ресурс носителя: SSD/HDD — данные, сеть — null */
   driveLife: DriveLifeDTO | null;
+  /** диск подключён сейчас (false — запомненный, сейчас отсутствует) */
+  connected?: boolean;
+  /** время последнего подключения запомненного диска (мс) */
+  lastSeenAt?: number | null;
 }
 
 export interface SmartDTO {
@@ -96,6 +106,8 @@ export interface SettingsDTO {
   autostart: boolean;
   startMinimized: boolean;
   confirmCleanup: boolean;
+  /** плавные анимации интерфейса (выключение экономит ресурсы) */
+  animationsEnabled: boolean;
   rulesPaused: boolean;
   logRetentionDays: number;
   historyIntervalMin: number;
@@ -143,9 +155,17 @@ export interface SettingsDTO {
   webPortActual: number;
   webPasswordSet: boolean;
   lanUrls: string[];
+  /** веб-интерфейс включён; выключен — только приватный API для DWM (headless) */
+  webEnabled: boolean;
   apiEnabled: boolean;
   /** пустой, если нет полного доступа */
   apiKey: string;
+  /** локальный API: доступ с этого ПК (localhost) без пароля; выключено — localhost как сеть */
+  localApiEnabled: boolean;
+  /** белый список IP для веб-доступа; пустой = доступ с любого адреса (из сети всё равно нужен пароль) */
+  webWhitelist: string[];
+  /** MCP-сервер для ИИ-агентов (POST /api/mcp, только localhost) */
+  mcpEnabled: boolean;
   /** адрес сервера DWM (IP или host[:port]) */
   dwmServer: string;
   dwmPort: number;
@@ -207,6 +227,8 @@ export interface EngineStats {
 
 export interface StateDTO {
   version: string;
+  /** имя ПК (для шапки веб-версии) */
+  hostName?: string;
   disks: DiskDTO[];
   settings: SettingsDTO;
   stats: EngineStats;
@@ -238,8 +260,14 @@ export interface CleanupRuleDTO {
   /** ["*"] — все локальные диски */
   diskIds: string[];
   junkCategories: string[];
-  /** архив-правило, выполняемое перед очисткой */
+  /** архив-правило, выполняемое перед очисткой (legacy) */
   archiveRuleId?: string | null;
+  /** встроенная архивация удаляемых файлов */
+  archiveEnabled?: boolean;
+  archivePath?: string;
+  archiveFormat?: string;
+  archiveLevel?: number;
+  archiveKeep?: number;
   /** дни недели 0=Пн..6=Вс (пусто — каждый день) */
   scheduleDays: number[];
   /** «ЧЧ:ММ» — раз в день в это время; null — интервальный режим */
@@ -442,6 +470,8 @@ export interface IndexFullSearchDTO {
 export interface OcrPackDTO {
   installed: boolean;
   version: string | null;
+  /** название активной модели из манифеста пака v2 (PACK.json → activeModel) */
+  model?: string | null;
   path: string | null;
   missing: string[];
 }

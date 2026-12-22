@@ -36,6 +36,7 @@ pub mod ipc;
 #[cfg(windows)]
 mod legacy_tray;
 mod maintenance;
+mod mcp;
 /// Размер файлов базы (data.db + WAL) — для обслуживания и настроек.
 pub fn db_size_bytes() -> i64 {
     routes::db_size_bytes()
@@ -135,8 +136,10 @@ fn install_panic_logger() {
 /// он не работает с базей напрямую, всё делает служба.
 pub fn init_core() {
     let conn = db::open();
-    // одноразовые настройки из установщика службы (install-settings.ini)
+    // одноразовые настройки из установщика службы (install-settings.ini),
+    // затем JSON-конфигурация (install-config.json) — она приоритетнее
     dwm::apply_install_settings(&conn);
+    dwm::apply_install_config(&conn);
     if db::get_setting(&conn, "engineStartedAt").is_none() {
         db::set_setting(&conn, "engineStartedAt", &db::now_ms().to_string());
         db::log_event(&conn, "system", "info", "DiskWarden 2.0 (Rust) запущен — диски определяются с системы", None);
@@ -355,11 +358,12 @@ fn main_gui() {
                 .min_inner_size(960.0, 640.0)
                 .resizable(true)
                 .center()
-                // подложка — фон темы: иначе при изменении размера окна открытый край белеет
-                .background_color(client_shell::background_color(client_shell::theme_is_dark()))
+                // прозрачный фон окна — скруглённые углы рисует CSS (#app-root, globals.css);
+                // при изменении размера открытый край не белеет: радиус виден сразу
+                .transparent(true)
                 .visible(false)
                 .on_page_load(move |w, _| {
-                    if !EXITING.load(Ordering::SeqCst) && !start_minimized {
+                    if !EXITING.load(Ordering::SeqCst) && (!start_minimized || crate::tray::take_pending_show()) {
                         let _ = w.show();
                         let _ = w.set_focus();
                     }

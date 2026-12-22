@@ -125,7 +125,35 @@ fn generate_languages() {
     }
 }
 
+/// Единый источник версии — файл VERSION в корне репозитория.
+/// Превращает её в переменную окружения DW_VERSION (в коде: env!("DW_VERSION")).
+/// Падает, если файла нет/версия не «X.Y.Z» или она расходится с Cargo.toml —
+/// значит, забыли `node scripts/sync-version.cjs` после правки VERSION.
+fn apply_version() {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../VERSION");
+    println!("cargo:rerun-if-changed={}", file.display());
+    let v = std::fs::read_to_string(&file).unwrap_or_else(|e| {
+        panic!(
+            "Нет файла версии {}: {e}\nСоздайте файл с номером (например «2.8.0») и запустите `node scripts/sync-version.cjs`.",
+            file.display()
+        )
+    });
+    let v = v.trim();
+    let ok = !v.is_empty()
+        && v.split('.').count() == 3
+        && v.chars().all(|c| c.is_ascii_digit() || c == '.');
+    if !ok {
+        panic!("VERSION должен содержать «X.Y.Z», сейчас: «{v}»");
+    }
+    let cargo = std::env::var("CARGO_PKG_VERSION").unwrap_or_default();
+    if cargo != v {
+        panic!("VERSION ({v}) расходится с версией в Cargo.toml ({cargo}) — запустите `node scripts/sync-version.cjs`");
+    }
+    println!("cargo:rustc-env=DW_VERSION={v}");
+}
+
 fn main() {
+    apply_version();
     generate_languages();
 
     // Сборка БЕЗ фичи «gui» (headless, Linux): tauri-build нельзя — он требует
@@ -150,7 +178,11 @@ fn main() {
         let _ = std::fs::create_dir_all(out_dir);
         let _ = std::fs::write(out_dir.join("index.html"), "<!doctype html><title>DiskWarden</title>");
     }
-    let manifest = format!(include_str!("app-manifest.xml"), level = "asInvoker");
+    // В релизе клиент запускается от имени администратора (UAC при старте,
+    // единый уровень целостности для single-instance); отладочная сборка
+    // остаётся asInvoker, чтобы работал DW_NO_ADMIN без прав администратора.
+    let level = if std::env::var("PROFILE").as_deref() == Ok("release") { "requireAdministrator" } else { "asInvoker" };
+    let manifest = format!(include_str!("app-manifest.xml"), level = level);
     let attrs = tauri_build::Attributes::new()
         .windows_attributes(tauri_build::WindowsAttributes::new().app_manifest(manifest));
     tauri_build::try_build(attrs).expect("build error");

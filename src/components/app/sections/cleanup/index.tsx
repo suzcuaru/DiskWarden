@@ -6,7 +6,7 @@
 import { t, plural, numberLocale } from "@/lib/i18n";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { ChevronDown, Copy, EyeOff, HardDriveDownload, Network, RotateCcw, Search, SlidersHorizontal, Sparkles, Trash2 } from "lucide-react";
+import { ChevronDown, Copy, EyeOff, Network, RotateCcw, Search, SlidersHorizontal, Sparkles, Trash2 } from "lucide-react";
 import { toast } from "@/hooks/use-toast";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -15,7 +15,7 @@ import { Switch } from "@/components/ui/switch";
 import { cn } from "@/lib/utils";
 import { fmtBytes, fmtDateTime } from "@/lib/format";
 import { fetchJson, fetchJsonOk } from "@/lib/client-api";
-import { Badge, ConfirmOverlay, Dialog, ErrorState, PageHeader, ProgressBar, Spinner, SwitchRow } from "../../ui-kit";
+import { Badge, ConfirmOverlay, Dialog, DiskIcon, ErrorState, PageHeader, ProgressBar, Spinner, SwitchRow } from "../../ui-kit";
 import { CleanRing } from "./clean-ring";
 import type { CleanupCatResult, DiskJunkDTO, DupScanResponse, JunkFileDTO, JunkScanResponse, Phase, ScanResponse } from "./types";
 import type { JunkCategoryResult } from "@/lib/types";
@@ -439,20 +439,26 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
           <>
             <Button
               id="btn-junk-scan-system"
+              variant="bare"
+              size="sm"
+              className="gap-1.5"
               onClick={() => void proceedSystem()}
               disabled={scanning}
-              title={t("Системный мусор: временные файлы, кэши, старые загрузки и корзина — один на весь компьютер, диски не участвуют")}
+              aria-label={t("Системный мусор: временные файлы, кэши, старые загрузки и корзина — один на весь компьютер, диски не участвуют")}
             >
-              {scanning ? <Spinner className="h-3 w-3" /> : <Sparkles className="h-3 w-3" />}
+              {scanning ? <Spinner className="h-3.5 w-3.5" /> : <Sparkles className="h-3.5 w-3.5" />}
               {t("Системный мусор")}
             </Button>
             <Button
               id="btn-junk-scan"
+              variant="bare"
+              size="sm"
+              className="gap-1.5"
               onClick={() => void proceedDisks()}
               disabled={scanning || disks.length === 0}
-              title={t("Умный поиск мусора на выбранных дисках: крупные файлы, старые файлы и известный мусор. Игры, система и Program Files не трогаются. Дубликаты — отдельной опцией ниже.")}
+              aria-label={t("Умный поиск мусора на выбранных дисках: крупные файлы, старые файлы и известный мусор. Игры, система и Program Files не трогаются. Дубликаты — отдельной опцией ниже.")}
             >
-              {scanning ? <Spinner className="h-3 w-3" /> : <Search className="h-3 w-3" />}
+              {scanning ? <Spinner className="h-3.5 w-3.5" /> : <Search className="h-3.5 w-3.5" />}
               {scanning ? t("Проверяем…") : t("Проверить диски")}
             </Button>
           </>
@@ -557,7 +563,7 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
                     aria-label={d.name}
                     className="shrink-0"
                   />
-                  {isNet ? <Network className="h-4 w-4 shrink-0 text-teal-500" /> : <HardDriveDownload className="h-4 w-4 shrink-0 text-success" />}
+                  <DiskIcon kind={d.kind} driveType={d.driveType} className="h-4 w-4 shrink-0" />
                   <span className="font-mono text-xs font-semibold">{d.code.toUpperCase()}</span>
                   <span className="min-w-0 flex-1 truncate text-sm">{d.name}</span>
                   <span className="hidden shrink-0 text-[11px] text-muted-foreground tabular-nums sm:inline">{fmtBytes(d.freeBytes, 0)} {t("свободно из")} {fmtBytes(d.totalBytes, 0)}</span>

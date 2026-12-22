@@ -18,7 +18,9 @@ interface DataTableProps {
  *  на <thead> и `backdrop-filter` заставляют WebView2 перерисовывать шапку в каждом кадре
  *  скролла — она дёргается и подтормаживает. Класс вешается на <table>. */
 export const STICKY_HEAD_CLASS =
-  "[&_thead_th]:sticky [&_thead_th]:top-0 [&_thead_th]:z-10 [&_thead_th]:transform-gpu [&_thead_th]:bg-muted [&_thead_th]:shadow-[0_1px_0_0_var(--border)]";
+  // фон шапки = цвет карточки (bg-card): в максимально чёрной теме bg-muted читался
+  // как светлая полоса над таблицей («просвечивание» на скролле)
+  "[&_thead_th]:sticky [&_thead_th]:top-0 [&_thead_th]:z-10 [&_thead_th]:transform-gpu [&_thead_th]:bg-card [&_thead_th]:shadow-[0_1px_0_0_var(--border)]";
 
 /**
  * Единая таблица с липкой шапкой и скролл-контейнером (docs/DESIGN.md §6).

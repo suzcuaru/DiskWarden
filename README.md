@@ -2,7 +2,7 @@
 
 **DiskWarden** — менеджер дисков для Windows: реальные тома и физические диски, SMART-мониторинг, очистка, поиск дубликатов, индексация файлов. Встроенный веб-сервер даёт доступ к интерфейсу из браузера (в том числе из локальной сети, с паролем), есть REST API для интеграций.
 
-Версия: **2.7.3** (dev; релизные артефакты в `dst/` не публикуются — Setup и Portable собираются `build-release.bat` и подписываются Authenticode).
+Версия: **2.8.3** (dev; релизные артефакты в `dst/` не публикуются — Setup и Portable собираются `build-release.bat` и подписываются Authenticode).
 
 ## Возможности
 
@@ -42,7 +42,7 @@ build-release.bat
 - `DW_NO_ADMIN=1` — манифест asInvoker для отладки без повышения.
 - `cargo run --bin smart_probe` — сырой дамп SMART; `dump-smart.py` — через API диска на порту 8811.
 - `DW_SMART_DEBUG=1` — лог `[smart]` в stderr.
-- Версия обновляется в 6 местах: `Cargo.toml`, `tauri.conf.json`, `build-release.bat` (`set VERSION`, cp866), `app-shell.tsx`, `tray-menu.tsx`, `routes.rs`.
+- Версия задаётся в одном файле — `VERSION` (корень репозитория); `node scripts/sync-version.cjs` разносит её в `Cargo.toml`, `tauri.conf.json`, `README.md` и `Cargo.lock`, код берёт её через `build.rs` (`DW_VERSION`), установщик — напрямую из `VERSION`.
 
 ## Документация
 

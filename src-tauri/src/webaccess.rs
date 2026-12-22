@@ -87,6 +87,143 @@ pub fn new_api_key() -> String {
     random_hex(24)
 }
 
+// ───────────────────────── белый список IP веб-доступа ─────────────────────────
+// Элементы: одиночный адрес ("192.168.1.5", "::1") или CIDR ("10.0.0.0/24", "fd00::/8").
+// Пустой список — доступ не ограничен (пароль по-прежнему обязателен из сети);
+// правило применяется только к адресам ИЗ сети: 127.0.0.1 блокировать нельзя,
+// иначе пользователь запирает сам себя (см. docs/WEB-ACCESS.md).
+
+/// Разобрать элемент белого списка в (адрес, длина префикса: None = одиночный адрес).
+pub fn parse_whitelist_entry(entry: &str) -> Option<(std::net::IpAddr, Option<u8>)> {
+    let entry = entry.trim();
+    if entry.is_empty() {
+        return None;
+    }
+    let (ip_part, prefix) = match entry.split_once('/') {
+        Some((ip, p)) => {
+            let bits: u8 = p.trim().parse().ok()?;
+            (ip, Some(bits))
+        }
+        None => (entry, None),
+    };
+    let ip: std::net::IpAddr = ip_part.trim().parse().ok()?;
+    let max = match ip {
+        std::net::IpAddr::V4(_) => 32u8,
+        std::net::IpAddr::V6(_) => 128,
+    };
+    match prefix {
+        None => Some((ip, None)),
+        Some(bits) if bits <= max => {
+            // биты хоста должны быть нулевыми: "10.0.0.5/8" — ошибка конфига,
+            // а не молча-работающая запись (см. mask/prefix_ok ниже)
+            let mask = host_mask(ip, bits);
+            if (to_bits(ip) & !mask) != 0 {
+                None
+            } else {
+                Some((ip, Some(bits)))
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Адрес как u128 (V4 — через u32).
+fn to_bits(ip: std::net::IpAddr) -> u128 {
+    match ip {
+        std::net::IpAddr::V4(v4) => u128::from(u32::from(v4)),
+        std::net::IpAddr::V6(v6) => u128::from(v6),
+    }
+}
+
+/// Сетевая маска префикса: единицы слева, `bits` — длина префикса.
+fn host_mask(ip: std::net::IpAddr, bits: u8) -> u128 {
+    let width: u32 = match ip {
+        std::net::IpAddr::V4(_) => 32,
+        std::net::IpAddr::V6(_) => 128,
+    };
+    if bits == 0 {
+        return 0;
+    }
+    let shift = width - u32::from(bits);
+    let ones = if shift >= 128 { 0 } else { u128::MAX << shift };
+    match ip {
+        std::net::IpAddr::V4(_) => ones & 0xFFFF_FFFF,
+        std::net::IpAddr::V6(_) => ones,
+    }
+}
+
+pub fn valid_whitelist_entry(entry: &str) -> bool {
+    parse_whitelist_entry(entry).is_some()
+}
+
+/// Проверить адрес по белому списку. Пустой список — разрешено всем.
+fn prefix_ok(ip: &std::net::IpAddr, base: &std::net::IpAddr, prefix: u8) -> bool {
+    let (ip_bits, base_bits, max) = match (ip, base) {
+        (std::net::IpAddr::V4(a), std::net::IpAddr::V4(b)) => (u128::from(a.to_bits()), u128::from(b.to_bits()), 32u32),
+        (std::net::IpAddr::V6(a), std::net::IpAddr::V6(b)) => (a.to_bits(), b.to_bits(), 128u32),
+        // разные семейства адресов — не совпадают
+        _ => return false,
+    };
+    let bits = u128::from(prefix.min(max as u8));
+    if bits == 0 {
+        return true;
+    }
+    let shift = u128::from(max) - bits;
+    (ip_bits >> shift) == (base_bits >> shift)
+}
+
+pub fn ip_allowed(ip: std::net::IpAddr, list: &[String]) -> bool {
+    if list.is_empty() {
+        return true;
+    }
+    list.iter().any(|e| match parse_whitelist_entry(e) {
+        Some((base, None)) => base == ip,
+        Some((base, Some(prefix))) => prefix_ok(&ip, &base, prefix),
+        None => false,
+    })
+}
+
+#[cfg(test)]
+mod whitelist_tests {
+    use super::*;
+    use std::net::IpAddr;
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn parse_entries() {
+        assert_eq!(parse_whitelist_entry("192.168.1.10"), Some((ip("192.168.1.10"), None)));
+        assert_eq!(parse_whitelist_entry("10.0.0.0/8"), Some((ip("10.0.0.0"), Some(8))));
+        assert_eq!(parse_whitelist_entry("::1"), Some((ip("::1"), None)));
+        assert_eq!(parse_whitelist_entry("fd00::/8"), Some((ip("fd00::"), Some(8))));
+        // мусор и недопустимые префиксы — None
+        assert_eq!(parse_whitelist_entry("не-адрес"), None);
+        assert_eq!(parse_whitelist_entry("10.0.0.0/33"), None);
+        assert_eq!(parse_whitelist_entry("10.0.0.5/8"), None); // биты хоста не обнулены
+        assert_eq!(parse_whitelist_entry("fd00::/129"), None);
+    }
+
+    #[test]
+    fn allowed_semantics() {
+        // пустой список = доступ с любого адреса (задокументированное поведение)
+        assert!(ip_allowed(ip("203.0.113.9"), &[]));
+        let list = vec!["192.168.1.10".to_string(), "10.0.0.0/8".to_string()];
+        assert!(ip_allowed(ip("192.168.1.10"), &list));
+        assert!(ip_allowed(ip("10.1.2.3"), &list));
+        assert!(!ip_allowed(ip("192.168.1.11"), &list));
+        assert!(!ip_allowed(ip("11.0.0.1"), &list));
+        // невалидные записи игнорируются, валидные в том же списке работают
+        let mixed = vec!["мусор".to_string(), "10.0.0.0/8".to_string()];
+        assert!(ip_allowed(ip("10.9.9.9"), &mixed));
+        // IPv6: точное совпадение и префикс
+        let v6 = vec!["fd00::/8".to_string()];
+        assert!(ip_allowed(ip("fdab::1"), &v6));
+        assert!(!ip_allowed(ip("fe80::1"), &v6));
+    }
+}
+
 /// Адреса вида http://192.168.1.10:8477, по которым интерфейс доступен в сети.
 pub fn lan_urls(port: u16) -> Vec<String> {
     let mut out = Vec::new();

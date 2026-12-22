@@ -93,19 +93,22 @@ mod windows_impl {
         // исходящая связь службы с сервером DWM (работает и при закрытом приложении)
         crate::dwm::spawn(state.clone());
 
-        // Сетевой слушатель — ТОЛЬКО при включённом доступе из локальной сети.
-        // По умолчанию служба не занимает ни одного порта: клиент ходит по пайпу.
+        // Сетевой слушатель:
+        //  • webEnabled — локальный веб/API на 127.0.0.1 (даже без доступа из LAN);
+        //  • lanAccess — открывает его в сети (0.0.0.0) и добавляет правило брандмауэра.
+        // По умолчанию служба не занимает портов: клиент ходит по пайпу.
         let net_state = state.clone();
         let rt_for_net = rt.handle().clone();
         std::thread::spawn(move || {
             let s = routes::settings_dto_pub(&net_state, true);
-            if s.lanAccess {
-                if let Ok(exe) = std::env::current_exe() {
-                    let _ = crate::webaccess::set_firewall_rule(&exe, s.webPort as u16, true);
-                }
-                if let Err(e) = rt_for_net.block_on(routes::serve(net_state)) {
-                    eprintln!("[service] сетевой слушатель: {e}");
-                }
+            if !s.web_enabled {
+                return;
+            }
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = crate::webaccess::set_firewall_rule(&exe, s.webPort as u16, s.lanAccess);
+            }
+            if let Err(e) = rt_for_net.block_on(routes::serve(net_state)) {
+                eprintln!("[service] сетевой слушатель: {e}");
             }
         });
 
@@ -131,6 +134,27 @@ mod windows_impl {
                 };
             }
             let route = req.path.split('?').next().unwrap_or("");
+            // Задачи для клиентской сессии (правила над сетевыми дисками/путями).
+            if req.method == "GET" && route == "/api/internal/client-jobs" {
+                let conn = ipc_state.db.0.lock().unwrap_or_else(|p| p.into_inner());
+                let jobs: Vec<serde_json::Value> = conn
+                    .prepare("SELECT id,kind,targetId,reason FROM ClientJob ORDER BY createdAt LIMIT 50")
+                    .and_then(|mut st| st.query_map([], |r| Ok(serde_json::json!({
+                        "id": r.get::<_, String>(0)?, "kind": r.get::<_, String>(1)?,
+                        "targetId": r.get::<_, String>(2)?, "reason": r.get::<_, Option<String>>(3)?,
+                    }))).map(|rows| rows.flatten().collect()))
+                    .unwrap_or_default();
+                return IpcResponse::new(200, Some("application/json".into()), serde_json::json!(jobs).to_string().as_bytes());
+            }
+            if req.method == "POST" && route == "/api/internal/client-jobs/done" {
+                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) {
+                    if let Some(id) = v.get("id").and_then(|x| x.as_str()) {
+                        let conn = ipc_state.db.0.lock().unwrap_or_else(|p| p.into_inner());
+                        let _ = conn.execute("DELETE FROM ClientJob WHERE id=?1", [id]);
+                    }
+                }
+                return IpcResponse::new(204, None, b"");
+            }
             // heartbeat клиента: приложение открыто → проверки дисков с полным темпом
             if req.method == "POST" && route == "/api/internal/presence" {
                 crate::presence::touch();

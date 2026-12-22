@@ -22,7 +22,9 @@ pub(crate) async fn api_state(State(st): State<SharedState>) -> Response {
     settings.webPortActual = st.port.load(std::sync::atomic::Ordering::SeqCst) as i64;
     let now = db::now_ms();
 
-    let dtos: Vec<DiskDTO> = disks.iter().map(|d| disk_dto(&conn, d, sparkline_for(&conn, &d.id))).collect();
+    let mut dtos: Vec<DiskDTO> = disks.iter().map(|d| disk_dto(&conn, d, sparkline_for(&conn, &d.id))).collect();
+    let present_ids: Vec<String> = disks.iter().map(|d| d.id.clone()).collect();
+    dtos.extend(super::dto::remembered_disks(&conn, &present_ids));
 
     let active_rules: i64 = conn
         .query_row("SELECT COUNT(*) FROM CleanupRule WHERE enabled=1", [], |r| r.get(0))
@@ -72,6 +74,9 @@ pub(crate) async fn api_state(State(st): State<SharedState>) -> Response {
 
     let state = StateDTO {
         version: VERSION.to_string(),
+        hostName: std::env::var("COMPUTERNAME")
+            .or_else(|_| std::env::var("HOSTNAME"))
+            .unwrap_or_default(),
         disks: dtos,
         settings,
         stats: EngineStats {
@@ -95,21 +100,20 @@ pub(crate) async fn api_state(State(st): State<SharedState>) -> Response {
 pub(crate) async fn api_disk_details(State(st): State<SharedState>, Path(id): Path<String>, Query(q): Query<HashMap<String, String>>) -> Response {
     let conn = st.db.0.lock().unwrap_or_else(|p| p.into_inner());
     let disks = crate::disks::enumerate();
-    let Some(d) = find_disk(&disks, &id) else {
-        return not_found("Диск не найден");
-    };
+    let found = find_disk(&disks, &id).cloned();
     let range = q.get("range").map(|s| s.as_str()).unwrap_or("day");
     let range_ms: i64 = match range {
+        "hour" => 3_600_000,
         "week" => 7 * 24 * 3_600_000,
         "month" => 30 * 24 * 3_600_000,
         _ => 24 * 3_600_000,
     };
-    let max_points: usize = if range == "day" { 288 } else { 400 };
+    let max_points: usize = if range == "day" { 288 } else if range == "hour" { 120 } else { 400 };
     let now = db::now_ms();
     let hist: Vec<HistoryPoint> = conn
         .prepare("SELECT recordedAt, usedBytes, tempC, lifeP, powerOnH, realloc, pending, uncorrect, tbw FROM DiskHistory WHERE diskId=?1 AND recordedAt>=?2 ORDER BY recordedAt ASC")
         .unwrap()
-        .query_map(params![d.id, now - range_ms], hist_row)
+        .query_map(params![found.as_ref().map(|d| d.id.clone()).unwrap_or_else(|| id.clone()), now - range_ms], hist_row)
         .unwrap()
         .flatten()
         .collect();
@@ -130,12 +134,29 @@ pub(crate) async fn api_disk_details(State(st): State<SharedState>, Path(id): Pa
         history = hist;
     }
 
-    let details = DiskDetailsDTO {
-        disk: disk_dto(&conn, d, sparkline_for(&conn, &d.id)),
-        smart: letter_of(&d.target)
-            .map(|l| crate::smart::smart_for(&l).attrs)
-            .unwrap_or_default(),
-        history,
+    let details = match found {
+        Some(d) => DiskDetailsDTO {
+            disk: disk_dto(&conn, &d, sparkline_for(&conn, &d.id)),
+            smart: letter_of(&d.target)
+                .map(|l| crate::smart::smart_for(&l).attrs)
+                .unwrap_or_default(),
+            history,
+        },
+        None => match super::dto::remembered_disk(&conn, &id) {
+            Some(dto) => {
+                let did = dto.id.clone();
+                let mut history: Vec<HistoryPoint> = conn
+                    .prepare("SELECT recordedAt, usedBytes, tempC, lifeP, powerOnH, realloc, pending, uncorrect, tbw FROM DiskHistory WHERE diskId=?1 ORDER BY recordedAt DESC LIMIT 288")
+                    .unwrap()
+                    .query_map(params![did], hist_row)
+                    .unwrap()
+                    .flatten()
+                    .collect();
+                history.reverse();
+                DiskDetailsDTO { disk: dto, smart: Vec::new(), history }
+            }
+            None => return not_found("Диск не найден"),
+        },
     };
     Json(details).into_response()
 }

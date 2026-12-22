@@ -28,9 +28,12 @@ export type UpdState =
  */
 export function Section({ id, title, children }: { id: string; title: string; children: ReactNode }) {
   return (
-    <section className="space-y-3" id={id}>
-      <h2 className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">{title}</h2>
-      <div className="space-y-3.5">{children}</div>
+    <section className="rounded-2xl border border-border/70 bg-card/60 p-4 shadow-sm sm:p-5" id={id}>
+      <h2 className="mb-4 flex items-center gap-2 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+        <span aria-hidden="true" className="h-3.5 w-1 rounded-full bg-primary/80" />
+        {title}
+      </h2>
+      <div className="space-y-4">{children}</div>
     </section>
   );
 }

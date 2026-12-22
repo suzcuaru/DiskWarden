@@ -1,6 +1,6 @@
 [package]
 name = "diskwarden"
-version = "2.7.3"
+version = "2.8.3"
 description = "DiskWarden — менеджер дисков: реальные тома, SMART, очистка, индексация"
 authors = ["DiskWarden"]
 edition = "2021"

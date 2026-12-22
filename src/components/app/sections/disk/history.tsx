@@ -5,61 +5,110 @@
 import { t, numberLocale } from "@/lib/i18n";
 
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { flushSync } from "react-dom";
 import { Activity, AlertTriangle, Database, Signal, Thermometer } from "lucide-react";
 import { capFirst, cn } from "@/lib/utils";
 import { fmtBytes } from "@/lib/format";
 import { HistoryChart } from "../../history-chart";
 import { Segmented } from "../../custom-select";
-import { EmptyState, Panel, Spinner } from "../../ui-kit";
-import { ActivityChart, AttrTile, fmtRate, HealthHistoryChart, Range, SectorHistoryChart, signedDelta, signedNum, TempHistoryChart } from "./charts";
-import { MonthHeatmapGrid, type MonthCell } from "../heatmap";
-import { lifeLevel, usageLevel, type Tone } from "@/lib/levels";
+import { Badge, EmptyState, Panel, Spinner } from "../../ui-kit";
+import { ActivityChart, AttrTile, fmtRate, Range, RANGE_MS, SectorHistoryChart, signedDelta, signedNum, TempHistoryChart } from "./charts";
+import { MonthHeatmapGrid, YearHeatmapGrid, type MonthCell } from "../heatmap";
+import { usageLevel, type Tone } from "@/lib/levels";
 import { SmartUnavailableBox } from "./smart";
 import type { ActivityPoint, DiskDetailsDTO, DiskDTO, HistoryPoint, TempPoint } from "@/lib/types";
 // ─────────────── График истории ───────────────
 
-/** Месячная карта по точкам истории: одна ячейка = день, тон — по уровню показателя,
-    яркость — интенсивность. Выравнивание по понедельнику, как в карте событий журнала. */
-function buildMonthMap(
+/** Годовая карта (7×53) по точкам истории: колонки — недели года, строки — дни недели.
+    Будущие дни года показываются пустыми ячейками с обводкой; тон — уровень занятости. */
+function buildYearMap(
   history: HistoryPoint[],
-  valueOf: (p: HistoryPoint) => number | null,
-  labelOf: (dayMs: number, v: number) => string,
-  toneOf: (v: number) => Tone,
-  /** худший день: для занятости — максимум, для ресурса — минимум */
-  worst: "max" | "min",
-  intensityOf: (v: number) => number,
+  totalBytes: number,
 ): { cells: (MonthCell | null)[]; weeks: number; monthLabels: (string | null)[] } {
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  const start0 = today.getTime() - 29 * 86400000;
-  const perDay = new Map<number, { v: number }>();
+  const nowMs = Date.now();
+  const year = new Date().getFullYear();
+  const start = new Date(year, 0, 1);
+  start.setHours(0, 0, 0, 0);
+  const end = new Date(year, 11, 31);
+  end.setHours(0, 0, 0, 0);
+
+  interface DayAgg { t: number; used: number | null; tMin: number | null; tMax: number | null; lifeP: number | null }
+  const perDay = new Map<number, DayAgg>();
   for (const p of history) {
-    if (p.t < start0) continue;
     const d = new Date(p.t);
     const day = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
-    const v = valueOf(p);
-    if (v == null || !Number.isFinite(v)) continue;
-    const cur = perDay.get(day);
-    if (!cur) perDay.set(day, { v });
-    else if (worst === "max" ? v > cur.v : v < cur.v) cur.v = v;
+    if (day < start.getTime() || day > end.getTime()) continue;
+    const agg = perDay.get(day);
+    if (!agg) {
+      perDay.set(day, { t: p.t, used: p.used, tMin: p.tempC ?? null, tMax: p.tempC ?? null, lifeP: p.lifeP ?? null });
+    } else {
+      if (p.t >= agg.t) {
+        agg.t = p.t;
+        agg.used = p.used;
+        agg.lifeP = p.lifeP ?? agg.lifeP;
+      }
+      if (p.tempC != null) {
+        agg.tMin = agg.tMin === null ? p.tempC : Math.min(agg.tMin, p.tempC);
+        agg.tMax = agg.tMax === null ? p.tempC : Math.max(agg.tMax, p.tempC);
+      }
+    }
   }
-  const dow = (new Date(start0).getDay() + 6) % 7;
-  const gridStart = start0 - dow * 86400000;
-  const weeks = Math.ceil((30 + dow) / 7);
+
+  // Интенсивность ячейки — по ИЗМЕНЕНИЮ занятого места за день (просьба пользователя):
+  // чем больше занято/освобождено за сутки, тем ярче ячейка; нормируем на максимум за год.
+  const deltaByDay = new Map<number, number>();
+  let maxAbsDelta = 0;
+  for (const [dayMs, agg] of perDay) {
+    if (agg.used == null) continue;
+    const prev = perDay.get(dayMs - 86400000);
+    if (prev?.used == null) continue;
+    const abs = Math.abs(agg.used - prev.used);
+    deltaByDay.set(dayMs, abs);
+    if (abs > maxAbsDelta) maxAbsDelta = abs;
+  }
+
+  const dow0 = (start.getDay() + 6) % 7;
+  const daysInYear = Math.round((end.getTime() - start.getTime()) / 86400000) + 1;
+  const weeks = Math.ceil((daysInYear + dow0) / 7);
   const cells: (MonthCell | null)[] = [];
   const monthLabels: (string | null)[] = Array.from({ length: weeks }, () => null);
   let lastMonth = -1;
   for (let i = 0; i < weeks * 7; i++) {
-    const dayMs = gridStart + i * 86400000;
+    const dayMs = start.getTime() + (i - dow0) * 86400000;
     const d = new Date(dayMs);
-    if (dayMs >= start0 && d.getMonth() !== lastMonth) {
+    if (dayMs < start.getTime() || dayMs > end.getTime()) { cells.push(null); continue; }
+    if (d.getMonth() !== lastMonth) {
       monthLabels[Math.floor(i / 7)] = d.toLocaleDateString(numberLocale, { month: "short" });
       lastMonth = d.getMonth();
     }
-    if (dayMs < start0 || dayMs > today.getTime()) { cells.push(null); continue; }
-    const b = perDay.get(dayMs);
-    if (!b) { cells.push(null); continue; }
-    cells.push({ day: d.toLocaleDateString(numberLocale), label: labelOf(dayMs, b.v), tone: toneOf(b.v), intensity: intensityOf(b.v) });
+    const agg = perDay.get(dayMs);
+    const future = dayMs > nowMs;
+    const dateStr = d.toLocaleDateString(numberLocale, { day: "2-digit", month: "long", year: "numeric" });
+    if (!agg || agg.used === null) {
+      cells.push({
+        day: d.toLocaleDateString(numberLocale),
+        label: `${dateStr}\n${future ? t("данные появятся позже") : t("нет данных")}`,
+        tone: "empty",
+        dayNum: d.getDate(),
+      });
+      continue;
+    }
+    const pct = totalBytes > 0 ? (agg.used / totalBytes) * 100 : 0;
+    const prev = perDay.get(dayMs - 86400000);
+    const delta = prev?.used != null ? agg.used - prev.used : null;
+    const lines = [
+      dateStr,
+      `${t("Свободно")}: ${fmtBytes(totalBytes - agg.used, 1)} / ${fmtBytes(totalBytes, 0)}`,
+    ];
+    if (delta !== null) lines.push(`${t("За день")}: ${delta >= 0 ? "+" : "−"}${fmtBytes(Math.abs(delta), 1)}`);
+    // Температуру и ресурс не показываем (просьба пользователя) — только место и изменение за день
+    cells.push({
+      day: d.toLocaleDateString(numberLocale),
+      label: lines.join("\n"),
+      tone: usageLevel(pct),
+      intensity: maxAbsDelta > 0 ? (deltaByDay.get(dayMs) ?? 0) / maxAbsDelta : 0,
+      dayNum: d.getDate(),
+    });
   }
   return { cells, weeks, monthLabels };
 }
@@ -70,19 +119,27 @@ export function DiskHistoryBlock({ details, range, setRange, loading }: { detail
     if (details.sparkline.length < 2) return null;
     return details.sparkline[details.sparkline.length - 1].used - details.sparkline[0].used;
   }, [details]);
-  // карта: худшая занятость за каждый из последних 30 дней
+  // карта: занятость за каждый день текущего года (сетка 7×53, будущие дни — пустые)
   const usageMap = useMemo(
-    () =>
-      buildMonthMap(
-        details.history,
-        (p) => (details.totalBytes > 0 ? (p.used / details.totalBytes) * 100 : null),
-        (dayMs, v) => `${new Date(dayMs).toLocaleDateString(numberLocale)} — ${t("занято")} ${Math.round(v)} %`,
-        usageLevel,
-        "max",
-        (v) => v / 100,
-      ),
+    () => buildYearMap(details.history, details.totalBytes),
     [details.history, details.totalBytes],
   );
+  // смена «График ↔ Карта»: плавный cross-fade через View Transitions API (Chromium/WebView2),
+  // при выключенных анимациях или без поддержки — мгновенная смена без побочных эффектов
+  const switchMode = (next: "graph" | "map") => {
+    if (next === mode) return;
+    const off =
+      typeof document !== "undefined" &&
+      (document.documentElement.classList.contains("dw-no-anim") || window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+    const doc = document as Document & { startViewTransition?: (cb: () => void) => unknown };
+    if (!off && typeof doc.startViewTransition === "function") {
+      doc.startViewTransition(() => {
+        flushSync(() => setMode(next));
+      });
+    } else {
+      setMode(next);
+    }
+  };
 
   return (
     <Panel
@@ -96,33 +153,51 @@ export function DiskHistoryBlock({ details, range, setRange, loading }: { detail
             id="history-mode-tab"
             ariaLabel={t("Режим отображения")}
             value={mode}
-            onChange={setMode}
+            onChange={switchMode}
             options={[
               { value: "graph", label: t("График") },
               { value: "map", label: t("Карта") },
             ]}
           />
-          <Segmented<Range>
-            id="history-range-tab"
-            ariaLabel={t("Период истории")}
-            value={range}
-            onChange={setRange}
-            options={[
-              { value: "day", label: t("24 часа") },
-              { value: "week", label: t("7 дней") },
-              { value: "month", label: t("30 дней") },
-            ]}
-          />
+          <div
+            id="history-range-wrap"
+            aria-hidden={mode === "map"}
+            className={cn(
+              "overflow-hidden transition-[max-width,opacity,transform] duration-200 ease-out motion-reduce:transition-none",
+              mode === "map" ? "pointer-events-none max-w-0 -translate-x-2 opacity-0" : "max-w-[16rem] translate-x-0 opacity-100",
+            )}
+          >
+            <div className="min-w-max">
+              <Segmented<Range>
+                id="history-range-tab"
+                ariaLabel={t("Период истории")}
+                value={range}
+                onChange={setRange}
+                options={[
+                  { value: "day", label: t("24 часа") },
+                  { value: "week", label: t("7 дней") },
+                  { value: "month", label: t("30 дней") },
+                ]}
+              />
+            </div>
+          </div>
         </div>
       }
       bodyClassName="space-y-3"
     >
-      {loading ? (
+      {loading && details.history.length === 0 ? (
         <div className="flex h-[260px] items-center justify-center" data-testid="history-loading">
           <Spinner className="text-muted-foreground" />
         </div>
       ) : mode === "map" ? (
-        <MonthHeatmapGrid id="history-usage-map" cells={usageMap.cells} weeks={usageMap.weeks} monthLabels={usageMap.monthLabels} />
+        // negative margins компенсируют внутренние отступы панели (p-4 sm:p-5),
+        // px-3 даёт небольшие отступы по краям; ячейки квадратные, высота панели
+        // подстраивается под карту — без пустых зон
+        <div key="map" className="dw-history-swap -mx-4 px-3 sm:-mx-5">
+          <div className="w-full">
+            <YearHeatmapGrid id="history-usage-map" cells={usageMap.cells} weeks={usageMap.weeks} monthLabels={usageMap.monthLabels} />
+          </div>
+        </div>
       ) : details.history.length < 2 ? (
         // одной точки мало: линия не строится, честнее сказать об этом, чем показывать пустые оси
         <EmptyState
@@ -133,7 +208,7 @@ export function DiskHistoryBlock({ details, range, setRange, loading }: { detail
           className="py-10"
         />
       ) : (
-        <HistoryChart points={details.history} range={range} />
+        <div key="graph" className="dw-history-swap"><HistoryChart points={details.history} range={range} /></div>
       )}
       <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground" id="disk-tab-history-delta">
         <span>{t("Изменение за 24 ч:")}</span>
@@ -183,6 +258,8 @@ export function HealthForecast({ details }: { details: DiskDetailsDTO }) {
           ? ` · ${t("записано {v1} из {v2}", { v1: fmtBytes(life.tbwBytes, 1), v2: fmtBytes(life.ratedTbwBytes, 1) })}`
           : "";
         return {
+          left, when, dur,
+          tone: (left < 10 ? "danger" : left < 25 ? "warning" : "success") as "danger" | "warning" | "success",
           head: t("По SMART: осталось ~{v1}%, ресурс закончится ~{v2} (через {v3})", { v1: left, v2: when, v3: dur }),
           detail: t("Средний износ по SMART: {v1}% за {v2} ч = {v3}%/день", { v1: used.toFixed(1), v2: hours.toLocaleString(numberLocale), v3: rate.toFixed(3) }) + tbw,
           note: [t("Оценка по среднему темпу износа за всю работу; текущая нагрузка может отличаться"), hot].filter(Boolean).join(" · "),
@@ -190,6 +267,8 @@ export function HealthForecast({ details }: { details: DiskDetailsDTO }) {
         };
       }
       return {
+        left, when: null, dur: null,
+        tone: (left < 10 ? "danger" : left < 25 ? "warning" : "success") as "danger" | "warning" | "success",
         head: t("По SMART износ не наблюдается"),
         detail: t("Осталось {v1}% ресурса", { v1: left }),
         note: hot,
@@ -206,6 +285,8 @@ export function HealthForecast({ details }: { details: DiskDetailsDTO }) {
       const degraded = defects > 0 || details.smart.some((a) => a.status === "critical");
       const yearsLeft = (Math.max(0, designHours - hours) / 8760) * (degraded ? 0.6 : 1);
       return {
+        left: null, when: null, dur: null,
+        tone: (defects > 0 ? "danger" : null) as "danger" | null,
         head: defects > 0
           ? t("SMART: {v1} дефектных секторов — диск пора заменить", { v1: defects.toLocaleString(numberLocale) })
           : t("Ориентировочный срок HDD: ещё ~{v1} лет", { v1: yearsLeft.toFixed(1).replace(".", ",") }),
@@ -215,6 +296,7 @@ export function HealthForecast({ details }: { details: DiskDetailsDTO }) {
       };
     }
     return {
+      left: null, when: null, dur: null, tone: null,
       head: t("SMART не сообщает ресурс этого диска"),
       detail: t("Дефектов (05/C5/C6) не обнаружено; срок службы спрогнозировать нельзя"),
       note: hot,
@@ -230,11 +312,33 @@ export function HealthForecast({ details }: { details: DiskDetailsDTO }) {
       hint={t("Оценка по текущим атрибутам SMART: износ, остаток ресурса, наработка, температура и дефектные секторы. Приблизительная.")}
       icon={<Activity className="h-4 w-4 text-warning" />}
     >
-      <div className="space-y-1 text-sm">
-        <div className="font-medium text-foreground">{f.head}</div>
-        <div className="text-xs text-muted-foreground">{f.detail}</div>
-        {f.base && <div className="text-[11px] text-muted-foreground/70">{f.base}</div>}
-        {f.note && <div className="text-xs text-warning">{f.note}</div>}
+      <div className="space-y-1.5 text-sm" data-testid="health-forecast-body">
+          {f.when != null ? (
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+              <span className="font-bold text-foreground">{t("ресурс закончится ~{v1}", { v1: f.when })}</span>
+              <Badge variant={f.tone ?? "neutral"}>
+                {t("через {v1}", { v1: f.dur ?? "" })}
+              </Badge>
+            </div>
+          ) : (
+            <div className="font-medium text-foreground">{f.head}</div>
+          )}
+          <div className="text-xs text-muted-foreground">{f.detail}</div>
+          {f.base && (
+            <div className="flex flex-wrap gap-1.5">
+              {f.base.split(" · ").map((chip) => (
+                <span key={chip} className="rounded-md bg-muted/40 px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                  {chip}
+                </span>
+              ))}
+            </div>
+          )}
+          {f.note && (
+            <div className="flex items-center gap-1.5 text-xs text-warning">
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+              <span>{f.note}</span>
+            </div>
+          )}
       </div>
     </Panel>
   );
@@ -281,10 +385,12 @@ export function DiskHistoryTab({ details, disk, activity, temps, range, setRange
   pollActivitySec: number;
 }) {
   const hasTemp = details.history.some((p) => p.tempC != null) || !!temps.length;
-  const hasLife = details.history.some((p) => p.lifeP != null);
+  // период метрик SMART: дельты и спарклайны считаются по окну 7 или 30 дней (по умолчанию месяц)
+  const [smRange, setSmRange] = useState<"week" | "month">("month");
+  const smCut = Date.now() - RANGE_MS[smRange];
   // SMART-серии по записям истории (копятся с 2.6.0 — у старых точек null)
   const series = (k: "powerOnH" | "realloc" | "pending" | "uncorrect" | "tbw") =>
-    details.history.filter((p) => p[k] != null).map((p) => ({ t: p.t, v: p[k] as number }));
+    details.history.filter((p) => p[k] != null && p.t >= smCut).map((p) => ({ t: p.t, v: p[k] as number }));
   const sHours = series("powerOnH");
   const sTbw = series("tbw");
   const sRealloc = series("realloc");
@@ -307,6 +413,18 @@ export function DiskHistoryTab({ details, disk, activity, temps, range, setRange
           hintId="hint-smart-metrics"
           hint={t("Ключевые счётчики SMART на момент каждой записи истории. Данные копятся с этой версии DiskWarden.")}
           icon={<Database className="h-4 w-4 text-info" />}
+          actions={
+            <Segmented<"week" | "month">
+              id="smart-metrics-range-tab"
+              ariaLabel={t("Период метрик")}
+              value={smRange}
+              onChange={setSmRange}
+              options={[
+                { value: "week", label: t("7 дней") },
+                { value: "month", label: t("30 дней") },
+              ]}
+            />
+          }
         >
           <div className="flex flex-wrap gap-3" id="disk-tab-smart-tiles">
             {/* плитки без данных не показываем — пустая панель только шумит */}
@@ -330,15 +448,15 @@ export function DiskHistoryTab({ details, disk, activity, temps, range, setRange
           actions={
             <span className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs">
               <span className="inline-flex items-center gap-1.5 text-muted-foreground">
-                <span aria-hidden className="h-1.5 w-1.5 rounded-full bg-info" />
+                <span aria-hidden className="w-4 border-t-2 border-dashed border-info" />
                 {t("чтение")} <b className="font-semibold text-foreground tabular-nums">{fmtRate(activity.at(-1)?.r ?? 0)}</b>
               </span>
               <span className="inline-flex items-center gap-1.5 text-muted-foreground">
-                <span aria-hidden className="h-1.5 w-1.5 rounded-full bg-success" />
+                <span aria-hidden className="w-4 border-t-2 border-dashed border-success" />
                 {t("запись")} <b className="font-semibold text-foreground tabular-nums">{fmtRate(activity.at(-1)?.w ?? 0)}</b>
               </span>
               <span className="inline-flex items-center gap-1.5 text-muted-foreground">
-                <span aria-hidden className="w-4 border-t-2 border-dashed border-warning" />
+                <span aria-hidden className="w-4 border-t-2 border-warning" />
                 {capFirst(t("нагрузка"))} <b className="font-semibold text-foreground tabular-nums">{Math.round(activity.at(-1)?.u ?? 0)}%</b>
               </span>
             </span>
@@ -358,17 +476,32 @@ export function DiskHistoryTab({ details, disk, activity, temps, range, setRange
         />
       )}
 
-      {/* температура по записям истории */}
+      {/* температура по записям истории: свой переключатель периода, как у занятости */}
       <Panel
         id="disk-tab-temp-history"
         title={t("Температура")}
         hintId="hint-temp-history"
         hint={t("Температура носителя из SMART на момент каждой записи истории. Данные копятся с этой версии DiskWarden.")}
         icon={<Thermometer className="h-4 w-4 text-warning" />}
+        actions={
+          hasTemp ? (
+            <Segmented<Range>
+              id="temp-range-tab"
+              ariaLabel={t("Период температуры")}
+              value={range}
+              onChange={setRange}
+              options={[
+                { value: "day", label: t("24 часа") },
+                { value: "week", label: t("7 дней") },
+                { value: "month", label: t("30 дней") },
+              ]}
+            />
+          ) : undefined
+        }
       >
         {hasTemp ? (
           <LazyChart id="disk-tab-temp-chart" height={220}>
-            <TempHistoryChart points={details.history} range={range} temps={temps} />
+            <div><TempHistoryChart points={details.history} range={range} temps={temps} /></div>
           </LazyChart>
         ) : (
           <EmptyState
@@ -381,31 +514,6 @@ export function DiskHistoryTab({ details, disk, activity, temps, range, setRange
         )}
       </Panel>
 
-      {/* здоровье: месячная карта — тон по уровню ресурса за день */}
-      {hasLife && (
-        <>
-          <Panel
-            id="disk-tab-health-history"
-            title={t("Здоровье и износ")}
-            hintId="hint-health-history"
-            hint={t("Цвет ячейки — уровень остатка ресурса за день: зелёный — норма, жёлтый — внимание, красный — ресурс на исходе. Яркость — насколько ресурс израсходован.")}
-            icon={<Activity className="h-4 w-4 text-success" />}
-          >
-            {(() => {
-              const map = buildMonthMap(
-                details.history,
-                (p) => (p.lifeP != null ? p.lifeP : null),
-                (dayMs, v) => `${new Date(dayMs).toLocaleDateString(numberLocale)} — ${t("ресурс")} ${Math.round(v)} %`,
-                lifeLevel,
-                "min",
-                (v) => (100 - v) / 100,
-              );
-              return <MonthHeatmapGrid id="history-health-map" cells={map.cells} weeks={map.weeks} monthLabels={map.monthLabels} />;
-            })()}
-          </Panel>
-        </>
-      )}
-
       {/* секторы 05/197/198 — многослойный ступенчатый график */}
       {hasSectors && (
         <Panel
@@ -416,14 +524,14 @@ export function DiskHistoryTab({ details, disk, activity, temps, range, setRange
           icon={<AlertTriangle className="h-4 w-4 text-destructive" />}
           actions={
             <span className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
-              <span className="inline-flex items-center gap-1.5"><span aria-hidden className="h-1.5 w-1.5 rounded-full bg-destructive" />{t("Переназначенные")}</span>
+              <span className="inline-flex items-center gap-1.5"><span aria-hidden className="w-4 border-t-2 border-destructive" />{t("Переназначенные")}</span>
               <span className="inline-flex items-center gap-1.5"><span aria-hidden className="w-4 border-t-2 border-dashed border-warning" />{t("Нестабильные")}</span>
-              <span className="inline-flex items-center gap-1.5"><span aria-hidden className="h-1.5 w-1.5 rounded-full bg-info" />{t("Неисправимые")}</span>
+              <span className="inline-flex items-center gap-1.5"><span aria-hidden className="w-4 border-t-2 border-info" />{t("Неисправимые")}</span>
             </span>
           }
         >
           <LazyChart id="disk-tab-sector-chart" height={180}>
-            <SectorHistoryChart points={details.history} range={range} />
+            <div><SectorHistoryChart points={details.history} range={range} /></div>
           </LazyChart>
         </Panel>
       )}

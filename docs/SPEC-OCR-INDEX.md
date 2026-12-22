@@ -194,3 +194,55 @@ id — строковые (db::new_id()), времена — epoch ms (db::now_m
   запрещены); i18n ru/en — все строки через `t()`; языков в манифесте два (ru/en).
 - Параллельные треки: агент-бэкенд владеет `src-tauri/**`, агент-фронт владеет `src/**`.
   Не заходить в чужую зону.
+
+## 14. OCR-пак 1.1: собственный установщик и манифест v2 (добавлено 21.12.2026)
+
+### Установщик пака
+
+`scripts/build-ocr-pack.ps1` собирает **установщик** `dst/DiskWarden-OCR-Pack-Setup-<версия>.exe`
+(NSIS, `installer/DiskWardenOcrPack.nsi` + сгенерированный `installer/ocr-pack-models.nsh`):
+
+- страница выбора модели (радиокнопки); для выбранной модели показываются требования
+  и рекомендации — из манифеста (`scripts/ocr-pack-models.json`);
+- установка: `llama-server.exe` + файлы выбранной модели → `%ProgramData%\DiskWarden\ocr-pack\`,
+  туда же пишется `PACK.json` (манифест v2) — приложение обнаруживает пак сразу,
+  статус читается при каждом `GET /api/index/ocr-pack`;
+- удаление установщика сносит папку пака целиком.
+
+Источники файлов: `-PackZip dst/ocr-pack.zip` (записи с префиксом `ocr-pack/` тоже ищутся),
+`-ModelDir <папка>`, sidecar `-ServerExe` (по умолчанию кэш `dst/ocr-pack/llama-server.exe`;
+официальная сборка llama.cpp b13565, CPU x64 — требования «CPU без GPU»).
+
+### Манифест v2 (PACK.json / scripts/ocr-pack-models.json)
+
+```json
+{
+  "packVersion": "1.1.0",
+  "activeModel": "xiaomi-ocr-0",
+  "models": [{ "id": "…", "name": "…", "gguf": "….gguf", "mmproj": "….gguf|null",
+               "ramGb": 0.9, "requirements": ["…"], "recommendations": ["…"] }],
+  "files": ["llama-server.exe", "<gguf>", "<mmproj>"],
+  "sha256": ["…", "…", "…"]
+}
+```
+
+- Ядро (`ops/ocr_pack.rs`) читает `packVersion ?? version` (v1-совместимость) и
+  `activeModel`; `missing_files()`/установка работают по списку файлов активной модели,
+  а не по константам; `sha256[]` соответствует `files[]` по порядку.
+- Установка zip'ом через UI карточки пака сохранена (старый путь не сломан).
+
+### Оценка WeMM-Embedding-Omni (проверено по реальным данным, декабрь 2026)
+
+Точное имя: **`tencent/WeMM-Embedding-Omni-0.9B`** (в заметке «WeMM-Enbebedding-Omni» —
+опечатка). Семейство Tencent WeChat Vision Team, Apache-2.0, опубликовано 07.12.2026
+(ещё есть -9B, -35B-A3B MoE и WeMM-Embedding-2B). Это **универсальные эмбеддинг-модели**
+(текст/изображения/визуальные документы/аудио/видео → общее векторное пространство,
+MRL-размерности 64–1024, поиск по косинусной близости, бенчмарки MMEB-v3); стек —
+sentence-transformers + PyTorch (CUDA), GGUF-вариант существует
+(`WeMM-Embedding-Omni-0.9B-GGUF`).
+
+**Вердикт: в OCR-пак НЕ включена.** Эмбеддинг-кодировщик выдаёт векторы, а не текст —
+извлечь текст с картинки она не может (sidecar `llama-server` требует генеративную VLM);
+питоновский стек (sentence-transformers/PyTorch) несовместим с llama.cpp-sidecar'ом.
+Для OCR остаются генеративные VLM: **Xiaomi-OCR-0** — базовая модель пака (лёгкая,
+0,8B, CPU). Перспектива (не в этом паке): более крупные OCR-VLM в отдельных моделях пака.

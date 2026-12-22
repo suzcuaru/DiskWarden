@@ -23,7 +23,8 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Mutex, Once};
 
-// ── состав пака (§1): имена фиксированы поставщиком (HF gaber/Xiaomi-OCR-0-CPU-GGUF) ──
+// ── состав пака (§1): имена фиксированы поставщиком (HF gaber/Xiaomi-OCR-0-CPU-GGUF);
+//    с манифеста v2 имена берутся из PACK.json → activeModel, константы — fallback для старых паков ──
 pub const SERVER_EXE: &str = "llama-server.exe";
 pub const MODEL_GGUF: &str = "Xiaomi-OCR-0.Q4_0.gguf";
 pub const MMPROJ_GGUF: &str = "Xiaomi-OCR-0.mmproj-Q8_0.gguf";
@@ -31,7 +32,7 @@ pub const PACK_JSON: &str = "PACK.json";
 /// эталонные размеры весов (Q4_0 + mmproj-Q8_0 ≈ 620 МБ); расхождение — warning, не ошибка
 pub const MODEL_EXPECTED_BYTES: i64 = 501_453_056;
 pub const MMPROJ_EXPECTED_BYTES: i64 = 115_923_904;
-/// RAM при инференсе ~0.9 ГБ — предупреждение в UI карточки пака (§6)
+/// RAM при инференсе ~0.9 ГБ — предупреждение в UI карточки пака (§6); для новых паков берётся из манифеста
 pub const RAM_WARNING_GB: f64 = 0.9;
 
 const PACK_DIR_NAME: &str = "ocr-pack";
@@ -42,32 +43,84 @@ const HEALTH_WAIT_MS: u64 = 120_000; // загрузка 500 МБ весов з�
 const HTTP_TIMEOUT_SECS: u64 = 300; // страница OCR — секунды, берём с запасом
 const PROMPT: &str = "Извлеки весь текст документа как есть, сохраняя структуру. Если текста нет — верни пустую строку.";
 
+/// Модель в манифесте пака v2 (PACK.json → models[]/activeModel):
+/// свои имена файлов, RAM и требования/рекомендации для установщика пака (§6).
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PackModel {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    pub gguf: String,
+    #[serde(default)]
+    pub mmproj: Option<String>,
+    #[serde(default)]
+    pub ram_gb: Option<f64>,
+    #[serde(default)]
+    pub requirements: Vec<String>,
+    #[serde(default)]
+    pub recommendations: Vec<String>,
+}
+
+/// Разобрать PACK.json: (версия пака, активная модель). None — файла/JSON нет.
+pub fn parse_manifest(text: &str) -> Option<(Option<String>, Option<PackModel>)> {
+    let v: serde_json::Value = serde_json::from_str(text).ok()?;
+    // v2: packVersion; v1 (старые паки): version — читаем оба
+    let ver = v
+        .get("packVersion")
+        .or_else(|| v.get("version"))
+        .and_then(|x| x.as_str())
+        .map(|s| s.to_string());
+    let active = v
+        .get("activeModel")
+        .and_then(|x| serde_json::from_value::<PackModel>(x.clone()).ok());
+    Some((ver, active))
+}
+
+fn read_manifest() -> Option<(Option<String>, Option<PackModel>)> {
+    let text = fs_read_small(&pack_dir().join(PACK_JSON))?;
+    parse_manifest(&text)
+}
+
+/// Активная модель установленного пака (манифест v2), если задана.
+pub fn active_model() -> Option<PackModel> {
+    read_manifest()?.1
+}
+
+/// Имена файлов весов активной модели; без манифеста v2 — классический Xiaomi-OCR-0.
+fn model_files() -> (String, Option<String>) {
+    match active_model() {
+        Some(m) => (m.gguf.clone(), m.mmproj.clone()),
+        None => (MODEL_GGUF.to_string(), Some(MMPROJ_GGUF.to_string())),
+    }
+}
+
 pub fn pack_dir() -> PathBuf {
     db::data_dir().unwrap_or_else(|| PathBuf::from(".")).join(PACK_DIR_NAME)
 }
 
-/// Все три файла на месте?
+/// Все файлы пака на месте (sidecar + веса активной модели)?
 pub fn installed() -> bool {
     missing_files().is_empty()
 }
 
 pub fn missing_files() -> Vec<String> {
     let dir = pack_dir();
-    [SERVER_EXE, MODEL_GGUF, MMPROJ_GGUF]
-        .iter()
+    let (gguf, mmproj) = model_files();
+    let mut need = vec![SERVER_EXE.to_string(), gguf];
+    if let Some(mp) = mmproj {
+        need.push(mp);
+    }
+    need.iter()
         .filter(|n| !dir.join(n).is_file())
         .map(|n| n.to_string())
         .collect()
 }
 
-/// Версия из PACK.json (может отсутствовать — тогда None).
+/// Версия из PACK.json (packVersion или version; может отсутствовать — тогда None).
 pub fn pack_version() -> Option<String> {
-    let text = fs_read_small(&pack_dir().join(PACK_JSON))?;
-    serde_json::from_str::<serde_json::Value>(&text)
-        .ok()?
-        .get("version")?
-        .as_str()
-        .map(|s| s.to_string())
+    read_manifest()?.0
 }
 
 /// Тумблер OCR (AppSetting ocrEnabled, по умолчанию включён).
@@ -93,12 +146,14 @@ pub fn status_dto(conn: &Connection) -> OcrPackDTO {
     } else {
         ("not-installed", Some("Пак не установлен — PDF и изображения не индексируются".into()))
     };
+    let model = active_model();
     OcrPackDTO {
         installed,
         version: pack_version(),
+        model: model.as_ref().map(|m| if m.name.is_empty() { m.gguf.clone() } else { m.name.clone() }),
         path: if dir.is_dir() { Some(dir.to_string_lossy().to_string()) } else { None },
         missing,
-        ram_warning_gb: RAM_WARNING_GB,
+        ram_warning_gb: model.and_then(|m| m.ram_gb).unwrap_or(RAM_WARNING_GB),
         running,
         port,
         status: status.into(),
@@ -132,9 +187,42 @@ pub fn pack_install(conn: &Connection, zip_path: &str, set_enabled_to: Option<bo
     let f = std::fs::File::open(&zpath).map_err(|e| format!("zip не открылся: {e}"))?;
     let mut ar = zip::ZipArchive::new(f).map_err(|e| format!("zip: {e}"))?;
 
+    // 0) PACK.json из zip определяет состав: v2 — activeModel {gguf, mmproj?}, v1 — константы
+    let mut pack_json_idx: Option<usize> = None;
+    let mut manifest_value: Option<serde_json::Value> = None;
+    for i in 0..ar.len() {
+        let e = ar.by_index(i).map_err(|err| format!("zip: {err}"))?;
+        if !e.is_dir() && e.name().to_ascii_lowercase().rsplit('/').next() == Some(PACK_JSON.to_ascii_lowercase().as_str()) {
+            pack_json_idx = Some(i);
+            break;
+        }
+    }
+    if let Some(i) = pack_json_idx {
+        let mut e = ar.by_index(i).map_err(|err| format!("zip: {err}"))?;
+        let mut s = String::new();
+        e.read_to_string(&mut s).map_err(|err| format!("{PACK_JSON}: {err}"))?;
+        match serde_json::from_str::<serde_json::Value>(&s) {
+            Ok(v) => manifest_value = Some(v),
+            Err(err) => return Err(format!("PACK.json: {err}")),
+        }
+    }
+    let manifest = manifest_value.as_ref().map(|v| parse_manifest(&v.to_string())).flatten();
+    let (gguf_name, mmproj_name) = match &manifest {
+        Some((_, Some(m))) => (m.gguf.clone(), m.mmproj.clone()),
+        _ => (MODEL_GGUF.to_string(), Some(MMPROJ_GGUF.to_string())),
+    };
+    let gguf_is_legacy = gguf_name == MODEL_GGUF;
+    let mmproj_is_legacy = mmproj_name.as_deref() == Some(MMPROJ_GGUF);
+
     // 1) найти записи по именам (basename, без учёта регистра)
-    let expected = [SERVER_EXE, MODEL_GGUF, MMPROJ_GGUF, PACK_JSON];
-    let mut idx_by_name: std::collections::HashMap<&'static str, usize> = std::collections::HashMap::new();
+    let expected: Vec<String> = {
+        let mut v = vec![SERVER_EXE.to_string(), gguf_name.clone()];
+        if let Some(mp) = &mmproj_name {
+            v.push(mp.clone());
+        }
+        v
+    };
+    let mut idx_by_name: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for i in 0..ar.len() {
         let e = ar.by_index(i).map_err(|err| format!("zip: {err}"))?;
         if e.is_dir() {
@@ -143,12 +231,13 @@ pub fn pack_install(conn: &Connection, zip_path: &str, set_enabled_to: Option<bo
         let lower = e.name().to_ascii_lowercase();
         let base = lower.rsplit('/').next().unwrap_or(&lower).to_string();
         if let Some(canonical) = expected.iter().find(|n| n.to_ascii_lowercase() == base) {
-            idx_by_name.entry(canonical).or_insert(i);
+            idx_by_name.entry(canonical.clone()).or_insert(i);
         }
     }
+    let weight_count = expected.len() - 1; // без llama-server.exe; PACK.json необязателен
     let missing_in_zip: Vec<String> = expected
         .iter()
-        .take(3) // PACK.json необязателен
+        .take(weight_count)
         .filter(|n| !idx_by_name.contains_key(*n))
         .map(|n| n.to_string())
         .collect();
@@ -157,7 +246,7 @@ pub fn pack_install(conn: &Connection, zip_path: &str, set_enabled_to: Option<bo
     }
 
     // 2) проверка магий и размеров ДО распаковки
-    for name in [SERVER_EXE, MODEL_GGUF, MMPROJ_GGUF] {
+    for name in &expected[..weight_count] {
         let i = idx_by_name[name];
         let mut e = ar.by_index(i).map_err(|err| format!("zip: {err}"))?;
         if e.size() == 0 {
@@ -173,10 +262,10 @@ pub fn pack_install(conn: &Connection, zip_path: &str, set_enabled_to: Option<bo
         if !ok {
             return Err(format!("{name}: неожиданное содержимое (не {})", if name.ends_with(".exe") { "PE-файл" } else { "GGUF" }));
         }
-        if name == MODEL_GGUF && e.size() as i64 != MODEL_EXPECTED_BYTES {
+        if gguf_is_legacy && *name == gguf_name && e.size() as i64 != MODEL_EXPECTED_BYTES {
             db::log_event(conn, "index", "warning", &format!("OCR-пак: размер {} — {} Б, ожидалось {} Б", name, e.size(), MODEL_EXPECTED_BYTES), None);
         }
-        if name == MMPROJ_GGUF && e.size() as i64 != MMPROJ_EXPECTED_BYTES {
+        if mmproj_is_legacy && *name == MMPROJ_GGUF && e.size() as i64 != MMPROJ_EXPECTED_BYTES {
             db::log_event(conn, "index", "warning", &format!("OCR-пак: размер {} — {} Б, ожидалось {} Б", name, e.size(), MMPROJ_EXPECTED_BYTES), None);
         }
     }
@@ -186,12 +275,20 @@ pub fn pack_install(conn: &Connection, zip_path: &str, set_enabled_to: Option<bo
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).map_err(|e| format!("не создать {}: {e}", dir.display()))?;
     let mut extracted: Vec<(String, u64)> = Vec::new();
-    for name in expected.iter() {
-        let Some(&i) = idx_by_name.get(name) else { continue }; // PACK.json может не быть
+    for name in &expected {
+        let Some(&i) = idx_by_name.get(name) else { continue };
         let mut e = ar.by_index(i).map_err(|err| format!("zip: {err}"))?;
         let mut out = std::fs::File::create(dir.join(name)).map_err(|err| err.to_string())?;
         std::io::copy(&mut e, &mut out).map_err(|err| format!("{name}: {err}"))?;
         extracted.push((name.to_string(), e.size()));
+    }
+    if let (Some(i), Some(v)) = (pack_json_idx, manifest_value.as_ref()) {
+        let mut e = ar.by_index(i).map_err(|err| format!("zip: {err}"))?;
+        let mut out = std::fs::File::create(dir.join(PACK_JSON)).map_err(|err| err.to_string())?;
+        std::io::copy(&mut e, &mut out).map_err(|err| format!("{PACK_JSON}: {err}"))?;
+        extracted.push((PACK_JSON.to_string(), e.size()));
+        // PACK.json кладём в пак как есть — приложение потом читает его (версия, модель)
+        let _ = v;
     }
     for (name, size) in &extracted {
         db::log_event(conn, "index", "info", &format!("OCR-пак: распакован {name} ({} Б)", size), None);
@@ -199,15 +296,12 @@ pub fn pack_install(conn: &Connection, zip_path: &str, set_enabled_to: Option<bo
 
     // 4) SHA-256 по PACK.json (files[] ↔ sha256[]); расхождение — откат
     let mut version = None;
-    if let Some(&i) = idx_by_name.get(PACK_JSON) {
-        let text = {
-            let mut e = ar.by_index(i).map_err(|err| format!("zip: {err}"))?;
-            let mut s = String::new();
-            e.read_to_string(&mut s).map_err(|err| err.to_string())?;
-            s
-        };
-        let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("PACK.json: {e}"))?;
-        version = v.get("version").and_then(|x| x.as_str()).map(|s| s.to_string());
+    if let Some(v) = manifest_value.as_ref() {
+        version = v
+            .get("packVersion")
+            .or_else(|| v.get("version"))
+            .and_then(|x| x.as_str())
+            .map(|s| s.to_string());
         let files = v.get("files").and_then(|x| x.as_array());
         let hashes = v.get("sha256").and_then(|x| x.as_array());
         if let (Some(files), Some(hashes)) = (files, hashes) {
@@ -326,12 +420,13 @@ pub fn ensure_sidecar() -> Result<u16, String> {
     let port = free_port()?;
     let dir = pack_dir();
     let log_path = dir.join(SIDE_LOG);
+    let (gguf_name, mmproj_name) = model_files();
     let mut cmd = std::process::Command::new(dir.join(SERVER_EXE));
+    cmd.arg("-m").arg(dir.join(&gguf_name));
+    if let Some(mp) = &mmproj_name {
+        cmd.arg("--mmproj").arg(dir.join(mp));
+    }
     cmd.args([
-        "-m",
-        dir.join(MODEL_GGUF).to_string_lossy().as_ref(),
-        "--mmproj",
-        dir.join(MMPROJ_GGUF).to_string_lossy().as_ref(),
         "--host",
         "127.0.0.1",
         "--port",
@@ -356,7 +451,8 @@ pub fn ensure_sidecar() -> Result<u16, String> {
     let child = cmd.spawn().map_err(|e| format!("не удалось запустить llama-server: {e}"))?;
     *SIDE.lock().unwrap_or_else(|p| p.into_inner()) = Some(Sidecar { child, port });
     LAST_USE.store(db::now_ms(), Ordering::Relaxed);
-    db::log_event(&db::open(), "index", "info", &format!("OCR sidecar запущен на 127.0.0.1:{port} (RAM ~{RAM_WARNING_GB} ГБ)"), None);
+    let ram_gb = active_model().and_then(|m| m.ram_gb).unwrap_or(RAM_WARNING_GB);
+    db::log_event(&db::open(), "index", "info", &format!("OCR sidecar запущен на 127.0.0.1:{port} (RAM ~{ram_gb} ГБ)"), None);
     match wait_health(port) {
         Ok(()) => Ok(port),
         Err(e) => {

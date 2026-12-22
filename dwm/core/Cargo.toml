@@ -1,0 +1,11 @@
+[package]
+name = "dwm-core"
+version = "0.1.0"
+edition = "2021"
+description = "DWM (DiskWarden Monitor) — общие модели, БД, авторизация"
+
+[dependencies]
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+uuid = { version = "1", features = ["v4"] }

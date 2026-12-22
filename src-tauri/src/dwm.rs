@@ -257,6 +257,21 @@ pub fn apply_install_settings(conn: &rusqlite::Connection) {
                     let _ = db::set_setting(conn, "dwmPort", &p.clamp(1, 65535).to_string());
                 }
             }
+            "webEnabled" | "localApiEnabled" | "mcpEnabled" => {
+                let on = v == "1" || v.eq_ignore_ascii_case("true");
+                let _ = db::set_setting(conn, k, if on { "true" } else { "false" });
+            }
+            // адреса через запятую/точку с запятой/пробел; неверные молча пропускаем —
+            // строгая валидация с сообщениями у JSON-конфигурации (apply_install_config)
+            "webWhitelist" => {
+                let list: Vec<String> = v
+                    .split([',', ';', ' '])
+                    .map(|s| s.trim())
+                    .filter(|s| crate::webaccess::valid_whitelist_entry(s))
+                    .map(String::from)
+                    .collect();
+                let _ = db::set_setting(conn, "webWhitelist", &serde_json::to_string(&list).unwrap_or_else(|_| "[]".into()));
+            }
             _ => {}
         }
     }
@@ -270,4 +285,164 @@ pub fn apply_install_settings(conn: &rusqlite::Connection) {
     }
     // файл с паролем больше не нужен
     let _ = std::fs::remove_file(&path);
+}
+
+/// Одноразовое применение JSON-конфигурации установщика
+/// (`%ProgramData%\DiskWarden\install-config.json`). Схема — docs/SERVER-INSTALL.md:
+/// плоский объект, все поля необязательны. Ошибки валидации собираются и пишутся в
+/// install-config-error.log + журнал; файл при ошибке НЕ удаляется (исправят —
+/// применится при следующем старте). При успехе применяется и удаляется.
+pub fn apply_install_config(conn: &rusqlite::Connection) {
+    let Some(dir) = db::data_dir() else { return };
+    let path = dir.join("install-config.json");
+    let Ok(text) = std::fs::read_to_string(&path) else { return };
+    let _ = std::fs::remove_file(dir.join("install-config-error.log"));
+    let value: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(e) => return finish_config_error(conn, &dir, &format!("JSON не разобран: {e}")),
+    };
+    let Some(obj) = value.as_object() else {
+        return finish_config_error(conn, &dir, "Ожидался JSON-объект с полями конфигурации — схема в docs/SERVER-INSTALL.md");
+    };
+    let mut errors: Vec<String> = Vec::new();
+
+    fn bool_kv(errors: &mut Vec<String>, k: &str, v: &serde_json::Value) -> Option<bool> {
+        match v.as_bool() {
+            Some(b) => Some(b),
+            None => {
+                errors.push(format!("«{k}»: ожидалось true/false, получено {v}"));
+                None
+            }
+        }
+    }
+    fn int_kv(errors: &mut Vec<String>, k: &str, v: &serde_json::Value, min: i64, max: i64) -> Option<i64> {
+        match v.as_i64() {
+            Some(p) if (min..=max).contains(&p) => Some(p),
+            _ => {
+                errors.push(format!("«{k}»: ожидалось целое число от {min} до {max}, получено {v}"));
+                None
+            }
+        }
+    }
+    fn str_kv(errors: &mut Vec<String>, k: &str, v: &serde_json::Value, max: usize) -> Option<String> {
+        match v.as_str() {
+            Some(s) if !s.trim().is_empty() && s.trim().chars().count() <= max => Some(s.trim().to_string()),
+            _ => {
+                errors.push(format!("«{k}»: ожидалась непустая строка до {max} символов"));
+                None
+            }
+        }
+    };
+
+    let mut web_off = false;
+    if let Some(v) = obj.get("webEnabled") {
+        if let Some(b) = bool_kv(&mut errors, "webEnabled", v) {
+            web_off = !b;
+        }
+    }
+    if let Some(v) = obj.get("lanAccess") {
+        if let Some(b) = bool_kv(&mut errors, "lanAccess", v) {
+            let _ = db::set_setting(conn, "lanAccess", if b { "true" } else { "false" });
+        }
+    }
+    if let Some(v) = obj.get("webPort") {
+        if let Some(p) = int_kv(&mut errors, "webPort", v, 1024, 65535) {
+            let _ = db::set_setting(conn, "webPort", &p.to_string());
+        }
+    }
+    if let Some(v) = obj.get("localApiEnabled") {
+        if let Some(b) = bool_kv(&mut errors, "localApiEnabled", v) {
+            let _ = db::set_setting(conn, "localApiEnabled", if b { "true" } else { "false" });
+        }
+    }
+    if let Some(v) = obj.get("mcpEnabled") {
+        if let Some(b) = bool_kv(&mut errors, "mcpEnabled", v) {
+            let _ = db::set_setting(conn, "mcpEnabled", if b { "true" } else { "false" });
+        }
+    }
+    if let Some(v) = obj.get("apiEnabled") {
+        if let Some(b) = bool_kv(&mut errors, "apiEnabled", v) {
+            let _ = db::set_setting(conn, "apiEnabled", if b { "true" } else { "false" });
+        }
+    }
+    if let Some(v) = obj.get("webPassword") {
+        if let Some(p) = str_kv(&mut errors, "webPassword", v, 128) {
+            let _ = db::set_setting(conn, "webPasswordHash", &crate::webaccess::hash_password(&p));
+        }
+    }
+    if let Some(v) = obj.get("apiKey") {
+        if let Some(p) = str_kv(&mut errors, "apiKey", v, 128) {
+            if p.chars().count() < 16 {
+                errors.push("«apiKey»: ключ короче 16 символов — создайте ключ длиннее или оставьте поле программе".into());
+            } else {
+                let _ = db::set_setting(conn, "apiKey", &p);
+            }
+        }
+    }
+    if let Some(v) = obj.get("dwmServer") {
+        if let Some(p) = str_kv(&mut errors, "dwmServer", v, 255) {
+            let _ = db::set_setting(conn, "dwmServer", &p);
+            let _ = db::set_setting(conn, "dwmStatus", "connecting");
+        }
+    }
+    if let Some(v) = obj.get("dwmPort") {
+        if let Some(p) = int_kv(&mut errors, "dwmPort", v, 1, 65535) {
+            let _ = db::set_setting(conn, "dwmPort", &p.to_string());
+        }
+    }
+    if let Some(v) = obj.get("webWhitelist") {
+        match v.as_array() {
+            Some(list) => {
+                let mut entries: Vec<String> = Vec::new();
+                for (i, x) in list.iter().enumerate() {
+                    match x.as_str().map(|s| s.trim()) {
+                        Some(s) if crate::webaccess::valid_whitelist_entry(s) => entries.push(s.to_string()),
+                        _ => errors.push(format!("«webWhitelist[{i}]»: ожидался IP вида 192.168.1.5 или подсеть 10.0.0.0/24, получено {x}")),
+                    }
+                }
+                if entries.len() == list.len() {
+                    entries.sort();
+                    entries.dedup();
+                    let _ = db::set_setting(conn, "webWhitelist", &serde_json::to_string(&entries).unwrap_or_else(|_| "[]".into()));
+                }
+            }
+            None => errors.push("«webWhitelist»: ожидался массив строк".into()),
+        }
+    }
+    // неизвестные поля не ошибка — просто предупреждение в лог (совместимость вперёд)
+    let known = [
+        "webEnabled", "lanAccess", "webPort", "localApiEnabled", "mcpEnabled", "apiEnabled",
+        "webPassword", "apiKey", "dwmServer", "dwmPort", "webWhitelist",
+    ];
+    let unknown: Vec<&String> = obj.keys().filter(|k| !known.contains(&k.as_str())).collect();
+    if !unknown.is_empty() {
+        errors.insert(0, format!("Неизвестные поля (пропущены): {}", unknown.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")));
+    }
+    if !errors.is_empty() {
+        return finish_config_error(conn, &dir, &errors.join("\n"));
+    }
+    if web_off {
+        // headless «только DWM»: веб и MCP без веба не имеют смысла — гасим
+        let _ = db::set_setting(conn, "localApiEnabled", "false");
+        let _ = db::set_setting(conn, "mcpEnabled", "false");
+    }
+    // доступ из сети: открываем порт в брандмауэре, как делает apply_install_settings
+    let s = db::get_settings(conn);
+    if s.lanAccess {
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = crate::webaccess::set_firewall_rule(&exe, s.webPort as u16, true);
+        }
+    }
+    db::log_event(conn, "system", "info", "Конфигурация install-config.json применена", None);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// Ошибка применения install-config.json: пишем install-config-error.log и журнал,
+/// сам файл оставляем на месте.
+fn finish_config_error(conn: &rusqlite::Connection, dir: &std::path::Path, msg: &str) {
+    let _ = std::fs::write(
+        dir.join("install-config-error.log"),
+        format!("Ошибка применения install-config.json:\n{msg}\nИсправьте файл и перезапустите службу — конфигурация применится при старте.\n"),
+    );
+    db::log_event(conn, "system", "error", "install-config.json не применён — см. install-config-error.log рядом с базой", None);
 }

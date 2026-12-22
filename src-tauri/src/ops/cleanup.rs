@@ -4,10 +4,14 @@ use crate::db::{log_event, now_ms};
 use crate::dto::RealDisk;
 use rusqlite::{params, Connection as Conn};
 use std::fs;
+use std::fs::File;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
 use walkdir::WalkDir;
+use zip::write::FileOptions as ZipWriteOptions;
+use zip::{CompressionMethod, ZipWriter};
 
 use super::dups::scan_duplicates_many;
 use super::{category, fmt_gb, gb_label, mtime_ms, MB};
@@ -536,6 +540,169 @@ pub fn clean_junk(conn: &Conn, cats: &[String], disks: &[RealDisk]) -> (i64, i64
     (freed, files, failed)
 }
 
+/// Безопасная часть имени файла архива из названия правила.
+fn archive_name_part(name: &str) -> String {
+    let s: String = name
+        .chars()
+        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .collect();
+    let s = s.trim_matches('-');
+    if s.is_empty() { "cleanup".to_string() } else { s.chars().take(48).collect() }
+}
+
+/// Путь элемента внутри ZIP — относительный от корня правила, через `/`.
+fn archive_rel_entry(p: &Path, root: &Path) -> String {
+    let rel = p.strip_prefix(root).unwrap_or(p);
+    rel.components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => Some(s.to_string_lossy().to_string()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+struct InternalArchive {
+    enabled: bool,
+    path: String,
+    format: String,
+    level: i64,
+    /// сколько последних архивов хранить (0 — не удалять старые)
+    keep: i64,
+}
+
+/// Оставляет `keep` самых свежих архивов с префиксом имени правила, старые удаляет.
+/// `want_dir=false` — архивы-файлы `.zip`, `true` — папки-копии (без сжатия).
+fn prune_internal_archives(dir: &Path, prefix: &str, keep: i64, want_dir: bool) -> usize {
+    if keep <= 0 {
+        return 0;
+    }
+    let mut found: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    if let Ok(rd) = fs::read_dir(dir) {
+        for e in rd.filter_map(|e| e.ok()) {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().to_string();
+            if !name.starts_with(prefix) {
+                continue;
+            }
+            let is_dir = p.is_dir();
+            if is_dir != want_dir {
+                continue;
+            }
+            if !is_dir && !name.to_ascii_lowercase().ends_with(".zip") {
+                continue;
+            }
+            let ts = fs::metadata(&p).and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+            found.push((ts, p));
+        }
+    }
+    found.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut removed = 0;
+    for (_, p) in found.into_iter().skip(keep as usize) {
+        let ok = if p.is_dir() { fs::remove_dir_all(&p).is_ok() } else { fs::remove_file(&p).is_ok() };
+        if ok {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Встроенная архивация удаляемых файлов: копия в папку или ZIP (уровень 0 — без сжатия).
+/// Возвращает путь созданного архива/папки или Err — тогда очистка должна быть отменена.
+fn archive_internal_files(root: &Path, name: &str, cfg: &InternalArchive, items: &[(PathBuf, String, u64)]) -> Result<Option<String>, String> {
+    if items.is_empty() {
+        return Ok(None);
+    }
+    let raw_path = cfg.path.trim();
+    if raw_path.is_empty() {
+        return Err("не указана папка архива".to_string());
+    }
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+    let base_name = archive_name_part(name);
+    if cfg.format == "copy" {
+        let dest_parent = PathBuf::from(raw_path);
+        fs::create_dir_all(&dest_parent).map_err(|e| format!("не удалось создать папку {}: {e}", dest_parent.display()))?;
+        // копия каждого запуска — в отдельной папке-архиве, чтобы работало хранение N архивов
+        let mut dest_root = dest_parent.join(format!("{base_name}-{stamp}"));
+        let mut n = 2;
+        while dest_root.exists() {
+            dest_root = dest_parent.join(format!("{base_name}-{stamp}-{n}"));
+            n += 1;
+        }
+        fs::create_dir_all(&dest_root).map_err(|e| format!("не удалось создать папку {}: {e}", dest_root.display()))?;
+        for (p, _fname, _len) in items {
+            let rel = p
+                .strip_prefix(root)
+                .map(|r| r.to_path_buf())
+                .unwrap_or_else(|_| PathBuf::from(p.file_name().unwrap_or_default()));
+            let dest = dest_root.join(&rel);
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent).map_err(|e| format!("не удалось создать папку {}: {e}", parent.display()))?;
+            }
+            fs::copy(p, &dest).map_err(|e| format!("не удалось скопировать {} в {}: {e}", p.display(), dest.display()))?;
+        }
+        prune_internal_archives(&dest_parent, &base_name, cfg.keep, true);
+        return Ok(Some(dest_root.to_string_lossy().to_string()));
+    }
+
+    // ZIP: путь может быть как папкой (тогда имя архива создаётся само), так и файлом *.zip
+    let path_obj = PathBuf::from(raw_path);
+    let is_file = raw_path.to_ascii_lowercase().ends_with(".zip");
+    let target = if is_file {
+        path_obj.clone()
+    } else {
+        fs::create_dir_all(&path_obj).map_err(|e| format!("не удалось создать папку {}: {e}", path_obj.display()))?;
+        let mut candidate = path_obj.join(format!("{base_name}-{stamp}.zip"));
+        let mut n = 2;
+        while candidate.exists() {
+            candidate = path_obj.join(format!("{base_name}-{stamp}-{n}.zip"));
+            n += 1;
+        }
+        candidate
+    };
+    if let Some(parent) = target.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| format!("не удалось создать папку {}: {e}", parent.display()))?;
+        }
+    }
+    let tmp = target.with_extension(format!("zip.tmp-{}", now_ms()));
+    let file = File::create(&tmp).map_err(|e| format!("не удалось создать архив {}: {e}", tmp.display()))?;
+    let method = if cfg.level <= 0 { CompressionMethod::Stored } else { CompressionMethod::Deflated };
+    let mut opt = ZipWriteOptions::default().compression_method(method);
+    if cfg.level > 0 {
+        opt = opt.compression_level(Some(cfg.level as i32));
+    }
+    let write_res = (|| -> Result<(), String> {
+        let mut zw = ZipWriter::new(file);
+        for (p, _fname, _len) in items {
+            let entry = archive_rel_entry(p, root);
+            if entry.is_empty() {
+                continue;
+            }
+            zw.start_file(entry.as_str(), opt).map_err(|e| format!("не удалось начать файл {entry} в архиве: {e}"))?;
+            let mut f = File::open(p).map_err(|e| format!("не удалось открыть {}: {e}", p.display()))?;
+            io::copy(&mut f, &mut zw).map_err(|e| format!("не удалось записать {entry} в архив: {e}"))?;
+        }
+        zw.finish().map(|_| ()).map_err(|e| format!("не удалось завершить архив: {e}"))
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if target.exists() {
+        let _ = fs::remove_file(&target);
+    }
+    fs::rename(&tmp, &target).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("не удалось сохранить архив {}: {e}", target.display())
+    })?;
+    // если путь — папка, подчищаем старые архивы этого правила (если путь — конкретный *.zip, не трогаем чужое)
+    if !is_file {
+        prune_internal_archives(&path_obj, &base_name, cfg.keep, false);
+    }
+    Ok(Some(target.to_string_lossy().to_string()))
+}
+
 pub fn run_cleanup_rule(conn: &Conn, rule_id: &str, reason: &str) -> Option<(i64, i64)> {
     // правило может требовать АРХИВАЦИЮ перед очисткой (archiveRuleId → ArchiveRule):
     // сначала переносим файлы по архив-правилу, затем выполняем саму очистку
@@ -611,7 +778,8 @@ pub fn run_cleanup_rule(conn: &Conn, rule_id: &str, reason: &str) -> Option<(i64
         .ok()?;
     let (name, path, file_types, older_days, include_sub, del_empty) = rule;
 
-    let root = PathBuf::from(&path);
+    let resolved = crate::disks::resolve_net_path(&path);
+    let root = PathBuf::from(&resolved);
     if !root.is_dir() {
         let msg = format!("Правило «{name}»: каталог {path} недоступен");
         log_event(conn, "cleanup", "error", &msg, None);
@@ -624,11 +792,43 @@ pub fn run_cleanup_rule(conn: &Conn, rule_id: &str, reason: &str) -> Option<(i64
 
     let depth = if include_sub { 32 } else { 1 };
     let cutoff = older_days.map(|d| now_ms() - d * 86_400_000);
-    let mut freed = 0i64;
-    let mut files = 0i64;
-    let mut samples: Vec<String> = Vec::new();
-    let mut empty_dirs: Vec<PathBuf> = Vec::new();
+    let (archive_enabled, archive_path, archive_format, archive_level, archive_keep): (bool, String, String, i64, i64) = conn
+        .query_row(
+            "SELECT archiveEnabled, archivePath, archiveFormat, archiveLevel, archiveKeep FROM CleanupRule WHERE id=?1",
+            [rule_id],
+            |r| {
+                Ok((
+                    r.get::<_, Option<bool>>(0)?.unwrap_or(false),
+                    r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                    r.get::<_, Option<String>>(2)?.unwrap_or_else(|| "zip".into()),
+                    r.get::<_, Option<i64>>(3)?.unwrap_or(6),
+                    r.get::<_, Option<i64>>(4)?.unwrap_or(5),
+                ))
+            },
+        )
+        .unwrap_or((false, String::new(), "zip".to_string(), 6, 5));
+    let internal_archive = InternalArchive {
+        enabled: archive_enabled,
+        path: archive_path,
+        format: if archive_format == "copy" { "copy".to_string() } else { "zip".to_string() },
+        level: archive_level.clamp(0, 9),
+        keep: archive_keep.max(0),
+    };
+    let cancel_with = |err: &str| -> Option<(i64, i64)> {
+        let msg = format!("Правило «{name}» ({reason}): архивация не выполнена — {err}. Очистка отменена, файлы не удалены");
+        log_event(conn, "cleanup", "error", &msg, None);
+        let _ = conn.execute(
+            "UPDATE CleanupRule SET lastRunAt=?1, lastRunResult=?2 WHERE id=?3",
+            params![now_ms(), msg, rule_id],
+        );
+        Some((0, 0))
+    };
+    if internal_archive.enabled && internal_archive.path.trim().is_empty() {
+        return cancel_with("не указана папка для архивации");
+    }
 
+    // собираем кандидатов до архивации (чтобы архив не попал под удаление при вложенной папке)
+    let mut candidates: Vec<(PathBuf, String, u64)> = Vec::new();
     for e in WalkDir::new(&root)
         .max_depth(depth)
         .into_iter()
@@ -648,12 +848,40 @@ pub fn run_cleanup_rule(conn: &Conn, rule_id: &str, reason: &str) -> Option<(i64
                     continue;
                 }
             }
-            if fs::remove_file(p).is_ok() {
-                freed += md.len() as i64;
-                files += 1;
-                if samples.len() < 10 {
-                    samples.push(fname.clone());
-                }
+            candidates.push((p.to_path_buf(), fname, md.len()));
+        }
+    }
+
+    let mut archived_note = String::new();
+    if internal_archive.enabled && !candidates.is_empty() {
+        match archive_internal_files(&root, &name, &internal_archive, &candidates) {
+            Ok(Some(dest)) => {
+                archived_note = format!(", архивировано файлов: {} → {dest}", candidates.len());
+                log_event(
+                    conn,
+                    "archive",
+                    "success",
+                    &format!("Правило «{name}» ({reason}): перед очисткой архивировано {} файлов → {dest}", candidates.len()),
+                    None,
+                );
+            }
+            Ok(None) => {}
+            Err(e) => return cancel_with(&e),
+        }
+    }
+
+    let mut freed = 0i64;
+    let mut files = 0i64;
+    let mut deleted: Vec<(String, i64)> = Vec::new();
+    let mut deleted_truncated = false;
+    for (p, fname, len) in &candidates {
+        if fs::remove_file(p).is_ok() {
+            freed += *len as i64;
+            files += 1;
+            if deleted.len() < 200 {
+                deleted.push((fname.clone(), *len as i64));
+            } else {
+                deleted_truncated = true;
             }
         }
     }
@@ -673,15 +901,26 @@ pub fn run_cleanup_rule(conn: &Conn, rule_id: &str, reason: &str) -> Option<(i64
                 let _ = fs::remove_dir(&d);
             }
         }
-        let _ = &mut empty_dirs;
     }
 
     let msg = if files == 0 {
-        format!("Правило «{name}» ({reason}): нечего удалять — папка уже чиста")
+        format!("Правило «{name}» ({reason}): нечего удалять — папка уже чиста{archived_note}")
     } else {
-        format!("Правило «{name}» ({reason}): удалено {files} файлов, освобождено {}", fmt_gb(freed))
+        format!("Правило «{name}» ({reason}): удалено {files} файлов, освобождено {}{archived_note}", fmt_gb(freed))
     };
-    let details = serde_json::to_string(&serde_json::json!({ "freedBytes": freed, "samples": samples })).unwrap_or_default();
+    // Детали: полный список удалённых файлов с размерами (до 200 шт.) — журнал рисует
+    // по нему таблицу «Имя файла / Размер» со строкой «Итого». samples оставлен для
+    // совместимости со старыми записями журнала.
+    let mut details = serde_json::json!({ "freedBytes": freed, "files": files });
+    if !deleted.is_empty() {
+        details["deletedFiles"] = serde_json::json!(
+            deleted.iter().map(|(n, s)| serde_json::json!({ "name": n, "size": s })).collect::<Vec<_>>()
+        );
+        if deleted_truncated {
+            details["deletedTruncated"] = serde_json::json!(true);
+        }
+    }
+    let details = serde_json::to_string(&details).unwrap_or_default();
     log_event(conn, "cleanup", if files == 0 { "info" } else { "success" }, &msg, Some(&details));
     let _ = conn.execute(
         "UPDATE CleanupRule SET lastRunAt=?1, lastRunResult=?2 WHERE id=?3",

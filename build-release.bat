@@ -1,4 +1,5 @@
 @echo off
+break off
 rem ===========================================================================
 rem  DiskWarden - сборка релиза в dst\
 rem
@@ -7,7 +8,7 @@ rem  2) Rust-ядро (Tauri, release) + установщик NSIS
 rem  3) установка + портативная версия (exe + ui\) в dst\
 rem  4) подпись Authenticode сертификатом CN=SuzucaRU из хранилища пользователя
 rem
-rem  Версия берётся из src-tauri\tauri.conf.json - в одном месте, вручную
+rem  Версия берётся из файла VERSION в корне репозитория - в одном месте
 rem  менять ничего не нужно. Ключ аргументы:
 rem     build-release.bat          - полная сборка
 rem     build-release.bat /nosign  - без подписи
@@ -33,11 +34,10 @@ exit /b 1
 :args_done
 
 
-rem ---- версия из tauri.conf.json -------------------------------------------
+rem ---- версия из файла VERSION ---------------------------------------------
 set VERSION=
-for /f "usebackq tokens=* delims=" %%A in (`powershell -NoProfile -Command "(Get-Content -Raw 'src-tauri\tauri.conf.json' | ConvertFrom-Json).version"`) do set VERSION=%%A
-if not defined VERSION (echo [X] Не удалось прочитать версию из src-tauri\tauri.conf.json & exit /b 1)
-for /f "usebackq tokens=* delims=" %%A in (`powershell -NoProfile -Command "(Get-Content -Raw 'package.json' | ConvertFrom-Json).version"`) do set PKGVER=%%A
+set /p "VERSION=" < "VERSION" 2>nul
+if not defined VERSION (echo [X] Не удалось прочитать версию из файла VERSION & exit /b 1)
 echo.
 echo === DiskWarden %VERSION% - сборка релиза ===
 echo.
@@ -66,7 +66,10 @@ if %CLEAN%==1 (
     if exist "src-tauri\target\release" rmdir /s /q "src-tauri\target\release"
 )
 rem запущенный экземпляр блокирует exe - сообщаем, но не убиваем чужой процесс
-tasklist /fi "imagename eq DiskWarden.exe" 2>nul | %SystemRoot%\System32\find.exe /i "DiskWarden.exe" >nul && echo [!] DiskWarden.exe запущен - закройте его, иначе линковка упадёт
+tasklist /fi "imagename eq DiskWarden.exe" >"%TEMP%\dw-tasklist.txt" 2>nul
+%SystemRoot%\System32\find.exe /i "DiskWarden.exe" "%TEMP%\dw-tasklist.txt" >nul 2>&1
+if not errorlevel 1 echo [!] DiskWarden.exe запущен - закройте его, иначе линковка упадёт
+del /q "%TEMP%\dw-tasklist.txt" 2>nul
 pushd src-tauri
 call npx @tauri-apps/cli@2 build || (popd & echo [X] Ошибка сборки Tauri & exit /b 1)
 popd
@@ -76,22 +79,59 @@ set EXE=src-tauri\target\release\diskwarden.exe
 if not exist "%SETUP%" (echo [X] Не найден установщик %SETUP% & exit /b 1)
 if not exist "%EXE%"    (echo [X] Не найден src-tauri\target\release\diskwarden.exe & exit /b 1)
 rem ---- [3/5] служба: отдельный установщик (без GUI) ---------------------
+rem Без powershell: cargo + копирование + makensis + signtool из чистого cmd.
 echo [3/5] Служба: cargo --no-default-features + NSIS
 if exist "dst\DiskWarden-Service-Setup-%VERSION%.exe" del /q "dst\DiskWarden-Service-Setup-%VERSION%.exe" 2>nul
-if %SIGN%==0 goto svc_nosign
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-service-installer.ps1
-if errorlevel 1 goto svc_fail
-goto svc_ok
-:svc_nosign
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-service-installer.ps1 -NoSign
-if errorlevel 1 goto svc_fail
-goto svc_ok
-:svc_fail
-echo [X] Не собрался установщик службы
-exit /b 1
-:svc_ok
+set "NSISEXE=%LOCALAPPDATA%\tauri\NSIS\makensis.exe"
+if not exist "%NSISEXE%" (echo [X] makensis не найден: %LOCALAPPDATA%\tauri\NSIS\makensis.exe & exit /b 1)
+if not exist "%CD%\installer\DiskWardenService.nsi" (echo [X] Не найден installer\DiskWardenService.nsi & exit /b 1)
+rem GUI и служба собираются в один exe: сохраняем GUI-версию, вернём её в конце шага
+set "GUIBAK=%TEMP%\dw-gui-exe-backup.exe"
+set HADGUI=0
+if exist "%EXE%" set HADGUI=1
+if "%HADGUI%"=="1" copy /y "%EXE%" "%GUIBAK%" >nul
+if "%HADGUI%"=="1" if not exist "%GUIBAK%" (echo [X] Не удалось сохранить GUI exe перед сборкой службы & exit /b 1)
+set "STAGE=%TEMP%\dw-service-stage"
+pushd src-tauri
+cargo build --release --no-default-features --bin diskwarden
+if errorlevel 1 (
+    popd
+    goto svc_restore_fail
+)
+popd
+if not exist "%EXE%" goto svc_restore_fail
+if exist "%STAGE%" rmdir /s /q "%STAGE%"
+mkdir "%STAGE%"
+if errorlevel 1 goto svc_restore_fail
+copy /y "%EXE%" "%STAGE%\diskwarden.exe" >nul
+if errorlevel 1 goto svc_restore_fail
+xcopy /e /i /y out "%STAGE%\ui-src" >nul
+if not exist "%STAGE%\ui-src\index.html" goto svc_restore_fail
+if %SIGN%==1 call :sign_file "%STAGE%\diskwarden.exe"
+if %SIGN%==1 if errorlevel 1 goto svc_restore_fail
+"%NSISEXE%" /V2 "/DDWVER=%VERSION%" "/DDW_OUT=%STAGE%\service-setup.exe" "/DDW_EXE=%STAGE%\diskwarden.exe" "/DDW_UI=%STAGE%\ui-src" "/DDW_ASSETS=%CD%\installer\assets" "%CD%\installer\DiskWardenService.nsi"
+if errorlevel 1 goto svc_restore_fail
+if not exist "%STAGE%\service-setup.exe" goto svc_restore_fail
+if %SIGN%==1 call :sign_file "%STAGE%\service-setup.exe"
+if %SIGN%==1 if errorlevel 1 goto svc_restore_fail
+copy /y "%STAGE%\service-setup.exe" "dst\DiskWarden-Service-Setup-%VERSION%.exe" >nul
+if errorlevel 1 goto svc_restore_fail
+rem возвращаем GUI exe: портативная версия собирается из него на шаге 4/5
+if "%HADGUI%"=="1" copy /y "%GUIBAK%" "%EXE%" >nul
+if "%HADGUI%"=="0" if exist "%EXE%" del /q "%EXE%" >nul 2>&1
+if exist "%GUIBAK%" del /q "%GUIBAK%" >nul 2>&1
+if exist "%STAGE%" rmdir /s /q "%STAGE%"
 set SVC_SETUP=dst\DiskWarden-Service-Setup-%VERSION%.exe
 if not exist "%SVC_SETUP%" (echo [X] Не найден установщик службы %SVC_SETUP% & exit /b 1)
+goto svc_done
+:svc_restore_fail
+echo [X] Не собрался установщик службы
+if "%HADGUI%"=="1" copy /y "%GUIBAK%" "%EXE%" >nul
+if "%HADGUI%"=="0" if exist "%EXE%" del /q "%EXE%" >nul 2>&1
+if exist "%GUIBAK%" del /q "%GUIBAK%" >nul 2>&1
+if exist "%STAGE%" rmdir /s /q "%STAGE%"
+exit /b 1
+:svc_done
 
 
 rem ---- [4/5] dst: установка + портативная ----------------------------------
@@ -108,7 +148,7 @@ set PORTDIR=dst\DiskWarden-Portable-%VERSION%
 mkdir "%PORTDIR%"
 copy /y "%EXE%" "%PORTDIR%\DiskWarden.exe" >nul
 xcopy /e /i /y out "%PORTDIR%\ui" >nul
-powershell -NoProfile -Command "Compress-Archive -Path '%PORTDIR%' -DestinationPath 'dst\DiskWarden-Portable-%VERSION%.zip' -Force" || (echo [X] Не удалось упаковать портативную версию & exit /b 1)
+%SystemRoot%\System32\tar.exe -a -c -f "dst\DiskWarden-Portable-%VERSION%.zip" -C dst "DiskWarden-Portable-%VERSION%" || (echo [X] Не удалось упаковать портативную версию & exit /b 1)
 
 rem ---- [5/5] подпись -------------------------------------------------------
 rem Линейная форма с goto: внутри скобочных блоков exit /b после call не выходил
@@ -123,7 +163,7 @@ call :sign_file "%SVC_SETUP%"
 if errorlevel 1 goto fail
 rem пересобираем портативный zip уже с подписанным exe
 copy /y "%EXE%" "%PORTDIR%\DiskWarden.exe" >nul
-powershell -NoProfile -Command "Compress-Archive -Path '%PORTDIR%' -DestinationPath 'dst\DiskWarden-Portable-%VERSION%.zip' -Force"
+%SystemRoot%\System32\tar.exe -a -c -f "dst\DiskWarden-Portable-%VERSION%.zip" -C dst "DiskWarden-Portable-%VERSION%"
 if errorlevel 1 goto fail
 goto signed
 :nosign

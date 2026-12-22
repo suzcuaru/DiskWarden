@@ -78,8 +78,43 @@ pub struct DiskSmart {
     pub healthy: Option<bool>,
     pub attrs: Vec<SmartDTO>,
     pub drive_life: Option<DriveLifeDTO>,
-    /// Откуда получены данные: "ata", "wmi", "nvme", "temperature"
+    /// Откуда получены данные: "ata", "wmi", "nvme", "temperature", "unavailable"
     pub source: String,
+    /// Виртуальный диск (гипервизор не пробрасывает SMART физического накопителя)
+    pub virtual_disk: bool,
+    /// Причина недоступности SMART: "virtual_disk", "removable", "driver", "no_data"
+    pub unavailable_reason: Option<String>,
+}
+
+/// Эвристика виртуального диска по модели/PNP-ID (Hyper-V, VMware, KVM/QEMU, VirtualBox, Xen).
+pub fn is_virtual_disk(model: &str, pnp: &str) -> bool {
+    let m = model.to_ascii_lowercase();
+    let p = pnp.to_ascii_uppercase();
+    const NAME_MARKERS: &[&str] = &[
+        "virtual", "vmware", "vbox", "qemu", "virtio", "hyper-v", "xen", "bochs", "red hat",
+    ];
+    if NAME_MARKERS.iter().any(|k| m.contains(k)) {
+        return true;
+    }
+    const PNP_MARKERS: &[&str] = &[
+        "VEN_15AD", "VEN_1AF4", "VEN_80EE", "VEN_5853", "VEN_1234", // VMware / VirtIO / VirtualBox / QEMU
+        "VEN_MSFT", "ACPI\\VPC", // Hyper-V
+    ];
+    PNP_MARKERS.iter().any(|k| p.contains(k))
+}
+
+fn unavailable_smart(virtual_disk: bool, reason: &str) -> DiskSmart {
+    DiskSmart {
+        serial: String::new(),
+        temperature_c: None,
+        smart_supported: false,
+        healthy: None,
+        attrs: vec![],
+        drive_life: None,
+        source: "unavailable".into(),
+        virtual_disk,
+        unavailable_reason: Some(reason.to_string()),
+    }
 }
 
 fn dbg(msg: &str) {
@@ -284,6 +319,8 @@ fn build_ata(attrs: Vec<Attr>, thr: &HashMap<u8, u8>, temp_ioctl: Option<i64>, m
         attrs: rows,
         drive_life: if has_life { Some(drive_life) } else { None },
         source: source.to_string(),
+        virtual_disk: false,
+        unavailable_reason: None,
     }
 }
 
@@ -343,6 +380,8 @@ pub fn build_nvme(log: &[u8; 512], temp_ioctl: Option<i64>) -> DiskSmart {
         attrs,
         drive_life: Some(life),
         source: "nvme".into(),
+        virtual_disk: false,
+        unavailable_reason: None,
     }
 }
 
@@ -678,13 +717,17 @@ pub fn read_all() -> HashMap<String, DiskSmart> {
 
     let mut phys: HashMap<u32, DiskSmart> = HashMap::new();
     for d in &drives {
+        let virtual_disk = is_virtual_disk(&d.model, &d.pnp);
         // флешки и карты памяти SMART не отдают
         if d.pnp.to_uppercase().starts_with("USBSTOR") {
+            phys.insert(d.index, unavailable_smart(virtual_disk, "removable"));
             continue;
         }
         unsafe {
             let Some(h) = open_path(&format!(r"\\.\PhysicalDrive{}", d.index), FILE_READ_ATTRIBUTES) else {
                 dbg(&format!("PD{}: не открывается", d.index));
+                let reason = if virtual_disk { "virtual_disk" } else { "driver" };
+                phys.insert(d.index, unavailable_smart(virtual_disk, reason));
                 continue;
             };
             let temp = temperature_ioctl(h);
@@ -747,6 +790,8 @@ pub fn read_all() -> HashMap<String, DiskSmart> {
                         attrs: vec![],
                         drive_life: None,
                         source: "temperature".into(),
+                        virtual_disk,
+                        unavailable_reason: None,
                     });
                     source = "temperature";
                 }
@@ -758,9 +803,14 @@ pub fn read_all() -> HashMap<String, DiskSmart> {
                         s.temperature_c = temp;
                     }
                     s.source = source.to_string();
+                    s.virtual_disk = virtual_disk;
                     phys.insert(d.index, s);
                 }
-                None => dbg(&format!("PD{} ({}) [{}]: SMART недоступен", d.index, d.model, d.pnp)),
+                None => {
+                    dbg(&format!("PD{} ({}) [{}]: SMART недоступен", d.index, d.model, d.pnp));
+                    let reason = if virtual_disk { "virtual_disk" } else { "driver" };
+                    phys.insert(d.index, unavailable_smart(virtual_disk, reason));
+                }
             }
         }
     }
@@ -825,7 +875,9 @@ pub fn smart_for(letter: &str) -> DiskSmart {
         healthy: None,
         attrs: vec![],
         drive_life: None,
-        source: String::new(),
+        source: "unavailable".into(),
+        virtual_disk: false,
+        unavailable_reason: Some("no_data".into()),
     });
     // пустой снимок не кэшируем: первые секунды после запуска WMI может быть не готов
     if !map.is_empty() {
@@ -842,6 +894,18 @@ pub fn invalidate() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detects_virtual_disks() {
+        assert!(is_virtual_disk("Msft Virtual Disk", "SCSI\\DISK&VEN_MSFT&PROD_VIRTUAL_DISK"));
+        assert!(is_virtual_disk("VMware Virtual disk", "SCSI\\DISK&VEN_VMWARE"));
+        assert!(is_virtual_disk("QEMU HARDDISK", "SCSI\\DISK&VEN_QEMU&PROD_HARDDISK"));
+        assert!(is_virtual_disk("VBOX HARDDISK", ""));
+        assert!(is_virtual_disk("Red Hat VirtIO", ""));
+        assert!(is_virtual_disk("", "PCI\\VEN_15AD&DEV_07B0"));
+        assert!(!is_virtual_disk("Samsung SSD 980 PRO", "SCSI\\DISK&VEN_NVME&PROD_SAMSUNG"));
+        assert!(!is_virtual_disk("WDC WD10EZEX", "IDE\\DISK&VEN_WDC"));
+    }
 
     #[test]
     fn parse_attrs_reads_records() {

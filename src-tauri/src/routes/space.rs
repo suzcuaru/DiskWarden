@@ -148,6 +148,43 @@ pub(crate) async fn api_space_scan(State(_st): State<SharedState>, body: Option<
     space_cache_store(&scan);
     Json(serde_json::to_value(&scan).unwrap_or(json!({}))).into_response()
 }
+/// Типы файлов выбранной папки (рекурсивно) — редактор правил: кнопка «Типы из
+/// папки» и оценка «сколько освободится». Полный скан тома не требуется.
+pub(crate) async fn api_space_exts_dir(body: Option<Json<Value>>) -> Response {
+    let Json(body) = body.unwrap_or(Json(json!({})));
+    let Some(path) = body
+        .get("path")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.to_string())
+    else {
+        return bad("Путь не указан");
+    };
+    match tokio::task::spawn_blocking(move || ops::exts_dir(&path)).await {
+        Ok(Ok(stat)) => Json(serde_json::to_value(&stat).unwrap_or(json!({}))).into_response(),
+        Ok(Err(e)) => bad(&e),
+        Err(_) => bad("Не удалось просканировать папку"),
+    }
+}
+/// Типы файлов тома из кэша анализа (скан не запускается): оценка освобождения
+/// в карточке правила. 404, если анализ места ещё не делался.
+pub(crate) async fn api_space_exts(Query(q): Query<HashMap<String, String>>) -> Response {
+    let Some(disk_id) = q.get("diskId").filter(|s| !s.trim().is_empty()) else {
+        return bad("Диск не указан");
+    };
+    let Some(scan) = space_cache_get(disk_id) else {
+        return not_found("Сначала запустите анализ места — появится оценка");
+    };
+    Json(json!({
+        "diskId": scan.disk_id,
+        "target": scan.target,
+        "totalBytes": scan.total_bytes,
+        "freeBytes": scan.free_bytes,
+        "scannedAt": scan.scanned_at,
+        "exts": scan.ext_stats,
+    }))
+    .into_response()
+}
 
 /// Быстрый обзор одного уровня папок без подсчёта размеров: `read_dir` одного каталога,
 /// без рекурсивного обхода тома. Используется окном очистки — дерево появляется

@@ -44,6 +44,12 @@ pub struct DiskDTO {
     pub freeBytes: i64,
     pub usagePercent: f64,
     pub smartSupported: bool,
+    /// Источник SMART: ata | wmi | nvme | temperature | unavailable
+    pub smartSource: String,
+    /// Причина недоступности SMART: virtual_disk | removable | driver | no_data | network | unsupported_os
+    pub smartUnavailableReason: Option<String>,
+    /// Виртуальный диск (гипервизор не пробрасывает SMART)
+    pub virtualDisk: bool,
     pub health: String,
     pub healthCause: Option<String>,
     pub isSystem: bool,
@@ -52,6 +58,8 @@ pub struct DiskDTO {
     pub scanSlow: bool,
     pub sparkline: Vec<HistoryPoint>,
     pub driveLife: Option<DriveLifeDTO>,
+    pub connected: bool,
+    pub lastSeenAt: Option<i64>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -79,6 +87,8 @@ pub struct SettingsDTO {
     pub autostart: bool,
     pub startMinimized: bool,
     pub confirmCleanup: bool,
+    /// плавные анимации интерфейса (выключение экономит ресурсы)
+    pub animationsEnabled: bool,
     pub rulesPaused: bool,
     pub logRetentionDays: i64,
     pub historyIntervalMin: i64,
@@ -124,6 +134,14 @@ pub struct SettingsDTO {
     pub webPasswordSet: bool,
     /// адреса вида http://192.168.1.10:8477
     pub lanUrls: Vec<String>,
+    /// простой локальный API: доступ с 127.0.0.1 без пароля (выключен — localhost отвечает как сеть)
+    pub local_api_enabled: bool,
+    /// веб-интерфейс включён; false = режим «только DWM» (статика и прочий API закрыты)
+    pub web_enabled: bool,
+    /// белый список IP/CIDR для доступа к веб-интерфейсу из сети (пустой = без ограничения)
+    pub web_whitelist: Vec<String>,
+    /// MCP-сервер включён вручную (endpoint /api/mcp, только localhost)
+    pub mcp_enabled: bool,
     /// API для внешних программ
     pub apiEnabled: bool,
     /// ключ API (пустой, если у запроса нет полного доступа)
@@ -175,6 +193,8 @@ pub struct EngineStats {
 #[derive(Clone, Serialize)]
 pub struct StateDTO {
     pub version: String,
+    /// имя ПК (для шапки веб-версии)
+    pub hostName: String,
     pub disks: Vec<DiskDTO>,
     pub settings: SettingsDTO,
     pub stats: EngineStats,
@@ -214,9 +234,23 @@ pub struct CleanupRuleDTO {
     /// категории мусора для kind = "junk" (пусто — безопасный набор)
     #[serde(default)]
     pub junkCategories: Vec<String>,
-    /// архив-правило, выполняемое перед очисткой (по просьбе пользователя)
+    /// архив-правило, выполняемое перед очисткой (legacy)
     #[serde(default)]
     pub archiveRuleId: Option<String>,
+    /// встроенная архивация удаляемых файлов (kind = "files")
+    #[serde(default)]
+    pub archiveEnabled: bool,
+    #[serde(default)]
+    pub archivePath: String,
+    /// "zip" — архив ZIP; "copy" — без сжатия, копия в папку
+    #[serde(default)]
+    pub archiveFormat: String,
+    /// степень сжатия 0–9 (0 — без сжатия) для ZIP
+    #[serde(default)]
+    pub archiveLevel: i64,
+    /// сколько последних архивов хранить (0 — все)
+    #[serde(default)]
+    pub archiveKeep: i64,
 }
 
 fn default_rule_kind() -> String {
@@ -420,6 +454,9 @@ pub struct FullSearchDTO {
 pub struct OcrPackDTO {
     pub installed: bool,
     pub version: Option<String>,
+    /// название активной модели из манифеста v2 (PACK.json → activeModel), None — классический Xiaomi-OCR-0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     pub path: Option<String>,
     pub missing: Vec<String>,
     /// предупреждение для карточки пака: RAM при инференсе ~0.9 ГБ (§6)
@@ -456,6 +493,15 @@ pub struct RealDisk {
     pub is_system: bool,
     pub temperature_c: Option<i64>,
     pub smart_supported: bool,
+    /// Источник SMART: ata | wmi | nvme | temperature | unavailable
+    #[serde(default)]
+    pub smart_source: String,
+    /// Причина недоступности SMART: virtual_disk | removable | driver | no_data | network | unsupported_os
+    #[serde(default)]
+    pub smart_unavailable_reason: Option<String>,
+    /// Виртуальный диск (гипервизор не пробрасывает SMART)
+    #[serde(default)]
+    pub virtual_disk: bool,
     pub health: String,
     /// Из-за чего статус «Внимание/Критично»: имя SMART-атрибута, «Температура», «Занятость».
     /// serde(default): старый клиент может прислать JSON без поля по IPC.

@@ -3,13 +3,15 @@
 import { t, plural, lazy } from "@/lib/i18n";
 
 import { useCallback, useEffect, useState } from "react";
-import { AlertTriangle, Clock, HardDrive, LogOut, Network, ScrollText, Settings, Sparkles, Usb, X } from "lucide-react";
+import { AlertTriangle, Clock, LogOut, ScrollText, Settings, Sparkles } from "lucide-react";
 import { fmtBytes, fmtIn } from "@/lib/format";
 import { usageLevel, setUsageThresholds, tempLevelTone, toneText, toneFill } from "@/lib/levels";
-import { Badge, ProgressBar, Spinner, TRIGGER_META } from "../app/ui-kit";
+import { Badge, DiskIcon, OsIcon, ProgressBar, Spinner, TRIGGER_META, detectOs } from "../app/ui-kit";
+import { cn } from "@/lib/utils";
 import type { CleanupRuleDTO, DiskDTO, StateDTO } from "@/lib/types";
 import { fetchJson, fetchJsonOk } from "@/lib/client-api";
 import { NativeTips, NoContextMenu } from "../native-tip";
+import { CopyableText } from "../app/copyable-text";
 
 async function post(path: string, body?: unknown) {
   try {
@@ -17,14 +19,6 @@ async function post(path: string, body?: unknown) {
   } catch {
     /* окно могло уже закрыться */
   }
-}
-
-function Logo() {
-  return (
-    <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-success/10">
-      <HardDrive className="h-4 w-4 text-success" />
-    </span>
-  );
 }
 
 /** Фон окна прозрачный — видна только карточка. */
@@ -58,17 +52,18 @@ function DiskRow({ disk, onOpen }: { disk: DiskDTO; onOpen: () => void }) {
   // у сетевых дисков бэкенд пишет «Сеть: имя (X:)» — буква дублируется с иконкой; чистим
   const isNet = disk.kind === "network";
   const cleanName = isNet ? disk.name.replace(/^(Сеть|Network):\s*/i, "").replace(/\s*\([A-Za-zА-Яа-я]:\)$/, "") : disk.name;
-  const Icon = isNet ? Network : disk.driveType === "removable" ? Usb : HardDrive;
+  const iconTone = isNet || disk.kind === "portable" ? "text-info" : disk.driveType === "removable" ? "text-warning" : "text-muted-foreground";
   return (
     <button type="button" id={`tray-disk-${disk.code}`} onClick={onOpen} className="w-full rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-accent/50">
       {/* шапка строки: иконка типа · имя · занято */}
       <span className="flex w-full items-center gap-2 text-xs">
-        <span className={"flex h-5 w-5 shrink-0 items-center justify-center rounded bg-muted " + (isNet ? "text-info" : "text-muted-foreground")}>
-          <Icon className="h-3 w-3" />
+        <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-muted">
+          <DiskIcon kind={disk.kind} driveType={disk.driveType} className={cn("h-3.5 w-3.5", iconTone)} />
         </span>
         <span className="flex min-w-0 items-center gap-1.5">
           <span className="truncate text-foreground">{cleanName}</span>
-          {/* бейдж «системный» убран по просьбе пользователя */}
+          {/* системный диск: значок ОС рядом с именем */}
+          {disk.isSystem && <OsIcon os={detectOs()} className="h-3.5 w-3.5 text-muted-foreground" />}
         </span>
         <span className={"ml-auto shrink-0 " + toneText[usageTone] + " font-mono font-semibold tabular-nums"}>{Math.round(disk.usagePercent)} % </span>
       </span>
@@ -90,9 +85,15 @@ function DiskRow({ disk, onOpen }: { disk: DiskDTO; onOpen: () => void }) {
       {/* модель и серийный номер */}
       {(disk.model || serial) && (
         <span className="mt-0.5 flex w-full items-center gap-1.5 font-mono text-[10px] text-muted-foreground/70">
-          <span className="truncate">
-            {disk.model}
-            {serial && <>  · S/N {serial}</>}
+          <span className="flex min-w-0 items-center gap-1.5">
+            {disk.model && <CopyableText text={disk.model} className="truncate">{disk.model}</CopyableText>}
+            {serial && (
+              <>
+                {disk.model && <span aria-hidden className="shrink-0">·</span>}
+                <span className="shrink-0">S/N</span>
+                <CopyableText text={serial} className="truncate">{serial}</CopyableText>
+              </>
+            )}
           </span>
         </span>
       )}
@@ -163,16 +164,24 @@ function PanelView() {
     return () => clearInterval(t);
   }, [load]);
 
+  // исчезание панели: короткий .dw-exit, затем команда скрыть (compositor-only, reduced-motion гасит)
+  const [hiding, setHiding] = useState(false);
+  const hideWithFade = useCallback(() => {
+    if (hiding) return;
+    setHiding(true);
+    setTimeout(() => post("/api/tray/hide"), 100);
+  }, [hiding]);
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         if (confirmExit) setConfirmExit(false);
-        else post("/api/tray/hide");
+        else hideWithFade();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [confirmExit]);
+  }, [confirmExit, hideWithFade]);
 
   // настраиваемые пороги занятости: панель — отдельное окно со своей копией levels.ts
   const warnPct = state?.settings.usageWarnPercent;
@@ -211,7 +220,11 @@ function PanelView() {
     }
   }, [state, load]);
 
-  const sorted = (state?.disks ?? []).slice().sort((a, b) => Number(b.isSystem) - Number(a.isSystem) || b.usagePercent - a.usagePercent);
+  // в панели трея только реально подключённые диски: запомненные, но отсутствующие (connected=false) скрываем
+  const sorted = (state?.disks ?? [])
+    .filter((d) => d.connected !== false)
+    .slice()
+    .sort((a, b) => Number(b.isSystem) - Number(a.isSystem) || b.usagePercent - a.usagePercent);
   // режим панели: все диски или только системный + проблемные (настройка трея)
   const disks = (state?.settings.trayDisksMode ?? "all") === "issues"
     ? sorted.filter((d) => d.isSystem || d.health === "warning" || d.health === "critical" || usageLevel(d.usagePercent) !== "success")
@@ -223,7 +236,7 @@ function PanelView() {
   return (
     // панель трея всегда тёмная: локальная область видимости .dark поверх системной темы
     <div className="dark h-screen w-screen p-1" id="tray-panel" role="dialog" aria-label={t("Быстрая панель DiskWarden")}>
-      <div className="dw-enter relative flex h-full flex-col overflow-hidden rounded-2xl border border-border bg-card text-foreground shadow-overlay">
+      <div className={cn("dw-enter relative flex h-full flex-col overflow-hidden rounded-2xl border border-border bg-card text-foreground shadow-overlay", hiding && "dw-exit")}>
         {/* кастомные подсказки вместо нативных title (окно трея — отдельный документ) */}
         <NativeTips />
       <NoContextMenu />
@@ -251,9 +264,8 @@ function PanelView() {
         </div>
       )}
         <div className="flex items-center gap-2.5 border-b border-border bg-muted/20 px-4 py-3">
-          <Logo />
           <div className="min-w-0 flex-1">
-            <div className="text-sm font-semibold leading-tight"> DiskWarden </div>
+            <div className="text-sm font-semibold leading-tight">DiskWarden</div>
             <div className="text-[11px] text-muted-foreground">
               {disks.length} {plural(disks.length, "диск", "диска", "дисков")} {t("· свободно")}{" "}{" "}{fmtBytes(freeTotal, 1)}
             </div>
@@ -261,9 +273,6 @@ function PanelView() {
           <Badge variant={paused || warnings.length ? "warning" : "success"}>
             {paused ? t("правила на паузе") : warnings.length ? t("есть предупреждения") : t("всё в порядке")}
           </Badge>
-          <IconBtn id="tray-panel-close" label={t("Закрыть панель")} onClick={() => post("/api/tray/hide")}>
-            <X className="h-4 w-4" />
-          </IconBtn>
         </div>
 
         <div className="app-scroll flex-1 space-y-3 px-2 py-3">

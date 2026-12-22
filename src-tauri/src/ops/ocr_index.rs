@@ -1224,35 +1224,28 @@ impl FloorBoundary for str {
 ///
 /// Возвращает (jobs_done, total_files_updated).
 pub fn watch_incremental(stop: &AtomicBool) -> (usize, usize) {
-    let conn = crate::db::open();
-    let disks: Vec<crate::dto::RealDisk> = {
+    let mut conn = crate::db::open();
+    // (sourceId, target) источников с включённым слежением. RealDisk тут не нужен —
+    // это живое перечисление дисков, а не строка DiskIndex.
+    let disks: Vec<(String, String)> = {
         let mut stmt = conn
-            .prepare("SELECT id, target, kind, watchChanges FROM DiskIndex WHERE watchChanges = 1")
+            .prepare("SELECT id, target FROM DiskIndex WHERE watchChanges = 1")
             .unwrap();
-        let rows = stmt.query_map([], |r| {
-            Ok(crate::dto::RealDisk {
-                id: r.get::<_, String>(0)?,
-                target: r.get::<_, String>(1)?,
-                kind: r.get::<_, String>(2)?,
-                // watchChanges здесь не нужен в RealDisk, но оставим структуру целостной
-                _watchChanges: r.get::<_, i64>(3).unwrap_or(0),
-            })
-        })
-        .filter_map(|r| r.ok())
-        .collect();
-        rows
+        stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map(|rows| rows.filter_map(|r| r.ok()).collect())
+            .unwrap_or_default()
     };
 
     let mut total_updated = 0usize;
     let mut total_skipped = 0usize;
 
-    for disk in &disks {
+    for (source_id, target) in &disks {
         if stop.load(Ordering::Relaxed) {
             break;
         }
 
         // Пропускаем сетевые пути и флешки на начальном этапе (настраивается в Ф3)
-        let root = PathBuf::from(&disk.target);
+        let root = PathBuf::from(target);
 
         // Собираем файлы источника (без БД)
         let (recs, _cloud_skipped) = walk_source(&root, stop);
@@ -1261,17 +1254,18 @@ pub fn watch_incremental(stop: &AtomicBool) -> (usize, usize) {
             continue;
         }
 
-        // Фильтруем: оставляем только те файлы, которые изменились или новые
-        let mut to_index = Vec::new();
+        // Фильтруем: оставляем только те файлы, которые изменились или новые.
+        // Diff читаем из IdxFile — той же таблицы, куда пишет flush_batch.
+        let mut to_index: Vec<&WalkRec> = Vec::new();
         for rec in &recs {
             // Проверяем, изменился ли файл по mtime/size по сравнению с БД
             let mut stmt = conn
                 .prepare(
-                    "SELECT modifiedAt, sizeBytes FROM IndexedFile WHERE sourceId = ?1 AND path = ?2 AND name = ?3",
+                    "SELECT modifiedAt, sizeBytes FROM IdxFile WHERE sourceId = ?1 AND path = ?2 AND name = ?3",
                 )
                 .unwrap();
             let row = stmt
-                .query_row([&disk.id, &rec.path, &rec.name], |r| {
+                .query_row([source_id.as_str(), rec.path.as_str(), rec.name.as_str()], |r| {
                     Ok((
                         r.get::<_, i64>(0)?, // modifiedAt
                         r.get::<_, i64>(1)?, // sizeBytes
@@ -1283,12 +1277,12 @@ pub fn watch_incremental(stop: &AtomicBool) -> (usize, usize) {
                 Some((db_mtime, db_size)) => {
                     // Файл изменился, если mtime или size отличаются
                     if rec.mtime != db_mtime || rec.size != db_size {
-                        to_index.push((rec.clone(), true)); // true = is_new for incremental
+                        to_index.push(rec);
                     }
                 }
                 None => {
                     // Новый файл — обязательно индексируем
-                    to_index.push((rec.clone(), true));
+                    to_index.push(rec);
                 }
             }
         }
@@ -1298,108 +1292,31 @@ pub fn watch_incremental(stop: &AtomicBool) -> (usize, usize) {
             continue;
         }
 
-        // Записываем батч одной транзакцией (паттерн из index_scan)
-        let mut batch = Vec::new();
+        // Простая стратегия watcher'а (МВП Ф3): сносим старые строки источника и
+        // вставляем изменённые/новые файлы заново в состоянии pending — извлечение
+        // текста и OCR подхватит их при следующем скане. Запись — общий flush_batch.
+        let mut batch: Vec<IdxWrite> = Vec::new();
         let mut removed: Vec<String> = Vec::new();
-        for (rec, is_new) in &to_index {
-            let now = db::now_ms();
-            let state = if is_new { "pending" } else { "pending" };
-            let error = None;
-
-            let ok = if *is_new {
-                // INSERT новую запись
-                let id = crate::db::new_id();
-                batch.push(crate::ops::ocr_index::IdxWrite {
-                    id: id.clone(),
-                    is_new: true,
-                    source_id: disk.id.clone(),
-                    path: rec.path.clone(),
-                    name: rec.name.clone(),
-                    ext: rec.ext.clone(),
-                    size: rec.size,
-                    mtime: rec.mtime,
-                    state,
-                    error: error.clone(),
-                    content: None, // позже будет FTS, если текст извлечен
-                });
-            } else {
-                // UPDATE существующей — найти по id не тривиально без полного перебора,
-                // поэтому для простого watcher'a сделаем INSERT с конфликтом risolvido через DELETE старого
-                // (в полной реализации Ф3 нужен более изящный подход, но минимальный — так)
-                // Пометим как update через специальный флаг, здесь оставим как INSERT с new id
-                // (текущая схема DB позволяет дубликаты по sourceId+path+name — надежнее оставить как есть)
-                batch.push(crate::ops::ocr_index::IdxWrite {
-                    id: crate::db::new_id(),
-                    is_new: true, // по факту update через replacement
-                    source_id: disk.id.clone(),
-                    path: rec.path.clone(),
-                    name: rec.name.clone(),
-                    ext: rec.ext.clone(),
-                    size: rec.size,
-                    mtime: rec.mtime,
-                    state,
-                    error,
-                    content: None,
-                });
-            };
-            if !ok {
-                total_skipped += 1;
-            }
+        for rec in &to_index {
+            batch.push(IdxWrite {
+                id: db::new_id(),
+                is_new: true,
+                source_id: source_id.clone(),
+                path: rec.path.clone(),
+                name: rec.name.clone(),
+                ext: rec.ext.clone(),
+                size: rec.size,
+                mtime: rec.mtime,
+                state: "pending",
+                error: None,
+                content: None,
+            });
         }
 
-        // Flush batch (DELETE старых записей этого источника перед вставкой новых)
-        {
-            let _ = conn.execute(
-                "DELETE FROM IdxFile WHERE sourceId = ?1",
-                [&disk.id],
-            );
+        let _ = conn.execute("DELETE FROM IdxFile WHERE sourceId = ?1", [source_id.as_str()]);
+        if let Err(e) = flush_batch(&mut conn, &mut batch, &mut removed) {
+            db::log_event(&conn, "index", "error", &format!("Индексация: батч не записан — {e}"), None);
         }
-        // Теперь вставляем батч
-        let tx = conn.transaction().unwrap();
-        let mut i = 0;
-        for w in &batch {
-            let _ = if w.is_new {
-                tx.execute(
-                    "INSERT INTO IdxFile(id,sourceId,path,name,ext,sizeBytes,modifiedAt,state,error,updatedAt) \
-                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
-                    params![
-                        w.id,
-                        w.source_id,
-                        w.path,
-                        w.name,
-                        w.ext,
-                        w.size,
-                        w.mtime,
-                        w.state,
-                        w.error,
-                        db::now_ms()
-                    ],
-                );
-            } else {
-                // update - проще перезаписать строку по id
-                let _ = tx.execute(
-                    "UPDATE IdxFile SET path=?, name=?, ext=?, sizeBytes=?, modifiedAt=?, state=?, error=?, updatedAt=? WHERE id=?",
-                    params![
-                        w.path,
-                        w.name,
-                        w.ext,
-                        w.size,
-                        w.mtime,
-                        w.state,
-                        w.error,
-                        db::now_ms(),
-                        w.id,
-                    ],
-                );
-            }
-            i += 1;
-            if i % FTS_BATCH == 0 {
-                //_periodic commit to avoid lock timeouts
-                let _ = tx.commit();
-                let tx = conn.transaction().unwrap();
-            }
-        }
-        let _ = tx.commit();
 
         total_updated += to_index.len();
     }

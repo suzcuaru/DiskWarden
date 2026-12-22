@@ -17,6 +17,11 @@ use windows::Win32::Storage::FileSystem::{
 };
 #[cfg(windows)]
 use windows::core::PCWSTR;
+#[cfg(windows)]
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+    REG_SZ, REG_VALUE_TYPE,
+};
 
 // DRIVE_* из winbase.h: 2 = съёмный носитель, 3 = фиксированный диск, 4 = сетевой
 #[cfg(windows)]
@@ -209,6 +214,101 @@ pub fn set_detect_removable(on: bool) {
     DETECT_REMOVABLE.store(on, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// Сопоставления сетевых дисков из HKCU\Network (буква → UNC RemotePath).
+/// Повышенный процесс (другая сессия входа) не видит `net use` пользователя,
+/// но записи реестра HKCU\Network остаются доступны — по ним восстанавливаем
+/// подключённые сетевые диски и переводим пути вида `Z:\...` в UNC.
+#[cfg(windows)]
+pub fn registry_mapped_drives() -> HashMap<char, String> {
+    let mut out = HashMap::new();
+    unsafe {
+        let mut root = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(wide("Network").as_ptr()), 0, KEY_READ, &mut root) != windows::Win32::Foundation::ERROR_SUCCESS {
+            return out;
+        }
+        let mut idx = 0u32;
+        loop {
+            let mut name = [0u16; 64];
+            let mut len = name.len() as u32;
+            let rc = RegEnumKeyExW(root, idx, PWSTR(name.as_mut_ptr()), &mut len, None, PWSTR(std::ptr::null_mut()), None, None);
+            if rc != windows::Win32::Foundation::ERROR_SUCCESS {
+                break;
+            }
+            idx += 1;
+            let sub = from_wide(&name);
+            let letter = match sub.chars().next() {
+                Some(c) if c.is_ascii_alphabetic() => c.to_ascii_uppercase(),
+                _ => continue,
+            };
+            let mut subkey = HKEY::default();
+            if RegOpenKeyExW(root, PCWSTR(wide(&sub).as_ptr()), 0, KEY_READ, &mut subkey) != windows::Win32::Foundation::ERROR_SUCCESS {
+                continue;
+            }
+            let mut rtype = REG_VALUE_TYPE::default();
+            let mut buf = [0u16; 1024];
+            let mut cb = (buf.len() * 2) as u32;
+            let ok = RegQueryValueExW(
+                subkey,
+                PCWSTR(wide("RemotePath").as_ptr()),
+                None,
+                Some(&mut rtype),
+                Some(buf.as_mut_ptr() as *mut u8),
+                Some(&mut cb),
+            ) == windows::Win32::Foundation::ERROR_SUCCESS;
+            let _ = RegCloseKey(subkey);
+            if ok && rtype == REG_SZ {
+                let unc = from_wide(&buf);
+                if !unc.is_empty() {
+                    out.insert(letter, unc);
+                }
+            }
+        }
+        let _ = RegCloseKey(root);
+    }
+    out
+}
+
+#[cfg(not(windows))]
+pub fn registry_mapped_drives() -> HashMap<char, String> {
+    HashMap::new()
+}
+
+/// Перевести путь на отображаемом сетевом диске (`Z:\dir`) в UNC по HKCU\Network.
+/// Пути без буквы диска и локальные буквы возвращаются как есть.
+pub fn resolve_net_path(path: &str) -> String {
+    let bytes = path.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let letter = bytes[0].to_ascii_uppercase() as char;
+        let map = registry_mapped_drives();
+        if let Some(unc) = map.get(&letter) {
+            let rest = &path[2..];
+            return format!("{}{}", unc.trim_end_matches('\\'), rest);
+        }
+    }
+    path.to_string()
+}
+
+/// Сетевой ли путь: UNC (`\\server\share`) или буква сетевого диска.
+pub fn is_network_path(path: &str) -> bool {
+    let p = path.trim();
+    if p.starts_with("\\\\") {
+        return true;
+    }
+    let bytes = p.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let letter = bytes[0].to_ascii_uppercase() as char;
+        if registry_mapped_drives().contains_key(&letter) {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            let root = format!("{}:\\", letter);
+            return unsafe { GetDriveTypeW(PCWSTR(wide(&root).as_ptr())) } == DRIVE_REMOTE;
+        }
+    }
+    false
+}
+
 #[cfg(windows)]
 pub fn enumerate() -> Vec<RealDisk> {
     let mut out = Vec::new();
@@ -217,19 +317,19 @@ pub fn enumerate() -> Vec<RealDisk> {
     let sys_letter = sys_drive.chars().next().unwrap_or('C');
 
     let bits = unsafe { GetLogicalDrives() };
-    if bits == 0 {
-        return out;
-    }
+    let reg_map = registry_mapped_drives();
 
     for i in 0..26u32 {
-        if bits & (1 << i) == 0 {
+        let letter = char::from(b'A' + i as u8);
+        let mapped_unc = reg_map.get(&letter).cloned();
+        let present = bits & (1 << i) != 0;
+        if !present && mapped_unc.is_none() {
             continue;
         }
-        let letter = char::from(b'A' + i as u8);
         let root = format!("{letter}:\\");
         let rootw = wide(&root);
 
-        let dtype = unsafe { GetDriveTypeW(PCWSTR(rootw.as_ptr())) };
+        let dtype = if present { unsafe { GetDriveTypeW(PCWSTR(rootw.as_ptr())) } } else { DRIVE_REMOTE };
         let is_net = dtype == DRIVE_REMOTE;
         let is_fixed = dtype == DRIVE_FIXED;
         let is_removable = dtype == DRIVE_REMOVABLE;
@@ -259,7 +359,7 @@ pub fn enumerate() -> Vec<RealDisk> {
         let mut total: u64 = 0;
         let mut free: u64 = 0;
         let t0 = Instant::now();
-        let ok = unsafe {
+        let mut ok = unsafe {
             GetDiskFreeSpaceExW(
                 PCWSTR(rootw.as_ptr()),
                 None,
@@ -267,6 +367,13 @@ pub fn enumerate() -> Vec<RealDisk> {
                 Some(&mut free),
             )
         };
+        if ok.is_err() {
+            if let Some(unc) = &mapped_unc {
+                let unc_root = format!("{}\\", unc.trim_end_matches('\\'));
+                let uw = wide(&unc_root);
+                ok = unsafe { GetDiskFreeSpaceExW(PCWSTR(uw.as_ptr()), None, Some(&mut total), Some(&mut free)) };
+            }
+        }
         let latency = t0.elapsed().as_secs_f64() * 1000.0;
         let reachable = ok.is_ok() && total > 0;
         let mut total = total as i64;
@@ -290,7 +397,7 @@ pub fn enumerate() -> Vec<RealDisk> {
             let unc = if rc == NO_ERROR || rc == ERROR_MORE_DATA {
                 from_wide(&buf)
             } else {
-                root.clone()
+                mapped_unc.clone().unwrap_or_else(|| root.clone())
             };
             let code = format!("net-{:08x}", simple_hash(&unc));
             (unc, Some("SMB".into()), code)
@@ -321,6 +428,20 @@ pub fn enumerate() -> Vec<RealDisk> {
 
         let temperature = if is_net { None } else { smart.temperature_c };
         let smart_supported = !is_net && smart.smart_supported;
+        // Диагностика SMART: источник, признак виртуального диска и причина недоступности.
+        let smart_source = if is_net { "unavailable".to_string() }
+            else if smart.source.is_empty() { "unavailable".to_string() }
+            else { smart.source.clone() };
+        let smart_unavailable_reason = if is_net {
+            Some("network".to_string())
+        } else if is_removable && !smart.smart_supported {
+            smart.unavailable_reason.clone().or_else(|| Some("removable".to_string()))
+        } else if !smart.smart_supported && smart_source == "unavailable" {
+            smart.unavailable_reason.clone().or_else(|| Some("driver".to_string()))
+        } else {
+            smart.unavailable_reason.clone()
+        };
+        let virtual_disk = smart.virtual_disk;
 
         let usage_pct = if total > 0 { used as f64 * 100.0 / total as f64 } else { 0.0 };
         let health = if is_net || !reachable {
@@ -395,6 +516,9 @@ pub fn enumerate() -> Vec<RealDisk> {
             is_system: letter.eq_ignore_ascii_case(&sys_letter),
             temperature_c: temperature,
             smart_supported,
+            smart_source,
+            smart_unavailable_reason,
+            virtual_disk,
             health,
             health_cause,
             latency_ms: (latency * 10.0).round() / 10.0,
@@ -466,6 +590,9 @@ pub fn enumerate() -> Vec<RealDisk> {
             is_system,
             temperature_c: None,
             smart_supported: false,
+            smart_source: "unavailable".into(),
+            smart_unavailable_reason: Some("unsupported_os".into()),
+            virtual_disk: false,
             health: "unknown".into(),
             health_cause: None,
             latency_ms: 0.0,

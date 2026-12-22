@@ -31,6 +31,15 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="ru" suppressHydrationWarning>
+      <head>
+        {/* Главное окно (Tauri, путь /) помечаем до гидрации: окно прозрачно —
+            CSS рисует скруглённые углы. Веб и окна /tray /space /cleanup — без атрибута. */}
+        <script
+          dangerouslySetInnerHTML={{
+            __html: `try{if("__TAURI_INTERNALS__" in window&&location.pathname==="/"){document.documentElement.dataset.dwDesktop="1"}else{delete document.documentElement.dataset.dwDesktop}}catch(e){}`,
+          }}
+        />
+      </head>
       <body className={`${geistSans.variable} ${geistMono.variable} antialiased bg-background text-foreground`}>
         <ThemeProvider attribute="class" defaultTheme="dark" enableSystem disableTransitionOnChange>
           {children}

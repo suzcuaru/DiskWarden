@@ -352,9 +352,17 @@ pub(crate) async fn api_rules_post(State(st): State<SharedState>, body: Option<J
         .map(str::trim)
         .filter(|s| !s.is_empty() && crate::engine::parse_hm(s).is_some())
         .map(String::from);
-    let _ = conn.execute(
-        "INSERT INTO CleanupRule(id,name,diskId,path,fileTypes,olderThanDays,triggerType,intervalHours,usagePercent,freeSpaceMb,includeSubfolders,deleteEmptyFolders,enabled,createdAt,kind,diskIds,junkCategories,scheduleDays,scheduleTime,archiveRuleId)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
+    // встроенная архивация удаляемых файлов
+    let archive_enabled = body.get("archiveEnabled").and_then(|v| v.as_bool()).unwrap_or(false);
+    let archive_path = body.get("archivePath").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+    // колонка NOT NULL DEFAULT '' — пустая строка вместо NULL
+    let archive_path = if archive_enabled { archive_path.unwrap_or_default() } else { String::new() };
+    let archive_format = body.get("archiveFormat").and_then(|v| v.as_str()).filter(|s| *s == "zip" || *s == "copy").unwrap_or("zip").to_string();
+    let archive_level = body.get("archiveLevel").and_then(|v| v.as_i64()).filter(|n| (0..=9).contains(n)).unwrap_or(6);
+    let archive_keep = body.get("archiveKeep").and_then(|v| v.as_i64()).filter(|n| *n >= 0).unwrap_or(5);
+    if let Err(e) = conn.execute(
+        "INSERT INTO CleanupRule(id,name,diskId,path,fileTypes,olderThanDays,triggerType,intervalHours,usagePercent,freeSpaceMb,includeSubfolders,deleteEmptyFolders,enabled,createdAt,kind,diskIds,junkCategories,scheduleDays,scheduleTime,archiveRuleId,archiveEnabled,archivePath,archiveFormat,archiveLevel,archiveKeep)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25)",
         params![
             id, name,
             body.get("diskId").and_then(|v| v.as_str()).filter(|s| !s.is_empty()),
@@ -375,8 +383,15 @@ pub(crate) async fn api_rules_post(State(st): State<SharedState>, body: Option<J
             sched_days,
             sched_time,
             body.get("archiveRuleId").and_then(|v| v.as_str()).filter(|s| !s.is_empty()),
+            archive_enabled,
+            archive_path,
+            archive_format,
+            archive_level,
+            archive_keep,
         ],
-    );
+    ) {
+        return err(&format!("Не удалось создать правило: {e}"), StatusCode::INTERNAL_SERVER_ERROR);
+    }
     db::log_event(&conn, "system", "info", &format!("Создано правило очистки «{name}» → {path}"), None);
     let disks = crate::disks::enumerate();
     match conn.query_row(&format!("SELECT {RULE_COLS} FROM CleanupRule WHERE id=?1"), [&id], |r| rule_dto(&disks, r)) {
@@ -409,6 +424,23 @@ pub(crate) async fn api_rule_put(State(st): State<SharedState>, Path(id): Path<S
     if let Some(v) = body.get("archiveRuleId") {
         let d: Option<String> = v.as_str().filter(|s| !s.is_empty()).map(String::from);
         add(&mut sets, &mut vals, "archiveRuleId", Box::new(d));
+    }
+    if let Some(v) = body.get("archiveEnabled").and_then(|v| v.as_bool()) {
+        add(&mut sets, &mut vals, "archiveEnabled", Box::new(v));
+    }
+    if let Some(v) = body.get("archivePath") {
+        let p = v.as_str().map(str::trim).unwrap_or("");
+        add(&mut sets, &mut vals, "archivePath", Box::new(p.to_string()));
+    }
+    if let Some(v) = body.get("archiveFormat").and_then(|v| v.as_str()) {
+        let f = if v == "copy" { "copy" } else { "zip" };
+        add(&mut sets, &mut vals, "archiveFormat", Box::new(f.to_string()));
+    }
+    if let Some(v) = body.get("archiveLevel").and_then(|v| v.as_i64()) {
+        add(&mut sets, &mut vals, "archiveLevel", Box::new(v.clamp(0, 9)));
+    }
+    if let Some(v) = body.get("archiveKeep").and_then(|v| v.as_i64()) {
+        add(&mut sets, &mut vals, "archiveKeep", Box::new(v.max(0)));
     }
     if let Some(v) = body.get("path").and_then(|v| v.as_str()) {
         add(&mut sets, &mut vals, "path", Box::new(v.trim().to_string()));
@@ -456,7 +488,9 @@ pub(crate) async fn api_rule_put(State(st): State<SharedState>, Path(id): Path<S
     if !sets.is_empty() {
         let sql = format!("UPDATE CleanupRule SET {} WHERE id=?", sets.join(","));
         vals.push(Box::new(id.clone()));
-        let _ = conn.execute(&sql, rusqlite::params_from_iter(vals.iter().map(|b| b.as_ref())));
+        if let Err(e) = conn.execute(&sql, rusqlite::params_from_iter(vals.iter().map(|b| b.as_ref()))) {
+            return err(&format!("Не удалось сохранить правило: {e}"), StatusCode::INTERNAL_SERVER_ERROR);
+        }
     }
     Json(json!({ "ok": true, "id": id })).into_response()
 }
@@ -474,6 +508,18 @@ pub(crate) async fn api_rule_delete(State(st): State<SharedState>, Path(id): Pat
 
 pub(crate) async fn api_rule_run(State(st): State<SharedState>, Path(id): Path<String>) -> Response {
     let conn = st.db.0.lock().unwrap_or_else(|p| p.into_inner());
+    let meta: Option<(Option<String>, String)> = conn
+        .query_row("SELECT diskId, path FROM CleanupRule WHERE id=?1", [&id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .ok();
+    let Some((disk_id, path)) = meta else {
+        return not_found("Правило не найдено");
+    };
+    let disks = crate::disks::enumerate();
+    let net_disk = disk_id.as_deref().map(|d| disks.iter().any(|x| x.id == d && x.kind == "network")).unwrap_or(false);
+    if net_disk || crate::disks::is_network_path(&path) {
+        db::enqueue_client_job(&conn, "cleanup", &id, "вручную из панели");
+        return Json(json!({ "ok": true, "freedBytes": 0, "filesDeleted": 0, "queued": true })).into_response();
+    }
     match ops::run_cleanup_rule(&conn, &id, "вручную из панели") {
         Some((freed, files)) => Json(json!({ "ok": true, "freedBytes": freed, "filesDeleted": files })).into_response(),
         None => not_found("Правило не найдено"),

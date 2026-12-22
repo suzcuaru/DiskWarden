@@ -775,7 +775,7 @@ export function SpaceAnalyzerDialog({
         testId="space-analyzer"
         closeId="btn-space-close"
         closeLabel={scanning ? t("Отменить анализ и закрыть") : undefined}
-        size="xl"
+        size="2xl"
         expandable={!embedded}
         embedded={embedded}
         onWindowAction={onWindowAction}
@@ -783,22 +783,56 @@ export function SpaceAnalyzerDialog({
         hideClose={embedded && !onWindowAction}
         className={embedded ? undefined : "bg-card/95"}
         // в отдельном окне тело — flex-колонка: дерево занимает всю оставшуюся высоту
-        bodyClassName={embedded ? "flex flex-col" : undefined}
-        icon={
-          <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-info/10">
-            <PieChart className="h-4 w-4 text-info" />
-          </span>
-        }
+        bodyClassName={embedded ? "flex flex-col" : "flex min-h-0 flex-col"}
+        icon={<PieChart className="h-5 w-5 shrink-0 text-info" />}
         title={t("Анализ места — {v1}", { v1: disk.name })}
-        description={t("Структура папок и размеры — {v1}", { v1: disk.target })}
+        headerExtra={
+          // поиск по дереву и пересканирование живут в шапке модалки — тело свободно под дерево
+          <div className="ml-auto flex items-center gap-2 pr-1">
+            {scan && (
+              <>
+                {scan.cancelled && <span className="text-[11px] font-medium text-warning">{t("Частично")}</span>}
+                <input
+                  type="search"
+                  id="space-filter"
+                  value={filter}
+                  onChange={(e) => setFilter(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape" && filter) {
+                      e.stopPropagation();
+                      setFilter("");
+                    }
+                  }}
+                  placeholder={t("Найти по имени")}
+                  aria-label={t("Найти по имени")}
+                  className="h-8 w-64 rounded-md border border-input bg-background px-2.5 text-xs text-foreground outline-none placeholder:text-muted-foreground focus:border-ring"
+                />
+              </>
+            )}
+          </div>
+        }
+        headerActions={
+          <Button
+            id="btn-space-rescan"
+            variant="ghost"
+            size="icon"
+            aria-label={t("Пересканировать")}
+            onClick={() => void runScan(true)}
+            disabled={deleting || scanning}
+            className="h-8 w-8"
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+          </Button>
+        }
         // в отдельном окне показываем кнопки свернуть/развернуть/закрыть (их даёт onWindowAction);
-        // в модалке главного окна их нет — закрывают «Готово» или Esc
+        // в модалке главного окна их нет — закрывают крестик или Esc
         captionButtons={!onWindowAction}
         // во время скана действия с выделением не нужны: футер приходит вместе с деревом
         footer={
           scanning ? undefined : (
           <div className="flex flex-wrap items-center justify-between gap-2" id="space-actions">
             <div className="text-xs text-muted-foreground tabular-nums" data-testid="space-selection">
+            <span className="mr-3 hidden text-muted-foreground/70 xl:inline">{t("Клик — раскрыть, Ctrl — добавить, Shift — диапазон")}</span>
               {deleting && delProg ? (
                 <span className="flex flex-wrap items-center gap-2" data-testid="space-delete-progress">
                   <Spinner className="h-3.5 w-3.5" />
@@ -841,44 +875,15 @@ export function SpaceAnalyzerDialog({
                   {deleteBlocked || sel.size === 0 ? t("Выделите папки в дереве") : t("Удалить выделенное навсегда")}
                 </span>
               </span>
-              <Button id="btn-space-done" variant="default" size="sm" onClick={requestClose} disabled={deleting} className="ml-1">
-                {t("Готово")}
-              </Button>
             </div>
           </div>
           )
         }
       >
-        {/* строка инструментов: подсказка, поиск по дереву и пересканирование.
-            Во время скана здесь пусто — отмена сидит в карточке прогресса */}
-        {!scanning && (
-          <div className={cn("flex shrink-0 flex-wrap items-center gap-x-2 gap-y-2", embedded ? "pb-3" : "pb-1")} id="space-hint">
-            {scan && (
-              <>
-                <Info className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-                <span className="text-[11px] text-muted-foreground">{t("Клик или наведение — раскрыть папку, Ctrl — добавить, Shift — диапазон.")}</span>
-                {scan.cancelled && <span className="text-[11px] font-medium text-warning">{t("Частично")}</span>}
-                <input
-                  type="search"
-                  id="space-filter"
-                  value={filter}
-                  onChange={(e) => setFilter(e.target.value)}
-                  placeholder={t("Найти по имени")}
-                  aria-label={t("Найти по имени")}
-                  className="ml-auto h-8 w-56 rounded-md border border-input bg-background px-2.5 text-xs text-foreground outline-none placeholder:text-muted-foreground focus:border-ring"
-                />
-              </>
-            )}
-            <Button id="btn-space-rescan" variant="outline" size="sm" onClick={() => void runScan(true)} disabled={deleting} className={cn("gap-1.5", !scan && "ml-auto")}>
-              <RefreshCw className="h-3.5 w-3.5" />
-              {t("Пересканировать")}
-            </Button>
-          </div>
-        )}
         {scanning && (
           // компактная полоса вместо большой карточки: дерево уже видно рядом,
           // и пользователь наблюдает, как размеры появляются вживую
-          <div className="shrink-0 space-y-2 rounded-xl border border-border bg-muted/25 px-3.5 py-2" data-testid="space-scan-progress" id="space-scan-progressbar">
+          <div className="relative shrink-0 space-y-2 overflow-hidden rounded-xl border border-border bg-muted/25 px-3.5 py-2 dw-scan-shimmer" data-testid="space-scan-progress" id="space-scan-progressbar">
             <div className="flex items-center gap-3">
               <span className="shrink-0 text-sm font-semibold tabular-nums text-info" data-testid="space-scan-percent">
                 {Math.round(prog?.percent ?? 0)}%
@@ -896,7 +901,6 @@ export function SpaceAnalyzerDialog({
               </Button>
             </div>
             <ProgressBar value={prog?.percent ?? 0} tone="info" size="h-1" ariaLabel={t("Прогресс анализа")} testId="space-scan-bar" />
-            <div className="text-[11px] text-muted-foreground">{t("Структура уже видна — размеры появляются по мере обхода.")}</div>
           </div>
         )}
         {!scanning && err && (
@@ -908,7 +912,7 @@ export function SpaceAnalyzerDialog({
           </div>
         )}
         {(scan || (scanning && browseKids.size > 0)) && (
-          <div className={cn("gap-3", embedded ? "flex min-h-0 flex-1 flex-col" : "space-y-3")}>
+          <div className="flex min-h-0 flex-1 flex-col gap-3">
             {/* сводка по диску — ОДНА строка: название и значение на одной базовой линии,
                 тонкая полоса показывает, какая часть тома занята */}
             {scan && (
@@ -924,10 +928,10 @@ export function SpaceAnalyzerDialog({
                 const used = scan.totalBytes - scan.freeBytes;
                 const usagePct = scan.totalBytes > 0 ? (used / scan.totalBytes) * 100 : 0;
                 const freedPct = Math.min(usagePct, scan.totalBytes > 0 ? (selBytes / scan.totalBytes) * 100 : 0);
-                // сегменты по типам файлов: 5 крупнейших расширений + «Прочее»;
+                // сегменты по типам файлов: 8 крупнейших расширений + «Прочее»;
                 // цвета — палитра графиков, каждый сегмент — своя кастомная подсказка
                 const stats = scan.extStats ?? [];
-                const top = stats.slice(0, 5);
+                const top = stats.slice(0, 8);
                 const rest = stats.slice(5);
                 const restBytes = rest.reduce((s, e) => s + e.bytes, 0);
                 const restFiles = rest.reduce((s, e) => s + e.files, 0);
@@ -968,7 +972,7 @@ export function SpaceAnalyzerDialog({
                     {freedPct > 0 && (
                       <div
                         id="space-usage-bar-freed"
-                        className="absolute inset-y-0 opacity-80"
+                        className="pointer-events-none absolute inset-y-0 opacity-80"
                         style={{ left: `${Math.max(0, usagePct - freedPct)}%`, width: `${freedPct}%`, backgroundImage: "repeating-linear-gradient(135deg, var(--background) 0 4px, transparent 4px 8px)" }}
                       />
                     )}
@@ -987,7 +991,7 @@ export function SpaceAnalyzerDialog({
                 // поэтому при появлении прокрутки ширина таблицы не меняется;
                 // трек прозрачный — виден только бегунок
                 "overflow-y-scroll overflow-x-hidden select-none rounded-xl border border-border [scrollbar-width:thin] [scrollbar-color:oklch(0.556_0_0_/_0.28)_transparent]",
-                embedded ? "min-h-[18rem] flex-1" : "h-[26rem]",
+                embedded ? "min-h-[18rem] flex-1" : "min-h-0 flex-1",
               )}
               id="space-tree"
               data-testid="space-tree"

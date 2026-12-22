@@ -40,8 +40,15 @@ export interface RuleDraft {
   includeSubfolders: boolean;
   deleteEmptyFolders: boolean;
   enabled: boolean;
-  /** архив-правило, выполняемое перед очисткой: "" — без архивации */
+  /** архив-правило, выполняемое перед очисткой (legacy) */
   archiveRuleId: string;
+  /** встроенная архивация удаляемых файлов */
+  archiveEnabled: boolean;
+  archivePath: string;
+  archiveFormat: string;
+  archiveLevel: string;
+  /** сколько последних архивов хранить (0 — все) */
+  archiveKeep: string;
   scheduleDays: number[];
   /** «ЧЧ:ММ» или "" — по интервалу */
   scheduleTime: string;
@@ -56,7 +63,7 @@ export const emptyDraft: RuleDraft = {
   junkCategories: [],
   diskId: "",
   path: "",
-  fileTypes: ["*"],
+  fileTypes: [],
   olderThanDays: "",
   triggerType: "schedule",
   intervalHours: "24",
@@ -69,6 +76,11 @@ export const emptyDraft: RuleDraft = {
   scheduleTime: "",
   scheduleMode: "interval",
   archiveRuleId: "",
+  archiveEnabled: false,
+  archivePath: "",
+  archiveFormat: "zip",
+  archiveLevel: "6",
+  archiveKeep: "5",
 };
 /** Куда правило применяется: «Все локальные диски», «Очистка мусора · Локальный диск (C:)» или путь. */
 export function ruleTarget(rule: CleanupRuleDTO, disks: StateDTO["disks"]): string {

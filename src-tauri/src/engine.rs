@@ -50,6 +50,9 @@ pub fn tick(db: &Db) {
     let now = now_ms();
     let paused = get_setting(&conn, "rulesPaused").map(|v| v == "true").unwrap_or(false);
 
+    // запоминаем все увиденные диски (включая флешки и MTP), чтобы показывать их после отключения
+    let seen = crate::disks::enumerate();
+    crate::routes::dto::remember_disks(&conn, &seen, now);
     tick_occupancy(&mut conn, now);
 
     if !paused {
@@ -172,12 +175,18 @@ fn is_rule_due(rule: &CleanupRule, now: i64) -> bool {
 }
 
 /// Выполнить правило очистки
-fn execute_cleanup_rule(conn: &mut rusqlite::Connection, rule: &CleanupRule, _now: i64) {
+fn execute_cleanup_rule(conn: &mut rusqlite::Connection, rule: &CleanupRule, now: i64) {
     let kind = rule.kind.as_deref().unwrap_or("files");
     let disk_ids = rule.disk_ids.as_deref().unwrap_or_default();
 
+    let rule_path: String = conn
+        .query_row("SELECT path FROM CleanupRule WHERE id=?1", [&rule.id], |r| r.get(0))
+        .unwrap_or_default();
+    let path_network = crate::disks::is_network_path(&rule_path);
+
     if kind != "files" {
         let targets = crate::ops::rule_disks(&disk_ids);
+        let network = targets.iter().any(|t| t.kind == "network");
         let fire = match rule.trigger_type.as_str() {
             "usage" => targets.iter().any(|t| {
                 let usage = (t.total_bytes - t.free_bytes) as f64 * 100.0 / t.total_bytes.max(1) as f64;
@@ -189,20 +198,14 @@ fn execute_cleanup_rule(conn: &mut rusqlite::Connection, rule: &CleanupRule, _no
             _ => true,
         };
         if fire {
-            if let Some((freed, files)) = crate::ops::run_cleanup_rule(conn, &rule.id, "автоматически по правилу") {
-                log_event(
-                    conn,
-                    "cleanup",
-                    "success",
-                    &format!(
-                        "Правило «{}»: освобождено {} ({} файлов)",
-                        rule.name,
-                        crate::ops::gb_label(freed),
-                        files
-                    ),
-                    None,
-                );
+            if network || path_network {
+                crate::db::enqueue_client_job(conn, "cleanup", &rule.id, "автоматически по правилу (сетевой путь)");
+                let _ = conn.execute("UPDATE CleanupRule SET lastRunAt=?1 WHERE id=?2", rusqlite::params![now, rule.id]);
+                return;
             }
+            // Запись в журнал делает сам run_cleanup_rule (одна подробная запись);
+            // раньше здесь дублировали второй короткой — убрали (п.2 задачи).
+            let _ = crate::ops::run_cleanup_rule(conn, &rule.id, "автоматически по правилу");
         }
         return;
     }
@@ -225,34 +228,27 @@ fn execute_cleanup_rule(conn: &mut rusqlite::Connection, rule: &CleanupRule, _no
     };
 
     if fire {
-        if let Some((freed, files)) = crate::ops::run_cleanup_rule(conn, &rule.id, "автоматически по правилу") {
-            log_event(
-                conn,
-                "cleanup",
-                "success",
-                &format!(
-                    "Правило «{}»: освобождено {} ({} файлов)",
-                    rule.name,
-                    crate::ops::gb_label(freed),
-                    files
-                ),
-                None,
-            );
+        if t.kind == "network" || path_network {
+            crate::db::enqueue_client_job(conn, "cleanup", &rule.id, "автоматически по правилу (сетевой путь)");
+            let _ = conn.execute("UPDATE CleanupRule SET lastRunAt=?1 WHERE id=?2", rusqlite::params![now, rule.id]);
+            return;
         }
+        // Одна запись в журнал — внутри run_cleanup_rule (см. первый вариант выше).
+        let _ = crate::ops::run_cleanup_rule(conn, &rule.id, "автоматически по правилу");
     }
 }
 
 /// 2б) Правила архивации
 fn tick_archive_rules(conn: &mut rusqlite::Connection, now: i64) {
-    let archives: Vec<(String, String, i64, Option<i64>, Option<String>, Option<String>, Option<String>)> = conn
-        .prepare("SELECT id, name, intervalHours, lastRunAt, scheduleDays, scheduleTime, triggerType FROM ArchiveRule WHERE enabled=1")
+    let archives: Vec<(String, String, i64, Option<i64>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>)> = conn
+        .prepare("SELECT id, name, intervalHours, lastRunAt, scheduleDays, scheduleTime, triggerType, sourcePath, targetPath FROM ArchiveRule WHERE enabled=1")
         .unwrap()
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)))
         .unwrap()
         .flatten()
         .collect();
 
-    for (id, _name, interval_h, last_run, days_json, time_s, trigger) in archives {
+    for (id, _name, interval_h, last_run, days_json, time_s, trigger, source_path, target_path) in archives {
         if trigger.as_deref() == Some("onconnect") {
             continue;
         }
@@ -265,7 +261,17 @@ fn tick_archive_rules(conn: &mut rusqlite::Connection, now: i64) {
             }
         };
         if due {
-            let _ = crate::ops::archive_run(conn, &id);
+            let net = crate::disks::is_network_path(&source_path.unwrap_or_default())
+                || crate::disks::is_network_path(&target_path.unwrap_or_default());
+            if net {
+                crate::db::enqueue_client_job(conn, "archive", &id, "автоматически по правилу (сетевой путь)");
+                let _ = conn.execute(
+                    "UPDATE ArchiveRule SET lastRunAt=?1, lastRunResult=?2 WHERE id=?3",
+                    rusqlite::params![now, "передано клиенту (сетевой путь)", id],
+                );
+            } else {
+                let _ = crate::ops::archive_run(conn, &id);
+            }
         }
     }
 }

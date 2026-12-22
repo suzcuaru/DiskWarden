@@ -1,7 +1,8 @@
 "use client";
 
-// Секция «Настройки»: шесть подразделов (общие, сеть, мониторинг, данные,
-// служба, о программе), изменения сохраняются сразу.
+// Секция «Настройки»: все параметры на одной странице, сгруппированы по смыслу
+// (программа → сеть и доступ → мониторинг и данные → служба → о программе),
+// изменения сохраняются сразу; под шапкой — чип-навигация по разделам.
 
 import { useI18n, t } from "@/lib/i18n";
 
@@ -18,7 +19,7 @@ import { fetchJson, fetchJsonOk, openUrl } from "@/lib/client-api";
 import { ConfirmOverlay } from "../../ui-kit";
 import { PathChip, Section } from "./bits";
 import type { UpdState } from "./bits";
-import { cn } from "@/lib/utils";
+import { cn, isWebMode } from "@/lib/utils";
 import { BackupPanel } from "./backup-panel";
 import { ServicePanel } from "./service-panel";
 import type { SettingsDTO, StateDTO } from "@/lib/types";
@@ -27,16 +28,17 @@ interface SettingsSectionProps {
   refresh: () => Promise<void>;
 }
 
-/** Подразделы настроек: переключатель в шапке вкладки. */
-type SettingsView = "general" | "network" | "monitoring" | "data" | "service" | "about";
 const GH_REPO_URL = "https://github.com/suzcuaru/DiskWarden";
 const SPONSOR_URL = "https://github.com/sponsors/suzcuaru";
+
+/** Подвкладки настроек: группа смысловых разделов, переключатель — в шапке вкладки. */
+type SettingsView = "general" | "network" | "monitoring" | "data" | "service" | "about";
+
 export function SettingsSection({ state, refresh }: SettingsSectionProps) {
   const [local, setLocal] = useState<SettingsDTO>(state.settings);
   const [savingKey, setSavingKey] = useState<string | null>(null);
   const [resetOpen, setResetOpen] = useState(false);
   const [resetting, setResetting] = useState(false);
-  const [view, setView] = useState<SettingsView>("general");
   const [upd, setUpd] = useState<UpdState | null>(null);
   const [installing, setInstalling] = useState(false);
   const { setTheme } = useTheme();
@@ -67,11 +69,11 @@ export function SettingsSection({ state, refresh }: SettingsSectionProps) {
       setUpd({ state: "error", err: e instanceof Error ? e.message : t("нет соединения") });
     }
   };
-  // авто-режим: проверка при переходе на вкладку «О программе»
+  // авто-режим: сверяем версию с GitHub один раз при открытии вкладки
   useEffect(() => {
-    if (view === "about") void checkUpdate();
+    void checkUpdate();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [view]);
+  }, []);
 
   const patch = async (key: string, value: Record<string, unknown>) => {
     setSavingKey(key);
@@ -114,7 +116,13 @@ export function SettingsSection({ state, refresh }: SettingsSectionProps) {
   const [portDraft, setPortDraft] = useState(String(local.webPort));
   const [pw, setPw] = useState("");
   const [showKey, setShowKey] = useState(false);
+  const [wlDraft, setWlDraft] = useState("");
+  const [view, setView] = useState<SettingsView>("general");
   useEffect(() => setPortDraft(String(local.webPort)), [local.webPort]);
+  // мгновенно применяем переключатель анимаций, не дожидаясь обновления состояния
+  useEffect(() => {
+    document.documentElement.classList.toggle("dw-no-anim", local.animationsEnabled === false);
+  }, [local.animationsEnabled]);
   const copyText = async (text: string) => {
     try {
       await navigator.clipboard.writeText(text);
@@ -142,16 +150,29 @@ export function SettingsSection({ state, refresh }: SettingsSectionProps) {
 
   const s = local;
 
+  const saveWhitelist = async (list: string[]) => {
+    await patch("webWhitelist", { webWhitelist: list });
+  };
+  const addWhitelist = async () => {
+    const v = wlDraft.trim();
+    if (!v || s.webWhitelist.includes(v)) {
+      setWlDraft("");
+      return;
+    }
+    setWlDraft("");
+    await saveWhitelist([...s.webWhitelist, v]);
+  };
+
   return (
     <div className="space-y-5" data-testid="section-settings">
       <PageHeader
         id="settings-header"
         title={t("Настройки")}
-        description={t("Разделы переключаются сверху, изменения сохраняются сразу.")}
+        description={t("Параметры сгруппированы по разделам; изменения сохраняются сразу.")}
         actions={
           <Segmented<SettingsView>
-            id="settings-viewmode"
-            ariaLabel={t("Раздел настроек")}
+            id="settings-view"
+            ariaLabel={t("Разделы настроек")}
             value={view}
             onChange={setView}
             options={[
@@ -166,10 +187,11 @@ export function SettingsSection({ state, refresh }: SettingsSectionProps) {
         }
       />
 
-      {/* ── Общие: поведение, уведомления, оформление, язык ── */}
-      {view === "general" && (
-        <div className="mx-auto w-full max-w-4xl space-y-8" id="settings-tab-general">
-          <Section id="settings-general-behavior" title={t("Поведение")}>
+      <div className="mx-auto w-full max-w-4xl space-y-5">
+        {view === "general" && (
+          <>
+        {/* ── Программа: поведение, уведомления, права, оформление и язык ── */}
+        <Section id="settings-general-behavior" title={t("Поведение")}>
             <SettingSwitch
               id="setting-autostart"
               label={t("Запускать при входе в Windows")}
@@ -201,6 +223,14 @@ export function SettingsSection({ state, refresh }: SettingsSectionProps) {
               checked={s.rulesPaused}
               busy={savingKey === "rulesPaused"}
               onChange={(v) => patch("rulesPaused", { rulesPaused: v })}
+            />
+            <SettingSwitch
+              id="setting-animations"
+              label={t("Анимации интерфейса")}
+              hint={t("Плавные переходы вкладок, окон, панелей и графиков. Выключите для экономии ресурсов на слабых ПК.")}
+              checked={s.animationsEnabled !== false}
+              busy={savingKey === "animationsEnabled"}
+              onChange={(v) => patch("animationsEnabled", { animationsEnabled: v })}
             />
           </Section>
 
@@ -234,7 +264,7 @@ export function SettingsSection({ state, refresh }: SettingsSectionProps) {
             />
           </Section>
 
-          <Section id="settings-general-theme" title={t("Оформление")}>
+          <Section id="settings-general-theme" title={t("Оформление и язык")}>
             <div className="flex items-center justify-between gap-3">
               <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
                 <Monitor className="h-3.5 w-3.5" />
@@ -292,10 +322,7 @@ export function SettingsSection({ state, refresh }: SettingsSectionProps) {
             </div>
             <div className="rounded-lg border border-dashed border-border px-3 py-2 text-sm" id="textsize-preview">
               {t("Пример текста интерфейса — Пример текста интерфейса")}</div>
-          </Section>
-
-          <Section id="settings-general-language" title={t("Язык")}>
-            <div className="space-y-2">
+            <div className="space-y-2 pt-1">
               <CustomSelect
                 id="setting-language"
                 ariaLabel={t("Язык интерфейса")}
@@ -311,13 +338,22 @@ export function SettingsSection({ state, refresh }: SettingsSectionProps) {
               </p>
             </div>
           </Section>
-        </div>
-      )}
 
-      {/* ── Сеть и доступ: веб-доступ, API, диски ── */}
-      {view === "network" && (
-        <div className="mx-auto w-full max-w-4xl space-y-8" id="settings-tab-network">
-          <Section id="settings-network-web" title={t("Веб-доступ")}>
+          </>
+        )}
+
+        {view === "network" && (
+          <>
+        {/* ── Сеть и доступ: веб-интерфейс, локальный API, MCP, приватный API, DWM, сетевые диски ── */}
+          <Section id="settings-network-web" title={t("Веб-интерфейс")}>
+            <SettingSwitch
+              id="setting-web-enabled"
+              label={t("Включить веб-интерфейс")}
+              hint={t("Выключите, если панель нужна только мониторам DWM: браузер получит отказ «доступ только для DWM». Вернуть можно здесь же или установщиком (JSON-конфиг).")}
+              checked={s.webEnabled}
+              busy={savingKey === "webEnabled"}
+              onChange={(v) => patch("webEnabled", { webEnabled: v })}
+            />
             <SettingSwitch
               id="setting-lan-access"
               label={t("Доступ из локальной сети")}
@@ -375,13 +411,101 @@ export function SettingsSection({ state, refresh }: SettingsSectionProps) {
                 )}
               </div>
             </div>
+            <div className="space-y-1.5 pt-1">
+              <div className="flex items-center gap-1.5 text-xs font-medium">
+                {t("Белый список IP")}
+                <InfoHint id="hint-setting-whitelist" content={t("Доступ из сети разрешён только перечисленным адресам: IP или IP/префикс, например 192.168.1.0/24. Пустой список — доступ с любого адреса; 127.0.0.1 не ограничивается никогда.")} />
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <Input
+                  id="setting-web-whitelist"
+                  value={wlDraft}
+                  onChange={(e) => setWlDraft(e.target.value)}
+                  placeholder={t("IP или IP/префикс")}
+                  className="h-9 w-56 font-mono text-[11px]"
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") void addWhitelist();
+                  }}
+                />
+                <Button id="btn-whitelist-add" size="sm" disabled={!wlDraft.trim()} onClick={() => void addWhitelist()}>
+                  <Plus className="h-3.5 w-3.5" />
+                  {t("Добавить")}
+                </Button>
+              </div>
+              {s.webWhitelist.length === 0 ? (
+                <p className="text-[11px] leading-relaxed text-muted-foreground">
+                  {t("Список пуст — доступ с любого адреса (из сети по-прежнему требуется пароль).")}
+                </p>
+              ) : (
+                <div className="space-y-1.5">
+                  {s.webWhitelist.map((ip) => (
+                    <div key={ip} className="flex items-center gap-2">
+                      <code className="min-w-0 flex-1 truncate rounded-md border border-border bg-muted/50 px-2 py-1 font-mono text-[11px]">{ip}</code>
+                      <Button
+                        id={`btn-whitelist-del-${ip}`}
+                        size="sm"
+                        variant="outline"
+                        className="h-7 px-2 text-[11px]"
+                        onClick={() => void saveWhitelist(s.webWhitelist.filter((x) => x !== ip))}
+                      >
+                        {t("Убрать")}
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
           </Section>
 
-          <Section id="settings-network-api" title={t("API")}>
+          {/* Локальный API (п.3.2): доступ с этого ПК без пароля; выключение приравнивает localhost к сети */}
+          <Section id="settings-network-local" title={t("Локальный API")}>
+            <SettingSwitch
+              id="setting-local-api"
+              label={t("Доступ с этого компьютера без пароля")}
+              hint={t("Веб-интерфейс и API на localhost работают без пароля. Когда выключено, localhost приравнивается к сети — нужен пароль. Порт задаётся полем «Порт» выше.")}
+              checked={s.localApiEnabled}
+              busy={savingKey === "localApiEnabled"}
+              onChange={(v) => patch("localApiEnabled", { localApiEnabled: v })}
+            />
+          </Section>
+
+          {/* MCP-сервер (п.3.3): отдельный ручной переключатель, только localhost */}
+          <Section id="settings-network-mcp" title={t("MCP-сервер")}>
+            <SettingSwitch
+              id="setting-mcp"
+              label={t("Включить MCP-сервер")}
+              hint={t("Инструменты для ИИ-агентов (JSON-RPC): статус, диски, настройки, журнал, правила, OCR-пак. Работает только с этого компьютера; ключи и пароли агентам не отдаются.")}
+              checked={s.mcpEnabled}
+              busy={savingKey === "mcpEnabled"}
+              onChange={(v) => patch("mcpEnabled", { mcpEnabled: v })}
+            />
+            {s.mcpEnabled && (
+              <div className="space-y-1.5">
+                <div className="text-xs font-medium">{t("Адрес для агента")}</div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <code data-testid="mcp-url" className="min-w-0 flex-1 truncate rounded-md border border-border bg-muted/50 px-2 py-1 font-mono text-[11px]">
+                    {`http://127.0.0.1:${s.webPortActual > 0 ? s.webPortActual : s.webPort}/api/mcp`}
+                  </code>
+                  <Button
+                    id="btn-mcp-copy"
+                    size="sm"
+                    variant="outline"
+                    className="h-7 px-2 text-[11px]"
+                    onClick={() => copyText(`http://127.0.0.1:${s.webPortActual > 0 ? s.webPortActual : s.webPort}/api/mcp`)}
+                  >
+                    {t("Копировать")}
+                  </Button>
+                </div>
+                <p className="text-[11px] leading-relaxed text-muted-foreground">{t("Подключение — JSON-RPC по HTTP (POST): initialize, tools/list, tools/call.")}</p>
+              </div>
+            )}
+          </Section>
+
+          <Section id="settings-network-api" title={t("Приватный API (мониторы DWM)")}>
             <SettingSwitch
               id="setting-api-enabled"
               label={t("Включить API")}
-              hint={t("Чтение дисков, SMART и журнала по ключу; мониторы (DWM) могут управлять очисткой")}
+              hint={t("Защищённый канал для мониторов DiskWardenMonitor (DWM): чтение дисков, SMART и журнала по ключу, управление очисткой. Активен, только когда задан адрес сервера DWM ниже.")}
               checked={s.apiEnabled}
               busy={savingKey === "apiEnabled"}
               onChange={(v) => patch("apiEnabled", { apiEnabled: v })}
@@ -408,6 +532,46 @@ export function SettingsSection({ state, refresh }: SettingsSectionProps) {
             )}
           </Section>
 
+          <Section id="settings-monitoring-monitors" title={t("Сервер DWM")}>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex min-w-0 flex-1 items-center gap-1.5 text-xs text-muted-foreground">
+                {t("IP-адрес сервера DWM (или host:port)")}
+                <InfoHint id="hint-setting-dwm" content={t("Служба сама подключается к серверу DWM и передаёт ему данные и команды управления — даже когда приложение закрыто. Здесь указывается только адрес.")} />
+              </div>
+              <div className="flex items-center gap-2">
+                {savingKey === "dwmServer" && <Spinner className="h-3 w-3" />}
+                <Input
+                  id="setting-dwm-server"
+                  value={s.dwmServer}
+                  onChange={(e) => setLocal({ ...s, dwmServer: e.target.value })}
+                  onBlur={() => patch("dwmServer", { dwmServer: s.dwmServer })}
+                  placeholder={t("например, 192.168.1.10:8477")}
+                  className="h-8 w-52 text-xs"
+                  aria-label={t("IP-адрес сервера DWM")}
+                />
+              </div>
+            </div>
+            <div className="flex items-center justify-between gap-3 text-xs">
+              <span className="text-muted-foreground">{t("Связь с DWM")}</span>
+              <span className="flex items-center gap-1.5" data-testid="dwm-status">
+                <span
+                  aria-hidden="true"
+                  className={cn(
+                    "h-1.5 w-1.5 shrink-0 rounded-full",
+                    s.dwmStatus === "connected" ? "bg-success" : s.dwmServer.trim() ? "bg-warning" : "bg-muted-foreground/40",
+                  )}
+                />
+                {s.dwmStatus === "connected"
+                  ? t("Подключено")
+                  : s.dwmStatus.startsWith("error")
+                    ? `${t("Нет связи")}${s.dwmStatus.length > 6 ? ` — ${s.dwmStatus.slice(7)}` : ""}`
+                    : s.dwmServer.trim()
+                      ? t("Подключение…")
+                      : t("Сервер не указан")}
+              </span>
+            </div>
+          </Section>
+
           <Section id="settings-network-disks" title={t("Сетевые и съёмные диски")}>
             <SettingSwitch
               id="setting-watch-network"
@@ -428,12 +592,13 @@ export function SettingsSection({ state, refresh }: SettingsSectionProps) {
             <div className="rounded-lg border border-teal-500/30 bg-teal-500/5 px-3 py-2 text-[11px] leading-relaxed text-teal-700 dark:text-teal-400" id="settings-network-note">
               {t("Поддерживаются SMB, NFS v3/v4 и WebDAV. UNC-пути \\server\\share работают в правилах.")}</div>
           </Section>
-        </div>
-      )}
 
-      {/* ── Мониторинг: частота проверки, мониторы DWM ── */}
-      {view === "monitoring" && (
-        <div className="mx-auto w-full max-w-4xl space-y-8" id="settings-tab-monitoring">
+          </>
+        )}
+
+        {view === "monitoring" && (
+          <>
+        {/* ── Мониторинг: частота проверки, пороги занятости ── */}
           <Section id="settings-monitoring-poll" title={t("Частота проверки")}>
             <div className="flex items-center justify-between gap-3">
               <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
@@ -558,51 +723,11 @@ export function SettingsSection({ state, refresh }: SettingsSectionProps) {
             </div>
           </Section>
 
-          <Section id="settings-monitoring-monitors" title={t("Сервер DWM")}>
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex min-w-0 flex-1 items-center gap-1.5 text-xs text-muted-foreground">
-                {t("IP-адрес сервера DWM (или host:port)")}
-                <InfoHint id="hint-setting-dwm" content={t("Служба сама подключается к серверу DWM и передаёт ему данные и команды управления — даже когда приложение закрыто. Здесь указывается только адрес.")} />
-              </div>
-              <div className="flex items-center gap-2">
-                {savingKey === "dwmServer" && <Spinner className="h-3 w-3" />}
-                <Input
-                  id="setting-dwm-server"
-                  value={s.dwmServer}
-                  onChange={(e) => setLocal({ ...s, dwmServer: e.target.value })}
-                  onBlur={() => patch("dwmServer", { dwmServer: s.dwmServer })}
-                  placeholder={t("например, 192.168.1.10:8477")}
-                  className="h-8 w-52 text-xs"
-                  aria-label={t("IP-адрес сервера DWM")}
-                />
-              </div>
-            </div>
-            <div className="flex items-center justify-between gap-3 text-xs">
-              <span className="text-muted-foreground">{t("Связь с DWM")}</span>
-              <span className="flex items-center gap-1.5" data-testid="dwm-status">
-                <span
-                  aria-hidden="true"
-                  className={cn(
-                    "h-1.5 w-1.5 shrink-0 rounded-full",
-                    s.dwmStatus === "connected" ? "bg-success" : s.dwmServer.trim() ? "bg-warning" : "bg-muted-foreground/40",
-                  )}
-                />
-                {s.dwmStatus === "connected"
-                  ? t("Подключено")
-                  : s.dwmStatus.startsWith("error")
-                    ? `${t("Нет связи")}${s.dwmStatus.length > 6 ? ` — ${s.dwmStatus.slice(7)}` : ""}`
-                    : s.dwmServer.trim()
-                      ? t("Подключение…")
-                      : t("Сервер не указан")}
-              </span>
-            </div>
-          </Section>
-        </div>
-      )}
+          </>
+        )}
 
-      {/* ── Данные: журнал и история, хранилище, опасная зона ── */}
-      {view === "data" && (
-        <div className="mx-auto w-full max-w-4xl space-y-8" id="settings-tab-data">
+        {view === "data" && (
+          <>
           <Section id="settings-data-logs" title={t("Журнал и история")}>
             <div className="flex items-center justify-between gap-3">
               <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
@@ -670,19 +795,19 @@ export function SettingsSection({ state, refresh }: SettingsSectionProps) {
                 {t("Сбросить данные")}</Button>
             </div>
           </Section>
-        </div>
-      )}
 
-      {/* ── Служба: состояние, фоновый сбор данных ── */}
-      {view === "service" && (
-        <div className="mx-auto w-full max-w-4xl space-y-8" id="settings-tab-service">
-          <ServicePanel settings={s} savingKey={savingKey} patch={patch} />
-        </div>
-      )}
+          </>
+        )}
 
-      {/* ── О программе: версия, автор, лицензия, обновления, GitHub ── */}
-      {view === "about" && (
-        <div className="mx-auto w-full max-w-3xl space-y-8" id="settings-tab-about">
+        {view === "service" && (
+          <div id="settings-service-panel">
+            <ServicePanel settings={s} savingKey={savingKey} patch={patch} />
+          </div>
+        )}
+
+        {view === "about" && (
+          <>
+        {/* ── О программе: версия, автор, лицензия, обновления, GitHub ── */}
           <Section id="settings-about-program" title={t("Программа")}>
             <div className="flex flex-wrap items-center gap-3 rounded-xl border border-border bg-muted/25 px-4 py-3" id="settings-about-card">
               <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-success/10">
@@ -788,8 +913,9 @@ export function SettingsSection({ state, refresh }: SettingsSectionProps) {
               </div>
             </div>
           </Section>
-        </div>
-      )}
+          </>
+        )}
+      </div>
 
       {resetOpen && (
         <ConfirmOverlay

@@ -2,18 +2,81 @@
 // Графики вкладки диска: история занятости/температуры/ресурса/секторов,
 // живая скорость чтения-записи и плитки метрик SMART.
 import { t, numberLocale } from "@/lib/i18n";
-import { useId } from "react";
+import { useEffect, useId, useRef } from "react";
 import { cn } from "@/lib/utils";
 import { TEMP_CRIT, TEMP_WARN } from "@/lib/levels";
 import { Area, AreaChart, CartesianGrid, ComposedChart, Line, LineChart, ReferenceDot, ReferenceLine, ResponsiveContainer, Tooltip as RTooltip, XAxis, YAxis } from "recharts";
 import type { ActivityPoint, HistoryPoint } from "@/lib/types";
 
-export type Range = "day" | "week" | "month";
+export type Range = "hour" | "day" | "week" | "month";
 /** Живое окно графиков активности: 5 минут. Ось привязана к последнему замеру
     службы и сдвигается только когда приходят новые точки — между опросами
     ни один график не перерисовывается (экономия батареи на слабых системах). */
 export const ACTIVITY_WINDOW_MS = 5 * 60_000;
 export const ACTIVITY_POLL_MS = 1000;
+/** Единые периоды графиков диска: 24 часа / 7 дней / 30 дней. */
+export const RANGE_MS: Record<Range, number> = { hour: 3_600_000, day: 86_400_000, week: 7 * 86_400_000, month: 30 * 86_400_000 };
+
+/**
+ * и смена фильтра/появление живого графика: новая линия прорисовывается
+ * слева направо, заливка плавно проявляется (400 мс).
+ * Recharts-морфинг путей убран (пользователь дважды просил его убрать) —
+ * мгновенная подмена данных + аккуратная прорисовка; живые обновления данных
+ * не анимируются, только смена фильтра или первое появление графика.
+ * Уважает prefers-reduced-motion.
+ */
+export function useRangeDraw(trigger: unknown, animateInitial = false) {
+  const ref = useRef<HTMLDivElement>(null);
+  const first = useRef(true);
+  useEffect(() => {
+    if (first.current) {
+      first.current = false;
+      // при первом рендере анимируем только по явному запросу (живые графики
+      // активности) и только когда данные уже есть
+      if (!(animateInitial && trigger)) return;
+    }
+    if (!trigger) return;
+    const root = ref.current;
+    if (!root || typeof root.animate !== "function") return;
+    if (typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
+    if (typeof document !== "undefined" && document.documentElement.classList.contains("dw-no-anim")) return;
+    // ждём, пока Recharts отрисует пути (ResponsiveContainer меряет размер
+    // через ResizeObserver — на первом кадре SVG может быть ещё пуст)
+    let tries = 0;
+    let raf = 0;
+    const run = () => {
+      const paths = root.querySelectorAll<SVGPathElement>(".recharts-area-curve, .recharts-line-curve");
+      if (!paths.length && tries++ < 60) {
+        raf = requestAnimationFrame(run);
+        return;
+      }
+      paths.forEach((p) => {
+        if (typeof p.getTotalLength !== "function") return;
+        const len = p.getTotalLength();
+        if (!len) return;
+        const anim = p.animate(
+          [
+            { strokeDasharray: `${len}`, strokeDashoffset: `${len}` },
+            { strokeDasharray: `${len}`, strokeDashoffset: "0" },
+          ],
+          { duration: 400, easing: "cubic-bezier(0.22, 0.61, 0.36, 1)" },
+        );
+        const clear = () => {
+          p.style.strokeDasharray = "";
+          p.style.strokeDashoffset = "";
+        };
+        anim.onfinish = clear;
+        anim.oncancel = clear;
+      });
+      root.querySelectorAll<SVGGraphicsElement>(".recharts-area-area").forEach((p) => {
+        p.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 360, easing: "ease-out" });
+      });
+    };
+    raf = requestAnimationFrame(run);
+    return () => cancelAnimationFrame(raf);
+  }, [trigger, animateInitial]);
+  return ref;
+}
 
 // ─────────────── Общие элементы графиков ───────────────
 
@@ -33,7 +96,7 @@ export function Grid() {
 export function useXFormat(range: Range): (ms: number) => string {
   return (ms: number) => {
     const d = new Date(ms);
-    return range === "day"
+    return range === "day" || range === "hour"
       ? d.toLocaleTimeString(numberLocale, { hour: "2-digit", minute: "2-digit" })
       : d.toLocaleDateString(numberLocale, { day: "2-digit", month: "2-digit" });
   };
@@ -126,16 +189,58 @@ export function byteAxis(min: number, max: number): { lo: number; hi: number; ti
 /** Температура носителя по записям истории; пороги нормы — пунктиром, последняя точка — маркером. */
 export function TempHistoryChart({ points, range, temps, height = 220 }: { points: HistoryPoint[]; range: Range; temps?: { t: number; v: number }[]; height?: number }) {
   const gradId = useId().replace(/[^a-zA-Z0-9]/g, "");
-  const fmtX = useXFormat(range);
-  const base = points.map((p) => ({ t: p.t, c: p.tempC ?? null }));
-  // плотные сэмплы температуры из сэмплера активности (последние сутки) поверх редких записей истории
-  const data = temps?.length
-    ? (() => {
-        const m = new Map<number, number | null>(base.map((x) => [x.t, x.c]));
-        for (const p of temps) if (!m.has(p.t)) m.set(p.t, p.v);
-        return [...m].map(([t, c]) => ({ t, c })).sort((a, b) => a.t - b.t);
-      })()
-    : base;
+  // смена периода: новая линия прорисовывается слева направо (см. useRangeDraw)
+  const wrapRef = useRangeDraw(range);
+  const daily = range === "week" || range === "month";
+  // окно ровно на выбранный период (как у графика активности): левый край —
+  // «сейчас − период», правый — «сейчас». За сутки — исходные записи истории
+  // и плотные сэмплы; за 7/30 дней — средняя температура за каждый локальный
+  // день (иначе сотни точек сливаются в «кашу»).
+  const now = Date.now();
+  const from = now - RANGE_MS[range];
+  type TempPt = { t: number; c: number | null; avg?: boolean };
+  const data = (() => {
+    const mm = new Map<number, number | null>();
+    for (const p of points) {
+      if (p.t < from) continue;
+      const v = p.tempC ?? null;
+      const prev = mm.get(p.t);
+      if (prev == null || v != null) mm.set(p.t, v);
+    }
+    for (const p of temps ?? []) {
+      if (p.t < from) continue;
+      const prev = mm.get(p.t);
+      if (prev == null) mm.set(p.t, p.v);
+    }
+    const m = [...mm].map(([t, c]) => ({ t, c })).sort((a, b) => a.t - b.t);
+    if (!m.length) return [] as TempPt[];
+    if (!daily) {
+      const out: TempPt[] = [...m];
+      if (out[0].t > from) out.unshift({ t: from, c: out[0].c });
+      out.push({ t: now, c: out[out.length - 1].c });
+      return out;
+    }
+    // локальные календарные сутки: сумма/количество непустых значений
+    const buckets = new Map<string, { y: number; mo: number; d: number; sum: number; n: number }>();
+    for (const p of m) {
+      if (p.c == null) continue;
+      const d = new Date(p.t);
+      const key = `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+      let b = buckets.get(key);
+      if (!b) {
+        b = { y: d.getFullYear(), mo: d.getMonth(), d: d.getDate(), sum: 0, n: 0 };
+        buckets.set(key, b);
+      }
+      b.sum += p.c;
+      b.n += 1;
+    }
+    const out: TempPt[] = [...buckets.values()].map((b) => {
+      const noon = new Date(b.y, b.mo, b.d, 12, 0, 0, 0).getTime();
+      return { t: Math.min(now, Math.max(from, noon)), c: Math.round((b.sum / b.n) * 10) / 10, avg: true };
+    });
+    out.sort((a, b) => a.t - b.t);
+    return out;
+  })();
   const vals = data.flatMap((p) => (p.c == null ? [] : [p.c]));
   if (!vals.length) return null;
   // деления кратно 5 °C, с запасом в 3 °C от минимума и максимума — линия не лежит на кромках
@@ -144,13 +249,23 @@ export function TempHistoryChart({ points, range, temps, height = 220 }: { point
   const tickStep = hi - lo > 30 ? 10 : 5;
   const ticks: number[] = [];
   for (let v = lo; v <= hi; v += tickStep) ticks.push(v);
-  const Tip = tipContent<{ t: number; c: number | null }>((p) => stamp(p.t), (p) =>
-    p.c == null ? [] : [{ color: "var(--warning)", label: t("Температура:"), value: `${p.c} °C` }],
+  const Tip = tipContent<TempPt>((p) => (p.avg ? new Date(p.t).toLocaleDateString(numberLocale, { day: "2-digit", month: "2-digit" }) : stamp(p.t)), (p) =>
+    p.c == null
+      ? []
+      : [
+          {
+            color: "var(--warning)",
+            label: p.avg ? t("Средняя за день") : t("Температура:"),
+            value: `${p.c.toLocaleString(numberLocale, { maximumFractionDigits: 1 })} °C`,
+          },
+        ],
   );
   const last = data[data.length - 1];
   return (
-    <div className="w-full" data-testid="temp-history-chart" style={{ height }}>
+    <div className="w-full" data-testid="temp-history-chart" style={{ height }} ref={wrapRef}>
       <ResponsiveContainer width="100%" height="100%" debounce={200}>
+        {/* без key={range}: график не перемонтируется; recharts-анимация выключена,
+            переход периода — собственная прорисовка линии (useRangeDraw) */}
         <AreaChart data={data} margin={{ top: 10, right: 14, bottom: 0, left: 4 }}>
           <defs>
             <linearGradient id={`temp-${gradId}`} x1="0" y1="0" x2="0" y2="1">
@@ -159,13 +274,13 @@ export function TempHistoryChart({ points, range, temps, height = 220 }: { point
             </linearGradient>
           </defs>
           <Grid />
-          <XAxis dataKey="t" type="number" scale="time" domain={["dataMin", "dataMax"]} tickFormatter={fmtX} tick={AXIS_TICK} className={AXIS_CLASS} tickLine={false} axisLine={false} minTickGap={72} />
+          <XAxis dataKey="t" type="number" scale="time" domain={[from, now]} allowDataOverflow hide />
           <YAxis domain={[lo, hi]} ticks={ticks} tickFormatter={(c: number) => `${c}°`} tick={AXIS_TICK} className={AXIS_CLASS} tickLine={false} axisLine={false} width={40} />
           {/* пороги нормы: 45 °C — верх нормы, 56 °C — перегрев; показываем те, что попадают в шкалу */}
           {TEMP_WARN <= hi && <ReferenceLine y={TEMP_WARN} stroke="var(--warning)" strokeDasharray="4 4" strokeOpacity={0.45} />}
           {TEMP_CRIT <= hi && <ReferenceLine y={TEMP_CRIT} stroke="var(--destructive)" strokeDasharray="4 4" strokeOpacity={0.55} />}
           <RTooltip cursor={{ stroke: "var(--warning)", strokeOpacity: 0.35, strokeDasharray: "3 3" }} content={<Tip />} />
-          <Area type="monotone" dataKey="c" stroke="var(--warning)" strokeWidth={2.25} strokeLinecap="round" strokeLinejoin="round" fill={`url(#temp-${gradId})`} dot={false} connectNulls isAnimationActive animationDuration={400} animationEasing="ease-out" activeDot={{ r: 4, fill: "var(--warning)", stroke: "var(--background)", strokeWidth: 2 }} />
+          <Area type="monotone" dataKey="c" stroke="var(--warning)" strokeWidth={2.25} strokeLinecap="round" strokeLinejoin="round" fill={`url(#temp-${gradId})`} dot={daily ? { r: 2.5, fill: "var(--warning)", stroke: "var(--background)", strokeWidth: 1.5 } : false} connectNulls isAnimationActive={false} activeDot={{ r: 4, fill: "var(--warning)", stroke: "var(--background)", strokeWidth: 2 }} />
           {last?.c != null && <ReferenceDot x={last.t} y={last.c} r={3.5} fill="var(--warning)" stroke="var(--background)" strokeWidth={2} />}
         </AreaChart>
       </ResponsiveContainer>
@@ -198,7 +313,7 @@ export function HealthHistoryChart({ points, range }: { points: HistoryPoint[]; 
       <ResponsiveContainer width="100%" height="100%" debounce={200}>
         <ComposedChart data={data} margin={{ top: 10, right: 14, bottom: 0, left: 4 }}>
           <Grid />
-          <XAxis dataKey="t" type="number" scale="time" domain={["dataMin", "dataMax"]} tickFormatter={fmtX} tick={AXIS_TICK} className={AXIS_CLASS} tickLine={false} axisLine={false} minTickGap={72} />
+          <XAxis dataKey="t" type="number" scale="time" domain={["dataMin", "dataMax"]} tickFormatter={fmtX} tick={AXIS_TICK} className={AXIS_CLASS} tickLine={false} axisLine={false} minTickGap={72} hide />
           <YAxis domain={[0, 100]} ticks={[0, 25, 50, 75, 100]} tickFormatter={(v: number) => `${v} %`} tick={AXIS_TICK} className={AXIS_CLASS} tickLine={false} axisLine={false} width={46} />
           <RTooltip cursor={{ stroke: "var(--muted-foreground)", strokeOpacity: 0.3 }} content={<Tip />} />
           <Area type="monotone" dataKey="l" stroke="var(--success)" strokeWidth={2.25} strokeLinecap="round" strokeLinejoin="round" fill="var(--success)" fillOpacity={0.14} dot={false} connectNulls isAnimationActive animationDuration={400} animationEasing="ease-out" activeDot={{ r: 4, fill: "var(--success)", stroke: "var(--background)", strokeWidth: 2 }} />
@@ -215,6 +330,7 @@ export function HealthHistoryChart({ points, range }: { points: HistoryPoint[]; 
 /** Ступенчатый график счётчиков 05/197/198 по записям истории — счётчики меняются скачками. */
 export function SectorHistoryChart({ points, range, height = 180 }: { points: HistoryPoint[]; range: Range; height?: number }) {
   const fmtX = useXFormat(range);
+  const wrapRef = useRangeDraw(range);
   const data = points.map((p) => ({ t: p.t, r: p.realloc ?? null, s: p.pending ?? null, u: p.uncorrect ?? null }));
   const maxV = Math.max(0, ...points.flatMap((p) => [p.realloc ?? 0, p.pending ?? 0, p.uncorrect ?? 0]));
   const hi = niceCeil(Math.max(maxV, 4));
@@ -224,16 +340,16 @@ export function SectorHistoryChart({ points, range, height = 180 }: { points: Hi
     { color: "var(--info)", label: t("Неисправимые:"), value: p.u == null ? "—" : String(p.u) },
   ]);
   return (
-    <div className="w-full" data-testid="sector-history-chart" style={{ height }}>
+    <div className="w-full" data-testid="sector-history-chart" style={{ height }} ref={wrapRef}>
       <ResponsiveContainer width="100%" height="100%" debounce={200}>
         <LineChart data={data} margin={{ top: 10, right: 14, bottom: 0, left: 4 }}>
           <Grid />
-          <XAxis dataKey="t" type="number" scale="time" domain={["dataMin", "dataMax"]} tickFormatter={fmtX} tick={AXIS_TICK} className={AXIS_CLASS} tickLine={false} axisLine={false} minTickGap={72} />
+          <XAxis dataKey="t" type="number" scale="time" domain={["dataMin", "dataMax"]} tickFormatter={fmtX} tick={AXIS_TICK} className={AXIS_CLASS} tickLine={false} axisLine={false} minTickGap={72} hide />
           <YAxis domain={[0, hi]} ticks={[0, hi / 2, hi]} allowDecimals={false} tick={AXIS_TICK} className={AXIS_CLASS} tickLine={false} axisLine={false} width={36} />
           <RTooltip cursor={{ stroke: "var(--muted-foreground)", strokeOpacity: 0.3 }} content={<Tip />} />
-          <Line type="stepAfter" dataKey="r" stroke="var(--destructive)" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" dot={false} connectNulls isAnimationActive animationDuration={400} animationEasing="ease-out" activeDot={{ r: 3 }} />
-          <Line type="stepAfter" dataKey="s" stroke="var(--warning)" strokeWidth={2} strokeDasharray="5 4" dot={false} connectNulls isAnimationActive animationDuration={400} animationEasing="ease-out" activeDot={{ r: 3 }} />
-          <Line type="stepAfter" dataKey="u" stroke="var(--info)" strokeWidth={2} dot={false} connectNulls isAnimationActive animationDuration={400} animationEasing="ease-out" activeDot={{ r: 3 }} />
+          <Line type="monotone" dataKey="r" stroke="var(--destructive)" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" dot={false} connectNulls isAnimationActive={false} activeDot={{ r: 3 }} />
+          <Line type="monotone" dataKey="s" stroke="var(--warning)" strokeWidth={2} strokeDasharray="5 4" dot={false} connectNulls isAnimationActive={false} activeDot={{ r: 3 }} />
+          <Line type="monotone" dataKey="u" stroke="var(--info)" strokeWidth={2} dot={false} connectNulls isAnimationActive={false} activeDot={{ r: 3 }} />
         </LineChart>
       </ResponsiveContainer>
     </div>
@@ -363,39 +479,37 @@ function Sparkline({ series, from, to, min = 0, max, color, height = 52 }: { ser
 }
 
 /** Компактный совмещённый график активности для шапки вкладки диска:
-    нагрузка — сплошная жёлтая линия (правая ось 0–100 %), чтение и запись —
-    пунктирные линии на левой оси скорости. Перерисовывается только вместе с
+    чтение и запись — пунктирные линии (синяя и зелёная), нагрузка —
+    сплошная жёлтая (правая ось 0–100 %). Перерисовывается только вместе с
     новыми замерами: ни таймеров, ни посекундных ре-рендеров. */
 export function ActivityMiniChart({ points, height = 96 }: { points: ActivityPoint[]; height?: number }) {
-  const gradId = useId().replace(/[^a-zA-Z0-9]/g, "");
+  // первое появление графика с данными прорисовывает линии слева направо
+  const wrapRef = useRangeDraw(points.length > 0, true);
   const last = points[points.length - 1];
-  if (!last) return <div data-testid="activity-mini-chart" style={{ height }} />;
+  if (!last) return <div className="w-full" data-testid="activity-mini-chart" style={{ height }} ref={wrapRef} />;
   const now = last.t;
   const from = now - ACTIVITY_WINDOW_MS;
   const data = points.map((p) => ({ t: p.t, r: p.r / 1024 ** 2, w: p.w / 1024 ** 2, u: p.u }));
   // верх шкалы скорости — круглый: ось перестраивается редко и не дёргается на каждом пике
   const speedMax = niceCeil(Math.max(1, ...data.map((p) => Math.max(p.r, p.w))));
-  const inGb = speedMax >= 1024;
-  const fmtSpeed = (v: number) => `${(inGb ? v / 1024 : v).toLocaleString(numberLocale, { maximumFractionDigits: 1 })} ${t(inGb ? "ГБ/с" : "МБ/с")}`;
   const fmtX = (ms: number) => new Date(ms).toLocaleTimeString(numberLocale, { hour: "2-digit", minute: "2-digit" });
+  // скорость в подсказке — в тех же единицах, что и на оси: МБ/с, а для гигабайтов — ГБ/с
+  const fmtMiniRate = (v: number) =>
+    v >= 1024
+      ? `${(v / 1024).toLocaleString(numberLocale, { maximumFractionDigits: 2 })} ${t("ГБ/с")}`
+      : `${v.toLocaleString(numberLocale, { maximumFractionDigits: 1 })} ${t("МБ/с")}`;
   // деления времени — ровно по минутам
   const ticks: number[] = [];
   for (let m = Math.ceil(from / 60_000) * 60_000; m <= now; m += 60_000) ticks.push(m);
   const Tip = tipContent<{ t: number; r: number; w: number; u: number }>((p) => stamp(p.t), (p) => [
-    { color: "var(--info)", label: t("чтение"), value: `${(p.r / 1024).toLocaleString(numberLocale, { maximumFractionDigits: 1 })} ${t("МБ/с")}` },
-    { color: "var(--success)", label: t("запись"), value: `${(p.w / 1024).toLocaleString(numberLocale, { maximumFractionDigits: 1 })} ${t("МБ/с")}` },
+    { color: "var(--info)", label: t("чтение"), value: fmtMiniRate(p.r) },
+    { color: "var(--success)", label: t("запись"), value: fmtMiniRate(p.w) },
     { color: "var(--warning)", label: t("нагрузка"), value: `${Math.round(p.u ?? 0)} %` },
   ]);
   return (
-    <div className="w-full" data-testid="activity-mini-chart" style={{ height }}>
+    <div className="w-full" data-testid="activity-mini-chart" style={{ height }} ref={wrapRef}>
       <ResponsiveContainer width="100%" height="100%" debounce={200}>
         <ComposedChart data={data} margin={{ top: 6, right: 0, bottom: 0, left: 0 }}>
-          <defs>
-            <linearGradient id={`act-m-${gradId}`} x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stopColor="var(--warning)" stopOpacity={0.22} />
-              <stop offset="100%" stopColor="var(--warning)" stopOpacity={0.02} />
-            </linearGradient>
-          </defs>
           <Grid />
           <XAxis
             dataKey="t"
@@ -416,24 +530,25 @@ export function ActivityMiniChart({ points, height = 96 }: { points: ActivityPoi
           <YAxis yAxisId="speed" domain={[0, speedMax]} hide />
           <YAxis yAxisId="usage" orientation="right" domain={[0, 100]} hide />
           <RTooltip cursor={{ stroke: "var(--muted-foreground)", strokeOpacity: 0.3 }} content={<Tip />} />
-          {/* нагрузка — сплошная линия с мягкой заливкой */}
-          <Area yAxisId="usage" type="monotone" dataKey="u" stroke="var(--warning)" strokeWidth={1.75} strokeLinecap="round" strokeLinejoin="round" fill={`url(#act-m-${gradId})`} dot={false} connectNulls isAnimationActive animationDuration={400} animationEasing="ease-out" activeDot={{ r: 3 }} />
-          {/* чтение и запись — пунктир */}
-          <Line yAxisId="speed" type="monotone" dataKey="r" stroke="var(--info)" strokeWidth={1.5} strokeLinecap="round" strokeDasharray="5 4" dot={false} connectNulls isAnimationActive animationDuration={400} animationEasing="ease-out" activeDot={{ r: 3 }} />
-          <Line yAxisId="speed" type="monotone" dataKey="w" stroke="var(--success)" strokeWidth={1.5} strokeLinecap="round" strokeDasharray="5 4" dot={false} connectNulls isAnimationActive animationDuration={400} animationEasing="ease-out" activeDot={{ r: 3 }} />
+          {/* единая легенда графиков активности: чтение и запись — пунктир, нагрузка — сплошная */}
+          <Line yAxisId="speed" type="monotone" dataKey="r" stroke="var(--info)" strokeWidth={1.75} strokeLinecap="round" strokeLinejoin="round" strokeDasharray="5 4" dot={false} connectNulls isAnimationActive={false} activeDot={{ r: 3 }} />
+          <Line yAxisId="speed" type="monotone" dataKey="w" stroke="var(--success)" strokeWidth={1.75} strokeLinecap="round" strokeLinejoin="round" strokeDasharray="5 4" dot={false} connectNulls isAnimationActive={false} activeDot={{ r: 3 }} />
+          <Line yAxisId="usage" type="monotone" dataKey="u" stroke="var(--warning)" strokeWidth={1.75} strokeLinecap="round" strokeLinejoin="round" dot={false} connectNulls isAnimationActive={false} activeDot={{ r: 3 }} />
         </ComposedChart>
       </ResponsiveContainer>
     </div>
   );
 }
 
-/** Подробный живой график: чтение и запись (заливка, левая ось скорости),
-    нагрузка — пунктир (правая ось 0–100 %). Ось привязана к последнему замеру
+/** Подробный живой график активности в том же языке линий: чтение и запись —
+    пунктирные линии (синяя и зелёная, левая ось скорости), нагрузка —
+    сплошная жёлтая (правая ось 0–100 %). Ось привязана к последнему замеру
     и сдвигается только новыми точками; деления — ровно по минутам. */
 export function ActivityChart({ points, height = 180 }: { points: ActivityPoint[]; height?: number }) {
-  const gradId = useId().replace(/[^a-zA-Z0-9]/g, "");
+  // первое появление графика с данными прорисовывает линии слева направо
+  const wrapRef = useRangeDraw(points.length > 0, true);
   const last = points[points.length - 1];
-  if (!last) return <div className="w-full" data-testid="activity-chart" style={{ height }} />;
+  if (!last) return <div className="w-full" data-testid="activity-chart" style={{ height }} ref={wrapRef} />;
   const now = last.t;
   const from = now - ACTIVITY_WINDOW_MS;
   const data = points.map((p) => ({ t: p.t, r: p.r / 1024 ** 2, w: p.w / 1024 ** 2, u: p.u }));
@@ -452,20 +567,9 @@ export function ActivityChart({ points, height = 180 }: { points: ActivityPoint[
     { color: "var(--warning)", label: t("нагрузка"), value: `${Math.round(p.u ?? 0)} %` },
   ]);
   return (
-    <div className="w-full" data-testid="activity-chart" style={{ height }}>
+    <div className="w-full" data-testid="activity-chart" style={{ height }} ref={wrapRef}>
       <ResponsiveContainer width="100%" height="100%" debounce={200}>
-        {/* именно ComposedChart: Area внутри LineChart recharts молча игнорирует */}
         <ComposedChart data={data} margin={{ top: 10, right: 4, bottom: 0, left: 4 }}>
-          <defs>
-            <linearGradient id={`act-r-${gradId}`} x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stopColor="var(--info)" stopOpacity={0.34} />
-              <stop offset="100%" stopColor="var(--info)" stopOpacity={0.02} />
-            </linearGradient>
-            <linearGradient id={`act-w-${gradId}`} x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stopColor="var(--success)" stopOpacity={0.34} />
-              <stop offset="100%" stopColor="var(--success)" stopOpacity={0.02} />
-            </linearGradient>
-          </defs>
           <Grid />
           <XAxis
             dataKey="t"
@@ -479,6 +583,7 @@ export function ActivityChart({ points, height = 180 }: { points: ActivityPoint[
             className={AXIS_CLASS}
             tickLine={false}
             axisLine={false}
+            hide
           />
           <YAxis yAxisId="speed" domain={[0, speedMax]} ticks={[0, speedMax / 2, speedMax]} tickFormatter={fmtSpeed} tick={AXIS_TICK} className={AXIS_CLASS} tickLine={false} axisLine={false} width={66} />
           <YAxis
@@ -494,11 +599,10 @@ export function ActivityChart({ points, height = 180 }: { points: ActivityPoint[
             width={38}
           />
           <RTooltip cursor={{ stroke: "var(--muted-foreground)", strokeOpacity: 0.3 }} content={<Tip />} />
-          {/* анимация выключена: ось едет непрерывно, морф-анимация перезапускалась бы на каждом тике */}
-          <Area yAxisId="speed" type="monotone" dataKey="w" stroke="var(--success)" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" fill={`url(#act-w-${gradId})`} dot={false} connectNulls isAnimationActive animationDuration={400} animationEasing="ease-out" activeDot={{ r: 3 }} />
-          <Area yAxisId="speed" type="monotone" dataKey="r" stroke="var(--info)" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" fill={`url(#act-r-${gradId})`} dot={false} connectNulls isAnimationActive animationDuration={400} animationEasing="ease-out" activeDot={{ r: 3 }} />
-          {/* нагрузка — жёлтый пунктир, как штрих в легенде */}
-          <Line yAxisId="usage" type="monotone" dataKey="u" stroke="var(--warning)" strokeWidth={1.75} strokeLinecap="round" strokeDasharray="5 4" dot={false} connectNulls isAnimationActive animationDuration={400} animationEasing="ease-out" activeDot={{ r: 3 }} />
+          {/* анимация recharts выключена: ось едет непрерывно; прорисовка — useRangeDraw при первом появлении */}
+          <Line yAxisId="speed" type="monotone" dataKey="r" stroke="var(--info)" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" strokeDasharray="5 4" dot={false} connectNulls isAnimationActive={false} activeDot={{ r: 3 }} />
+          <Line yAxisId="speed" type="monotone" dataKey="w" stroke="var(--success)" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" strokeDasharray="5 4" dot={false} connectNulls isAnimationActive={false} activeDot={{ r: 3 }} />
+          <Line yAxisId="usage" type="monotone" dataKey="u" stroke="var(--warning)" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" dot={false} connectNulls isAnimationActive={false} activeDot={{ r: 3 }} />
         </ComposedChart>
       </ResponsiveContainer>
     </div>

@@ -12,6 +12,7 @@ const SIZE_CLASS: Record<string, string> = {
   md: "max-w-xl",
   lg: "max-w-2xl",
   xl: "max-w-4xl",
+  "2xl": "max-w-6xl",
   fullsize: "h-[90vh] w-[94vw] max-w-none",
 };
 
@@ -25,6 +26,8 @@ interface AppDialogProps {
   icon?: React.ReactNode;
   /** доп. содержимое в шапке справа от заголовка (плашки, счётчики) */
   headerExtra?: React.ReactNode;
+  /** действия справа в строке заголовка, прямо перед кнопкой разворота */
+  headerActions?: React.ReactNode;
   children?: React.ReactNode;
   /** закреплённая нижняя панель действий */
   footer?: React.ReactNode;
@@ -69,6 +72,7 @@ export function AppDialog({
   description,
   icon,
   headerExtra,
+  headerActions,
   children,
   footer,
   size = "md",
@@ -107,7 +111,7 @@ export function AppDialog({
       <DialogPrimitive.Portal>
         {!embedded && (
           <DialogPrimitive.Overlay
-            className="fixed inset-0 z-60 bg-black/50 backdrop-blur-sm duration-150 data-[state=open]:animate-in data-[state=open]:fade-in data-[state=closed]:animate-out data-[state=closed]:fade-out"
+            className="dw-overlay-anim fixed inset-0 z-60 bg-black/50 backdrop-blur-sm"
           />
         )}
         <DialogPrimitive.Content
@@ -125,7 +129,7 @@ export function AppDialog({
             embedded
               ? "fixed inset-0 z-auto flex h-screen w-screen flex-col overflow-hidden bg-background text-foreground"
               : "fixed left-1/2 top-1/2 z-60 flex max-h-[88vh] w-full max-w-[calc(100%-2rem)] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-xl border border-border bg-card shadow-xl duration-150",
-            !embedded && "data-[state=open]:animate-in data-[state=open]:fade-in data-[state=open]:zoom-in-95 data-[state=closed]:animate-out data-[state=closed]:fade-out data-[state=closed]:zoom-out-95",
+            !embedded && "dw-dialog-anim",
             !embedded && SIZE_CLASS[effective],
             className,
           )}
@@ -139,7 +143,7 @@ export function AppDialog({
             {icon}
             <div className="min-w-0 flex-1">
               <DialogPrimitive.Title className="flex min-w-0 flex-wrap items-center gap-2 text-sm font-semibold leading-tight">
-                <span className="truncate">{title}</span>
+                <span className={typeof title === "string" || typeof title === "number" ? "truncate" : "flex min-w-0 flex-1 items-center"}>{title}</span>
                 {headerExtra}
               </DialogPrimitive.Title>
               {description && (
@@ -180,6 +184,9 @@ export function AppDialog({
                   <X className="h-4 w-4" />
                 </button>
               </div>
+            )}
+            {headerActions && (
+              <div className="flex shrink-0 items-center gap-1" data-no-drag>{headerActions}</div>
             )}
             {expandable && (
               <button

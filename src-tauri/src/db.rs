@@ -23,54 +23,49 @@ pub fn data_dir() -> Option<PathBuf> {
     None
 }
 
-static ENSURE_ONCE: std::sync::Once = std::sync::Once::new();
-static MIGRATED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 /// Создать папку данных, при первом запуске после обновления перенести базу из
 /// старого персонального %APPDATA%\DiskWarden (база + WAL + свои переводы) и
 /// открыть группе «Пользователи» (SID S-1-5-32-545, не зависит от языка системы)
 /// право на изменение — иначе база в ProgramData была бы записываема только
 /// тем пользователем, который её создал.
 fn ensure_data_dir(base: &PathBuf) {
-    ENSURE_ONCE.call_once(|| {
-        let _ = std::fs::create_dir_all(base);
-        if let Ok(app) = std::env::var("APPDATA") {
-            let old = PathBuf::from(app).join("DiskWarden");
-            let new_db = base.join("data.db");
-            let old_db = old.join("data.db");
-            if old.is_dir() && !new_db.exists() && old_db.exists() {
-                for name in ["data.db", "data.db-wal", "data.db-shm"] {
-                    let from = old.join(name);
-                    if from.exists() {
-                        let _ = std::fs::copy(&from, base.join(name));
-                    }
+    let _ = std::fs::create_dir_all(base);
+    if let Ok(app) = std::env::var("APPDATA") {
+        let old = PathBuf::from(app).join("DiskWarden");
+        let new_db = base.join("data.db");
+        let old_db = old.join("data.db");
+        // Перенос базы из персональной папки в общую — один раз при настройке
+        if old.is_dir() && !new_db.exists() && old_db.exists() {
+            for name in ["data.db", "data.db-wal", "data.db-shm"] {
+                let from = old.join(name);
+                if from.exists() {
+                    let _ = std::fs::copy(&from, base.join(name));
                 }
-                // пользовательские переводы тоже становятся общими
-                let old_loc = old.join("locales");
-                if old_loc.is_dir() {
-                    let new_loc = base.join("locales");
-                    let _ = std::fs::create_dir_all(&new_loc);
-                    if let Ok(rd) = std::fs::read_dir(&old_loc) {
-                        for f in rd.flatten() {
-                            if f.path().extension().is_some_and(|e| e.eq_ignore_ascii_case("json")) {
-                                let _ = std::fs::copy(f.path(), new_loc.join(f.file_name()));
-                            }
+            }
+            // пользовательские переводы тоже становятся общими
+            let old_loc = old.join("locales");
+            if old_loc.is_dir() {
+                let new_loc = base.join("locales");
+                let _ = std::fs::create_dir_all(&new_loc);
+                if let Ok(rd) = std::fs::read_dir(&old_loc) {
+                    for f in rd.flatten() {
+                        if f.path().extension().is_some_and(|e| e.eq_ignore_ascii_case("json")) {
+                            let _ = std::fs::copy(f.path(), new_loc.join(f.file_name()));
                         }
                     }
                 }
-                MIGRATED.store(true, std::sync::atomic::Ordering::SeqCst);
-            }
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                let dir = base.to_string_lossy().to_string();
-                let _ = std::process::Command::new("icacls")
-                    .args([&dir, "/grant", "*S-1-5-32-545:(OI)(CI)M", "/T", "/Q"])
-                    .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-                    .output();
             }
         }
-    });
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let dir = base.to_string_lossy().to_string();
+        let _ = std::process::Command::new("icacls")
+            .args([&dir, "/grant", "*S-1-5-32-545:(OI)(CI)M", "/T", "/Q"])
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .output();
+    }
 }
 
 pub fn db_path() -> PathBuf {
@@ -84,9 +79,6 @@ pub fn open() -> Connection {
     // WAL + таймаут: параллельные соединения (движок, индексация, API) не конфликтуют
     let _ = conn.busy_timeout(std::time::Duration::from_secs(10));
     let _ = conn.pragma_update(None, "journal_mode", "WAL");
-    if MIGRATED.swap(false, std::sync::atomic::Ordering::SeqCst) {
-        log_event(&conn, "system", "info", "База данных перенесена в общую папку ProgramData — теперь она одна на всех пользователей", None);
-    }
     conn.execute_batch(
         r#"
         CREATE TABLE IF NOT EXISTS DiskHistory (
@@ -156,7 +148,26 @@ pub fn open() -> Connection {
             samples INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY(diskId, day)
         );
-        CREATE TABLE IF NOT EXISTS EventLogDaily (
+        CREATE TABLE IF NOT EXISTS RememberedDisk (
+            diskId TEXT PRIMARY KEY, code TEXT NOT NULL, name TEXT NOT NULL, target TEXT NOT NULL,
+            kind TEXT NOT NULL, protocol TEXT, driveType TEXT NOT NULL DEFAULT '',
+            model TEXT NOT NULL DEFAULT '', serialNumber TEXT NOT NULL DEFAULT '',
+            fileSystem TEXT NOT NULL DEFAULT '', totalBytes INTEGER NOT NULL DEFAULT 0,
+            usedBytes INTEGER NOT NULL DEFAULT 0, freeBytes INTEGER NOT NULL DEFAULT 0,
+            usagePercent REAL NOT NULL DEFAULT 0, smartSupported INTEGER NOT NULL DEFAULT 0,
+            health TEXT NOT NULL DEFAULT 'unknown', healthCause TEXT,
+            isSystem INTEGER NOT NULL DEFAULT 0, temperatureC INTEGER,
+            latencyMs REAL NOT NULL DEFAULT 0, driveLife TEXT,
+            firstSeenAt INTEGER NOT NULL, lastSeenAt INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS ClientJob (
+                id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                targetId TEXT NOT NULL,
+                reason TEXT,
+                createdAt INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS EventLogDaily (
             day INTEGER NOT NULL, category TEXT NOT NULL, severity TEXT NOT NULL,
             cnt INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY(day, category, severity)
@@ -189,6 +200,13 @@ pub fn open() -> Connection {
         "ALTER TABLE ArchiveRule ADD COLUMN triggerType TEXT NOT NULL DEFAULT 'schedule'",
         "ALTER TABLE ArchiveRule ADD COLUMN deviceKey TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE ArchiveRule ADD COLUMN originalAction TEXT NOT NULL DEFAULT 'move'",
+        // встроенная архивация в правилах очистки (2.7.4)
+        "ALTER TABLE CleanupRule ADD COLUMN archiveEnabled INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE CleanupRule ADD COLUMN archivePath TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE CleanupRule ADD COLUMN archiveFormat TEXT NOT NULL DEFAULT 'zip'",
+        "ALTER TABLE CleanupRule ADD COLUMN archiveLevel INTEGER NOT NULL DEFAULT 6",
+        // сколько архивов хранить (0 — без ограничения)
+        "ALTER TABLE CleanupRule ADD COLUMN archiveKeep INTEGER NOT NULL DEFAULT 5",
     ] {
         let _ = conn.execute(stmt, []);
     }
@@ -197,6 +215,23 @@ pub fn open() -> Connection {
 
 pub fn new_id() -> String {
     uuid::Uuid::new_v4().simple().to_string()
+}
+
+/// Поставить задачу для клиента (правило над сетевым путём выполняется в сессии пользователя).
+pub fn enqueue_client_job(conn: &rusqlite::Connection, kind: &str, target_id: &str, reason: &str) {
+    let exists: bool = conn
+        .query_row(
+            "SELECT 1 FROM ClientJob WHERE kind=?1 AND targetId=?2 LIMIT 1",
+            rusqlite::params![kind, target_id],
+            |_| Ok(true),
+        )
+        .unwrap_or(false);
+    if !exists {
+        let _ = conn.execute(
+            "INSERT INTO ClientJob(id,kind,targetId,reason,createdAt) VALUES(?1,?2,?3,?4,?5)",
+            rusqlite::params![new_id(), kind, target_id, reason, now_ms()],
+        );
+    }
 }
 
 pub fn now_ms() -> i64 {
@@ -233,6 +268,7 @@ pub fn get_settings(conn: &Connection) -> SettingsDTO {
         autostart: bool_setting(conn, "autostart", true),
         startMinimized: bool_setting(conn, "startMinimized", false),
         confirmCleanup: bool_setting(conn, "confirmCleanup", true),
+        animationsEnabled: bool_setting(conn, "animationsEnabled", true),
         rulesPaused: bool_setting(conn, "rulesPaused", false),
         logRetentionDays: num("logRetentionDays", 30),
         historyIntervalMin: num("historyIntervalMin", 5).clamp(2, 60),
@@ -267,6 +303,10 @@ pub fn get_settings(conn: &Connection) -> SettingsDTO {
         webPortActual: 0,
         webPasswordSet: get_setting(conn, "webPasswordHash").is_some_and(|h| !h.is_empty()),
         lanUrls: vec![],
+        local_api_enabled: bool_setting(conn, "localApiEnabled", true),
+        web_enabled: bool_setting(conn, "webEnabled", true),
+        web_whitelist: serde_json::from_str(&get_setting(conn, "webWhitelist").unwrap_or_default()).unwrap_or_default(),
+        mcp_enabled: bool_setting(conn, "mcpEnabled", false),
         apiEnabled: bool_setting(conn, "apiEnabled", false),
         apiKey: get_setting(conn, "apiKey").unwrap_or_default(),
         dwm_server: get_setting(conn, "dwmServer").unwrap_or_default(),
@@ -404,6 +444,9 @@ pub(crate) mod testkit {
             is_system: false,
             temperature_c: None,
             smart_supported: false,
+            smart_source: "unavailable".into(),
+            smart_unavailable_reason: Some("no_data".into()),
+            virtual_disk: false,
             health: "good".to_string(),
             health_cause: None,
             latency_ms: 0.0,
