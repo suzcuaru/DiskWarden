@@ -245,7 +245,8 @@ async fn serve_ui(State(state): State<SharedState>, uri: Uri) -> Response {
     let has_disk = !state.ui_dir.as_os_str().is_empty();
     if !rel.is_empty() && !rel.contains("..") {
         let candidate = ui.join(rel);
-        if has_disk && candidate.starts_with(ui) && candidate.is_file() {
+        // debug: папка важнее (правки фронта без пересборки); release: вшитый UI главнее
+        if cfg!(debug_assertions) && has_disk && candidate.starts_with(ui) && candidate.is_file() {
             if let Ok(data) = std::fs::read(&candidate) {
                 return static_response(rel, data, crate::ui_assets::mime_by_ext(rel));
             }
@@ -253,18 +254,23 @@ async fn serve_ui(State(state): State<SharedState>, uri: Uri) -> Response {
         if let Some((data, mime)) = crate::ui_assets::get(rel) {
             return static_response(rel, data, mime);
         }
+        if has_disk && candidate.starts_with(ui) && candidate.is_file() {
+            if let Ok(data) = std::fs::read(&candidate) {
+                return static_response(rel, data, crate::ui_assets::mime_by_ext(rel));
+            }
+        }
     }
-    // SPA-fallback: index.html с диска либо вшитый
+    // SPA-fallback: index.html вшитый (release) либо с диска
+    if let Some((data, mime)) = crate::ui_assets::get("index.html") {
+        return static_response("index.html", data, mime);
+    }
     if has_disk {
         let index = ui.join("index.html");
         if let Ok(data) = std::fs::read(&index) {
             return static_response("index.html", data, "text/html; charset=utf-8");
         }
     }
-    match crate::ui_assets::get("index.html") {
-        Some((data, mime)) => static_response("index.html", data, mime),
-        None => not_found("Интерфейс не найден"),
-    }
+    not_found("Интерфейс не найден")
 }
 
 /// Ответ со статикой и теми же заголовками кэша, что в client_shell.

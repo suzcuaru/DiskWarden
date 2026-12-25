@@ -143,11 +143,17 @@ pub fn serve_static(ui_dir: &Path, raw_path: &str) -> Response<Vec<u8>> {
     if !ok {
         return Response::builder().status(404).body(b"not found".to_vec()).unwrap();
     }
-    if candidate.is_file() {
+    // В релизе главный источник — вшитый в exe интерфейс (совпадает со сборкой).
+    // Папка ui/ на диске важнее только в debug-сборке; в релизе она запасной
+    // вариант, чтобы старая папка от прошлой версии не перекрывала новый UI.
+    if cfg!(debug_assertions) && candidate.is_file() {
         return serve_file(ui_dir, &candidate, false);
     }
     if let Some((data, mime)) = crate::ui_assets::get(rel) {
         return serve_bytes(rel, data, mime);
+    }
+    if candidate.is_file() {
+        return serve_file(ui_dir, &candidate, false);
     }
     // SPA-fallback: неизвестный путь → index.html (навигация на стороне клиента)
     serve_index(ui_dir)
@@ -156,17 +162,20 @@ pub fn serve_static(ui_dir: &Path, raw_path: &str) -> Response<Vec<u8>> {
 /// index.html: с диска (переопределение интерфейса без пересборки) либо вшитый.
 fn serve_index(ui_dir: &Path) -> Response<Vec<u8>> {
     let index = ui_dir.join("index.html");
+    if cfg!(debug_assertions) && index.is_file() {
+        return serve_file(ui_dir, &index, true);
+    }
+    if let Some((data, mime)) = crate::ui_assets::get("index.html") {
+        return serve_bytes("index.html", data, mime);
+    }
     if index.is_file() {
         return serve_file(ui_dir, &index, true);
     }
-    match crate::ui_assets::get("index.html") {
-        Some((data, mime)) => serve_bytes("index.html", data, mime),
-        None => Response::builder()
-            .status(404)
-            .header("Content-Type", "text/plain; charset=utf-8")
-            .body("Интерфейс не найден".to_string().into_bytes())
-            .unwrap(),
-    }
+    Response::builder()
+        .status(404)
+        .header("Content-Type", "text/plain; charset=utf-8")
+        .body("Интерфейс не найден".to_string().into_bytes())
+        .unwrap()
 }
 
 /// Ответ из вшитых байтов — заголовки кэша те же, что у файлов с диска.

@@ -174,6 +174,9 @@ SectionEnd
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
+  ; С версии 2.8.4 интерфейс вшит в exe; старая папка ui/ от прежних версий
+  ; перекрывала новый интерфейс — удаляем её при обновлении.
+  RMDir /r "$INSTDIR\ui"
   ; $PROGRAMDATA в NSIS нет как константы — читаем переменную окружения
   ReadEnvStr $0 "PROGRAMDATA"
 
