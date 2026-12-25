@@ -17,7 +17,7 @@ import { UpdatePill } from "./update-pill";
 import { BarSep, ErrorState, Spinner } from "./ui-kit";
 import { NativeTips, NoContextMenu } from "../native-tip";
 import { type SectionId, OverviewSection, DiskSection, CleanupSection, RulesSection, ArchiveSection, IndexSection, LogsSection, SettingsSection } from "./sections";
-import { RuleEditorDialog } from "./sections/rules/rule-editor";
+// (import RuleEditorDialog убран: кнопка «Создать правило» на вкладке диска удалена)
 import type { StateDTO } from "@/lib/types";
 
 const NAV: { id: SectionId; label: string; desc: string; icon: React.ReactNode }[] = lazy([
@@ -66,12 +66,33 @@ export function AppShell() {
   // служба замолчала уже после загрузки интерфейса — показываем плашку, а не тишина
   const [serviceIssue, setServiceIssue] = useState<string | null>(null);
   const [section, setSection] = useState<SectionId>("overview");
-  const [createRuleDiskId, setCreateRuleDiskId] = useState<string | null>(null);
   // счётчик: после сохранения правила из модалки перезагрузить блок правил на вкладке диска
   const [rulesReload, setRulesReload] = useState(0);
+  void setRulesReload;
   const [selectedDiskId, setSelectedDiskId] = useState<string | null>(null);
   const [cleaning, setCleaning] = useState(false);
+  // внешняя навигация внутрь настроек (dw:navigate {section:"settings", view}) —
+  // nonce гарантирует срабатывание даже при повторном запросе того же раздела
+  const [settingsIntent, setSettingsIntent] = useState<{ view: "general" | "network" | "monitoring" | "data" | "service" | "pack" | "about"; nonce: number } | null>(null);
+  useEffect(() => {
+    const onNav = (e: Event) => {
+      const d = (e as CustomEvent).detail as { section?: string; view?: string } | undefined;
+      if (d?.section === "settings" && d.view) {
+        setSettingsIntent({ view: d.view as "general" | "network" | "monitoring" | "data" | "service" | "pack" | "about", nonce: Date.now() });
+        setSection("settings");
+      }
+    };
+    window.addEventListener("dw:navigate", onNav);
+    return () => window.removeEventListener("dw:navigate", onNav);
+  }, []);
   const mainRef = useRef<HTMLElement>(null);
+  // скролл наверх ПОСЛЕ подмены секции, а не до: сброс до монтирования новой
+  // вкладки прыгал старой секцией к началу на кадре — «дослистывание», моргание
+  // и кривая анимация появления. Новая секция стартует с opacity:0 (dw-enter),
+  // поэтому мгновенный скролл сразу после коммита незаметен.
+  useEffect(() => {
+    mainRef.current?.scrollTo({ top: 0, behavior: "instant" as ScrollBehavior });
+  }, [section]);
   // боковая панель: развёрнутая/свёрнутая (запоминается; на узких окнах всегда иконки)
   const [navWide, setNavWide] = useState<boolean>(() => {
     try {
@@ -166,6 +187,15 @@ export function AppShell() {
   const refresh = useCallback(async () => {
     const data = await fetchJson<StateDTO>("/api/state");
     if (data && data.disks) {
+      // старый бэкенд может не отдавать новые поля настроек — подставляем значения по умолчанию,
+      // чтобы вкладки (например «Сеть и доступ») не падали на undefined.map/undefined.length
+      if (data.settings) {
+        const s = data.settings as unknown as Record<string, unknown>;
+        for (const key of ["lanUrls", "webWhitelist"]) if (!Array.isArray(s[key])) s[key] = [];
+        for (const key of ["dwmServer", "apiKey"]) if (typeof s[key] !== "string") s[key] = "";
+        for (const key of ["dwmStatus"]) if (typeof s[key] !== "string") s[key] = "not_configured";
+        for (const key of ["webPortActual", "textSizeDelta", "pollStateSec", "usageWarnPercent", "usageCritPercent", "dwmPort", "logRetentionDays", "historyIntervalMin", "pollActivitySec", "pollTempSec", "serviceIdleActivitySec", "serviceIdleHistoryMin"]) if (typeof s[key] !== "number") s[key] = 0;
+      }
       setState(data);
       setLoadFailed(false);
       setServiceIssue(null);
@@ -229,25 +259,12 @@ export function AppShell() {
 
   const navigate = useCallback((s: SectionId) => {
     setSection(s);
-    mainRef.current?.scrollTo({ top: 0, behavior: "instant" as ScrollBehavior });
   }, []);
 
   // клик по карточке диска в обзоре → вкладка диска
   const openDisk = useCallback((diskId: string) => {
     setSelectedDiskId(diskId);
     setSection("disk");
-    mainRef.current?.scrollTo({ top: 0, behavior: "instant" as ScrollBehavior });
-  }, []);
-
-  // «Создать правило» с вкладки диска: модалка редактора поверх текущего раздела,
-  // без перехода на вкладку «Правила» и без отдельного окна
-  const createRuleFor = useCallback((diskId: string) => {
-    setCreateRuleDiskId(diskId);
-  }, []);
-  const openCleanupFor = useCallback((diskId: string) => {
-    setSelectedDiskId(diskId);
-    setSection("cleanup");
-    mainRef.current?.scrollTo({ top: 0, behavior: "instant" as ScrollBehavior });
   }, []);
 
   const selectedDisk = state?.disks.find((d) => d.id === selectedDiskId) ?? null;
@@ -264,12 +281,10 @@ export function AppShell() {
         if (d) {
           setSelectedDiskId(d.id);
           setSection("disk");
-          mainRef.current?.scrollTo({ top: 0, behavior: "instant" as ScrollBehavior });
           return;
         }
       }
       setSection((section as SectionId) || "overview");
-      mainRef.current?.scrollTo({ top: 0, behavior: "instant" as ScrollBehavior });
     };
     return () => {
       delete w.__dwOpen;
@@ -460,7 +475,7 @@ export function AppShell() {
                 без animate-in из tw-animate-css — тот давал лаг первого открытия
                 и чёрный артефакт при ресайзе панели (см. globals.css .dw-enter).
                 Смена вкладки двухфазная: короткий .dw-exit, затем контент и .dw-enter. */}
-            <div key={shown} data-dir={dir} className={cn("dw-enter mx-auto max-w-[110rem]", shown === "logs" && "flex h-full flex-col", fade && "dw-exit")}>
+            <div key={shown} data-dir={dir} className={cn("dw-enter mx-auto max-w-[110rem]", (shown === "logs" || shown === "index") && "flex h-full flex-col", fade && "dw-exit")}>
               {shown === "overview" && <OverviewSection state={state} onOpenDisk={openDisk} />}
               {shown === "disk" && selectedDiskId && (
                 <DiskSection
@@ -468,8 +483,6 @@ export function AppShell() {
                   state={state}
                   diskId={selectedDiskId}
                   onBack={() => navigate("overview")}
-                  onOpenCleanup={openCleanupFor}
-                  onCreateRule={createRuleFor}
                   refresh={refresh}
                   rulesReload={rulesReload}
                 />
@@ -480,18 +493,8 @@ export function AppShell() {
               {shown === "index" && <IndexSection refresh={refresh} />}
               {shown === "logs" && <LogsSection state={state} refresh={refresh} />}
               {/* в режиме просмотра настройки недоступны вовсе */}
-              {shown === "settings" && (readonly ? <OverviewSection state={state} onOpenDisk={openDisk} /> : <SettingsSection state={state} refresh={refresh} />)}
+              {shown === "settings" && (readonly ? <OverviewSection state={state} onOpenDisk={openDisk} /> : <SettingsSection state={state} refresh={refresh} settingsIntent={settingsIntent} />)}
             </div>
-            {/* «Создать правило» с вкладки диска: модалка редактора поверх текущего раздела */}
-            <RuleEditorDialog
-              open={createRuleDiskId !== null}
-              onOpenChange={(o) => { if (!o) setCreateRuleDiskId(null); }}
-              state={state}
-              editing={null}
-              presetDiskId={createRuleDiskId}
-              refresh={refresh}
-              onSaved={() => setRulesReload((n) => n + 1)}
-            />
             </>
           )}
         </main>

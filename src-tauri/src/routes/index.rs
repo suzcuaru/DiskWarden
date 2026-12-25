@@ -387,6 +387,20 @@ pub(crate) async fn api_idx_full_search(State(st): State<SharedState>, Query(q):
     Json(ops::idx_search(&conn, &query, limit, offset, &source_id)).into_response()
 }
 
+/// GET /api/index/file-content?id= — проиндексированный текст документа для
+/// правой панели просмотра результатов поиска (обрезан до PREVIEW_MAX_CHARS).
+pub(crate) async fn api_idx_file_content(State(st): State<SharedState>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let id = q.get("id").cloned().unwrap_or_default();
+    if id.trim().is_empty() {
+        return bad("Не указан файл");
+    }
+    let conn = st.db.0.lock().unwrap_or_else(|p| p.into_inner());
+    match ops::idx_file_content(&conn, &id) {
+        Some(dto) => Json(dto).into_response(),
+        None => not_found("Файл не найден в индексе"),
+    }
+}
+
 /// GET /api/index/ocr-pack — статус пака + sidecar (Ф2, контракт 8.1 + расширение).
 pub(crate) async fn api_idx_ocr_pack(State(st): State<SharedState>) -> Response {
     let conn = st.db.0.lock().unwrap_or_else(|p| p.into_inner());
@@ -419,4 +433,32 @@ pub(crate) async fn api_idx_ocr_pack_remove(State(st): State<SharedState>) -> Re
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(e) => bad(&e),
     }
+}
+
+/// POST /api/index/ocr-pack/device {device: "cpu"|"gpu"}: выбрать устройство
+/// инференса OCR; sidecar перезапускается на следующей OCR-задаче.
+/// Ответ — свежий статус пака (device/deviceUsed/gpuSupported).
+pub(crate) async fn api_idx_ocr_pack_device(State(st): State<SharedState>, body: Option<Json<Value>>) -> Response {
+    let Json(body) = body.unwrap_or(Json(json!({})));
+    let dev = body.get("device").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    if dev != "cpu" && dev != "gpu" {
+        return bad("device должен быть \"cpu\" или \"gpu\"");
+    }
+    let conn = st.db.0.lock().unwrap_or_else(|p| p.into_inner());
+    ops::ocr_pack::set_device(&conn, &dev);
+    Json(ops::ocr_pack::status_dto(&conn)).into_response()
+}
+
+/// POST /api/index/ocr-pack/load {mode: "max"|"medium"|"background"}: режим
+/// нагрузки модели (потоки CPU, приоритет процесса, порог простоя sidecar).
+/// Ответ — свежий статус пака (loadMode).
+pub(crate) async fn api_idx_ocr_pack_load(State(st): State<SharedState>, body: Option<Json<Value>>) -> Response {
+    let Json(body) = body.unwrap_or(Json(json!({})));
+    let mode = body.get("mode").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    if mode != "max" && mode != "medium" && mode != "background" {
+        return bad("mode должен быть \"max\", \"medium\" или \"background\"");
+    }
+    let conn = st.db.0.lock().unwrap_or_else(|p| p.into_inner());
+    ops::ocr_pack::set_load_mode(&conn, &mode);
+    Json(ops::ocr_pack::status_dto(&conn)).into_response()
 }

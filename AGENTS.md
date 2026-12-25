@@ -95,7 +95,7 @@ src-tauri/src/
   tray.rs        трей и окно
   routes/        mod.rs = AppState, gate, router() — ВСЕ маршруты в одном месте
                  auth/ disks/ system/ mon/ cleanup/ archive/ index/ space/ logs/ dto
-  ops/           mod.rs = константы, форматтеры, категории; cleanup/ dups/ space/ index/ archive
+  ops/           mod.rs = константы, форматтеры, категории; cleanup/ dups/ space/ index/ archive/ pack
 src/components/app/
   sections/      по вкладке на каталог: overview, disk/, rules/, settings/, cleanup/, archive, indexing, logs, space-analyzer
   ui-kit.tsx     единая точка импорта примитивов (Panel, PageHeader, Badge, ProgressBar, …)
@@ -130,6 +130,12 @@ src/lib/
 - `installer.nsh` — UTF-8 **с BOM** (кодировка определяется по BOM на любой версии NSIS 3; без BOM чтение UTF-8 зависит от версии makensis — 3.13 читает правильно). `LangString` в хуках недоступен (языки шаблона объявляются позже хуков). Хуки вызываются внутри `Section Install`, поэтому проверка, которая должна сработать раньше `Section WebView2`, оформляется отдельной скрытой секцией в `installer.nsh`.
 - Скилы агента лежат в `.opencode/skills/` (gitignored, личные), MCP — в `opencode.jsonc`.
 - **Hover-подсказки — только кастомные.** Нативные `title`/`tooltip` в UI не использовать вообще (по просьбе пользователя): пояснения — `InfoHint`, обрезанный текст — `TruncateTooltipProvider`, кнопки панели трея — CSS-подсказка `IconBtn` (tray-view.tsx), ячейки сеток-хитмап — паттерн `data-tip` + fixed-tooltip (heatmap.tsx, MonthHeatmapGrid). `aria-label` оставлять для доступности.
+- **Пак компонентов (2.8.4).** Доп. софт лежит в `build\pack\` (PACK.json, OCR-модель gguf, llama-server.exe + DLL, rustyrar.exe — Sujalx77/Rustyrar v0.3.1); сборщик упаковывает его в `dst\DiskWarden-Pack-<версия>.zip` через `tar.exe -a` (**Compress-Archive вешался на ~500 МБ — не использовать**). Отдельного установщика OCR-пака больше нет. В приложении — вкладка «Пак» в настройках: `/api/pack/status`, `/api/pack/install` (с GitHub), `/api/pack/install-zip` (ZIP с диска/путь в вебе). Файлы пака в git не хранятся (gitignored, кроме README).
+- **Сборка и dst (2.8.4).** `build-release.bat` перед сборкой чистит `dst\`; в `dst\` — `DiskWarden-Setup-<v>.exe`, `DiskWarden-Service-Setup-<v>.exe`, папка `DiskWarden-Portable-<v>` (zip портативки НЕ делается), `DiskWarden-Pack-<v>.zip`. В установщиках нет картинок: не возвращать `installerIcon`/`headerImage`/`sidebarImage` в `tauri.conf.json` и `MUI_WELCOMEFINISHPAGE_BITMAP`/`MUI_HEADERIMAGE*` в `installer/DiskWardenService.nsi`.
+- **Политика SMART/температуры (2.8.4).** Панель SMART, прогноз ресурса и график температуры показываются только для локальных дисков и внешних USB; сетевые, виртуальные, флешки и устройства этих данных не отдают (если вдруг пришли реальные числа — показать). `hasTemp` — строго `typeof === "number"`. Типы: локальный, внешний USB, флешка, устройство (MTP), сетевой, виртуальный.
+- **Очистка из вкладки диска (2.8.4).** JunkModal показывает мусор только выбранного диска; системный/известный мусор — только если `disk.isSystem`. Кнопки «Создать правило» в шапке диска нет; «Анализ места» всегда на всю ширину.
+- **Архивация (2.8.4).** Табличный вид по умолчанию + переключатель «Список»; диалог правила — вкладки Основное / Архивация / Структура / Условия / «Версии · бета». «Версии» — отдельный режим (отключает остальные вкладки, задаёт папку и триггер change|schedule; колонки `versionSource`/`versionTrigger`, состояние в `.state.json`, фоновый опрос 60 с). Кнопка «Индекс MD» удалена.
+- **Сеть/OCR (2.8.4).** Сетевые тома пользователя клиент шлёт службе по IPC; для доступа к сетевым путям из службы — переключатель EnableLinkedConnections (`/api/net/linked` в «Сеть и доступ»). У OCR-модели три режима нагрузки (Максимальный/Умеренный/Фоновый), панель называется «Распознавание текста» и не показывает путь/версию пака. «Сеть и доступ» и вкладка «Пак» живут в настройках.
 - **Анимации появления — короткие и без «волны».** Один compositor-only класс `.dw-enter` (globals.css, ~90мс, opacity+transform, guard prefers-reduced-motion) на контейнере секции в app-shell и на корне окна трея. Вложенные dw-enter (секция + под-вкладка) дают волну — не дублировать. Старые animate-in/fade-in убраны из-за лага первого открытия.
 
 <!-- BEGIN:nextjs-agent-rules -->

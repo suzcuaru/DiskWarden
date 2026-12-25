@@ -94,6 +94,15 @@ fn fetch_release() -> Result<Release, String> {
 
 /// Проверка: последний релиз против текущей версии. Кэш + авто-режим (TTL час).
 pub fn check_latest(force: bool) -> Result<UpdateInfo, String> {
+    // При подключённом DWM проверка GitHub не выполняется: обновления через DWM.
+    if !force && dwm_update_mode() {
+        return Ok(UpdateInfo {
+            available: false,
+            tag: String::new(),
+            url: String::new(),
+            current: crate::routes::VERSION.to_string(),
+        });
+    }
     if !force {
         let guard = CACHE.lock().unwrap_or_else(|p| p.into_inner());
         if let Some((at, info)) = guard.as_ref() {
@@ -242,6 +251,11 @@ pub fn cached_info() -> Option<UpdateInfo> {
 /// Проверка без блокировки: свежий кэш — сразу; иначе проверка уходит в фон
 /// (один поток на процесс), а пока отдаётся кэш, если он есть.
 pub fn check_in_background() -> Option<UpdateInfo> {
+    // Пока служба подключена к DWM, обновления приходят оттуда — локальная
+    // проверка GitHub отключается автоматически.
+    if dwm_update_mode() {
+        return None;
+    }
     let info = cached_info();
     if info.is_none() && !CHECKING.swap(true, std::sync::atomic::Ordering::SeqCst) {
         std::thread::spawn(|| {
@@ -332,4 +346,17 @@ mod tests {
         assert_eq!(ver_cmp("2.8.0", "2.7.9"), 1);
         assert_eq!(ver_cmp("1.0.0", "2.0.0"), -1);
     }
+}
+
+/// true — служба настроена на DWM-сервер и сейчас подключена к нему
+/// (обновления приходят через DWM, локальная проверка отключена).
+fn dwm_update_mode() -> bool {
+    let conn = crate::db::open();
+    let server = crate::db::get_setting(&conn, "dwmServer").unwrap_or_default();
+    if server.trim().is_empty() {
+        return false;
+    }
+    crate::db::get_setting(&conn, "dwmStatus")
+        .map(|s| s == "connected")
+        .unwrap_or(false)
 }

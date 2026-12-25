@@ -222,6 +222,23 @@ pub(crate) async fn api_pick_folder() -> Response {
     err("выбор папки недоступен в этом режиме", StatusCode::SERVICE_UNAVAILABLE)
 }
 
+/// Нативный диалог выбора файла (установка OCR-пака из ZIP).
+/// Как и выбор папки — блокирующий, в отдельном потоке.
+#[cfg(feature = "gui")]
+pub(crate) async fn api_pick_file() -> Response {
+    let picked = tokio::task::spawn_blocking(|| rfd::FileDialog::new().pick_file())
+        .await
+        .unwrap_or(None)
+        .map(|p| p.display().to_string());
+    Json(json!({ "path": picked })).into_response()
+}
+
+/// В сборке без интерфейса нативных диалогов нет.
+#[cfg(not(feature = "gui"))]
+pub(crate) async fn api_pick_file() -> Response {
+    err("выбор файла недоступен в этом режиме", StatusCode::SERVICE_UNAVAILABLE)
+}
+
 /// Самообновление: скачать установщик из последнего GitHub-релиза и запустить
 /// его тихо. Установщик (NSIS-хуки) сам закроет программу, поставит новую
 /// версию и запустит её. Долгая операция — в отдельном потоке.
@@ -369,4 +386,66 @@ pub(crate) async fn api_service_restart() -> Response {
 
 pub(crate) async fn api_root() -> Response {
     Json(json!({ "message": "Hello, world!" })).into_response()
+}
+
+// ───────────────────────── EnableLinkedConnections ─────────────────────────
+// Повышенные процессы (релизный клиент — администратор) по умолчанию не видят
+// сетевые диски пользователя («net use» живёт в его logon-сессии). Политика
+// EnableLinkedConnections объединяет токены — диски и диалоги выбора папки
+// начинают их видеть. HKLM, нужны права администратора на запись.
+
+const LNK_KEY: &str = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System";
+const LNK_VAL: &str = "EnableLinkedConnections";
+
+fn reg_output(args: &[&str]) -> Result<String, String> {
+    #[cfg(windows)]
+    use std::os::windows::process::CommandExt;
+    let out = std::process::Command::new("reg")
+        .args(args)
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .output()
+        .map_err(|e| format!("reg: {e}"))?;
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    if !out.status.success() {
+        return Err(text.trim().to_string());
+    }
+    Ok(text)
+}
+
+fn linked_connections_enabled() -> bool {
+    reg_output(&["query", LNK_KEY, "/v", LNK_VAL])
+        .map(|t| t.contains("0x1"))
+        .unwrap_or(false)
+}
+
+/// GET /api/net/linked → { enabled } — включена ли политика EnableLinkedConnections.
+pub(crate) async fn api_net_linked() -> Response {
+    Json(json!({ "enabled": linked_connections_enabled() })).into_response()
+}
+
+/// POST /api/net/linked { enabled } — включить/выключить политику (HKLM, нужны админ-права).
+pub(crate) async fn api_net_linked_set(State(st): State<SharedState>, body: Option<Json<Value>>) -> Response {
+    let Json(body) = body.unwrap_or(Json(json!({})));
+    let Some(on) = body.get("enabled").and_then(|v| v.as_bool()) else {
+        return bad("Укажите enabled: true|false");
+    };
+    let res = if on {
+        reg_output(&["add", LNK_KEY, "/v", LNK_VAL, "/t", "REG_DWORD", "/d", "1", "/f"])
+    } else {
+        reg_output(&["delete", LNK_KEY, "/v", LNK_VAL, "/f"])
+    };
+    if let Err(e) = res {
+        let denied = e.contains("denied") || e.contains("Отказано");
+        let msg = if denied {
+            "Не удалось изменить политику — нужны права администратора (перезапустите приложение от администратора)".to_string()
+        } else {
+            format!("Не удалось изменить политику: {e}")
+        };
+        return bad(&msg);
+    }
+    {
+        let conn = st.db.0.lock().unwrap_or_else(|p| p.into_inner());
+        db::log_event(&conn, "system", "info", &format!("Политика EnableLinkedConnections: {}", if on { "включена" } else { "выключена" }), None);
+    }
+    Json(json!({ "ok": true, "enabled": on })).into_response()
 }

@@ -41,6 +41,20 @@ const cardHover = (alert: ReturnType<typeof diskAlertLevel>) =>
 const iconTone = (alert: ReturnType<typeof diskAlertLevel>) =>
   alert === "critical" ? "text-destructive" : alert === "warning" ? "text-warning" : undefined;
 
+/** Все поддерживаемые типы устройств: локальный, внешний USB, флешка, сетевой, виртуальный, MTP. */
+export type DiskClass = "local" | "usb" | "flash" | "network" | "virtual" | "mtp";
+
+/** Классификация диска по данным DTO (внешний USB от флешки отличает наличие SMART). */
+export function diskClass(d: DiskDTO): DiskClass {
+  if (d.virtualDisk) return "virtual";
+  if (d.kind === "network") return "network";
+  if (d.kind === "portable") {
+    if ((d.smartUnavailableReason ?? "") === "mtp") return "mtp";
+    return d.smartSupported ? "usb" : "flash";
+  }
+  return "local";
+}
+
 /** Дата последнего подключения запомненного диска. */
 export function fmtLastSeen(ts?: number | null): string {
   if (!ts) return "—";
@@ -73,6 +87,12 @@ export function OverviewSection({ state, onOpenDisk }: OverviewProps) {
   const hasCritical = alertLevels.includes("critical");
   const remembered = state.disks.filter((d) => d.connected === false);
   const visible = showRemembered ? [...connected, ...remembered] : connected;
+  // KPI: количество по каждому поддерживаемому типу устройств
+  const classCounts = useMemo(() => {
+    const c: Record<DiskClass, number> = { local: 0, usb: 0, flash: 0, network: 0, virtual: 0, mtp: 0 };
+    for (const d of visible) c[diskClass(d)] += 1;
+    return c;
+  }, [visible]);
   const changeView = (v: ViewMode) => {
     setView(v);
     try {
@@ -131,7 +151,14 @@ export function OverviewSection({ state, onOpenDisk }: OverviewProps) {
           testId="stat-disks"
           label={t("Диски")}
           value={String(stats.disks)}
-          sub={`${stats.localDisks} ${t("лок.")} · ${stats.networkDisks} ${t("сет.")}`}
+          sub={[
+            `${t("Лок.")} ${classCounts.local}`,
+            `${t("USB")} ${classCounts.usb}`,
+            `${t("Флеш")} ${classCounts.flash}`,
+            `${t("Сет.")} ${classCounts.network}`,
+            `${t("Вирт.")} ${classCounts.virtual}`,
+            `MTP ${classCounts.mtp}`,
+          ].join(" · ")}
           icon={<HardDrive className="h-3.5 w-3.5 text-success" />}
         />
         <StatTile
@@ -231,7 +258,7 @@ function CardView({ disk, onOpen }: { disk: DiskDTO; onOpen: () => void }) {
       <div className="space-y-2">
         {/* шапка: иконка + имя + бейджи, «Открыть» — справа */}
         <div className="flex items-center gap-2">
-          <DiskIcon kind={disk.kind} driveType={disk.driveType} className={cn("h-5 w-5 shrink-0", iconTone(alert))} />
+          <DiskIcon kind={disk.kind} driveType={disk.driveType} virtual={disk.virtualDisk} className={cn("h-5 w-5 shrink-0", iconTone(alert))} />
           <span className="min-w-0 truncate text-sm font-semibold">
             {disk.name}
           </span>
@@ -245,8 +272,12 @@ function CardView({ disk, onOpen }: { disk: DiskDTO; onOpen: () => void }) {
 
         {/* бейджи и модель: тип подключения, тип носителя, серийный номер */}
         <div className="flex min-w-0 items-center gap-2 text-[10px] text-muted-foreground">
-          <Badge variant={disk.kind === "network" ? "teal" : disk.kind === "portable" ? "accent" : "neutral"} testId={`kind-badge-${disk.kind}`}>
-            {disk.kind === "network" ? t("Сеть · {v1}", { v1: (disk.protocol ?? "SMB") }) : disk.kind === "portable" ? t("Устройство · MTP") : t("Локальный")}
+          <Badge variant={disk.kind === "network" ? "teal" : disk.kind === "portable" ? "accent" : disk.virtualDisk ? "accent" : "neutral"} testId={`kind-badge-${diskClass(disk)}`}>
+            {disk.kind === "network"
+              ? t("Сеть · {v1}", { v1: (disk.protocol ?? "SMB") })
+              : disk.kind === "portable"
+                ? diskClass(disk) === "mtp" ? t("Устройство · MTP") : diskClass(disk) === "usb" ? t("Внешний USB") : t("Флешка")
+                : disk.virtualDisk ? t("Виртуальный") : t("Локальный")}
           </Badge>
           {disk.connected === false && <Badge variant="neutral">{t("Отключён")}</Badge>}
           <span className="shrink-0 whitespace-nowrap">{driveTypeLabel(disk.driveType)}</span>
@@ -276,18 +307,11 @@ function CardView({ disk, onOpen }: { disk: DiskDTO; onOpen: () => void }) {
           )}
         </div>
 
-        {/* мета: температура · ресурс · здоровье · дельта за сутки */}
+        {/* мета: температура · ресурс · здоровье · дельта за сутки.
+            SMART/температура/ресурс физически есть только у локальных и части USB —
+            у сети/виртуальных/MTP/флешек ячейка не рисуется вовсе */}
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px]">
-          {disk.temperatureC !== null ? (
-            <TemperatureBadge tempC={disk.temperatureC} />
-          ) : (
-            <span
-              className="text-muted-foreground"
-             
-            >
-              —
-            </span>
-          )}
+          {disk.temperatureC !== null && <TemperatureBadge tempC={disk.temperatureC} />}
           {lifePct !== null && (
             <span
               className="inline-flex items-center gap-1.5 tabular-nums"
@@ -351,7 +375,7 @@ function DiskTable({ disks, onOpenDisk }: { disks: DiskDTO[]; onOpenDisk: (diskI
               >
                 <td className="px-3 py-2">
                   <span className="flex items-center gap-2">
-                    <DiskIcon kind={d.kind} driveType={d.driveType} className={iconTone(diskAlertLevel(d))} />
+                    <DiskIcon kind={d.kind} driveType={d.driveType} virtual={d.virtualDisk} className={iconTone(diskAlertLevel(d))} />
                     <span className="min-w-0 truncate font-medium">
                       {d.name}
                     </span>
@@ -378,8 +402,8 @@ function DiskTable({ disks, onOpenDisk }: { disks: DiskDTO[]; onOpenDisk: (diskI
                   <div className={cn("text-sm font-bold leading-none tabular-nums", usageTone)}>{d.usagePercent.toFixed(0)} %</div>
                 </td>
                 <td className="px-3 py-2 text-right font-mono text-xs tabular-nums">{fmtBytes(d.freeBytes, 1)}</td>
-                <td className="px-3 py-2 text-right tabular-nums">{d.temperatureC !== null ? <TemperatureBadge tempC={d.temperatureC} /> : <span className="text-muted-foreground">—</span>}</td>
-                <td className="px-3 py-2 text-right tabular-nums">{lifePct !== null ? <span className={cn("font-semibold", toneText[lifeLevel(lifePct)])}>{lifePct} %</span> : <span className="text-muted-foreground">—</span>}</td>
+                <td className="px-3 py-2 text-right tabular-nums">{d.temperatureC !== null ? <TemperatureBadge tempC={d.temperatureC} /> : null}</td>
+                <td className="px-3 py-2 text-right tabular-nums">{lifePct !== null ? <span className={cn("font-semibold", toneText[lifeLevel(lifePct)])}>{lifePct} %</span> : null}</td>
                 <td className="px-3 py-2 text-center">
                   {/* причина в одну строку: длинные «Ошибки носителя…» обрезаются с … */}
                   <div className="mx-auto max-w-[11rem]">

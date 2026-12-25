@@ -49,6 +49,7 @@ pub fn handle_local(path: &str, req: &Request<Vec<u8>>) -> Option<Response<Vec<u
         "/api/app/exit" => Some(api_app_exit()),
         "/api/tray/hide" => Some(api_tray_hide()),
         "/api/pick-folder" => Some(api_pick_folder()),
+        "/api/pick-file" => Some(api_pick_file()),
         "/api/app/space" => Some(api_app_space(req.body())),
         "/api/app/cleanup" => Some(api_app_cleanup(req.body())),
         "/api/open-url" => Some(api_open_url(req.body())),
@@ -59,8 +60,69 @@ pub fn handle_local(path: &str, req: &Request<Vec<u8>>) -> Option<Response<Vec<u
         "/api/service/restart" => Some(api_service_restart()),
         // интерфейс сообщил, какая тема реально показана — подложка окон перекрашивается
         "/api/app/theme" => Some(api_app_theme(req.body())),
+        // проверка папки-источника архивации: сетевые шары читаются правами пользователя,
+        // поэтому считаем в клиентской сессии (служба LocalSystem их не видит)
+        "/api/archive/source-preview" => Some(api_archive_source_preview(req.body())),
+        // движок сжатия ищется и в клиенте: архивы по сети выполняет клиентский процесс
+        "/api/archive/engine" => Some(api_archive_engine()),
+        // версии приёмной папки: читаются и восстанавливаются в клиентской сессии
+        // (служба LocalSystem может не иметь прав на шару)
+        "/api/archive/versions" => Some(api_archive_versions(req.body())),
+        "/api/archive/versions/restore" => Some(api_archive_versions_restore(req.body())),
         _ => None,
     }
+}
+
+/// Статус движка сжатия RustyRar (см. routes/archive.rs).
+fn api_archive_engine() -> Response<Vec<u8>> {
+    let (found, path, version) = crate::ops::archive::engine_status();
+    json(200, serde_json::json!({ "found": found, "path": path, "version": version }).to_string())
+}
+
+/// Список файлов приёмника с сохранёнными версиями (см. routes/archive.rs).
+fn api_archive_versions(body: &[u8]) -> Response<Vec<u8>> {
+    let v = body_json(body);
+    let Some(id) = v.get("ruleId").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
+        return err(400, "Укажите правило");
+    };
+    let Some(dst) = v.get("targetPath").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
+        return err(400, "Укажите приёмник");
+    };
+    let files = crate::ops::archive::versions_list(dst, id);
+    json(200, serde_json::json!({ "files": files }).to_string())
+}
+
+/// Восстановить файл из выбранной версии (см. routes/archive.rs).
+fn api_archive_versions_restore(body: &[u8]) -> Response<Vec<u8>> {
+    let v = body_json(body);
+    let Some(id) = v.get("ruleId").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
+        return err(400, "Укажите правило");
+    };
+    let Some(dst) = v.get("targetPath").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
+        return err(400, "Укажите приёмник");
+    };
+    let Some(rel) = v.get("path").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
+        return err(400, "Укажите файл");
+    };
+    let Some(ver) = v.get("version").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
+        return err(400, "Укажите версию");
+    };
+    match crate::ops::archive::versions_restore(dst, id, rel, ver) {
+        Ok(()) => json(200, serde_json::json!({ "ok": true }).to_string()),
+        Err(e) => err(400, &e),
+    }
+}
+
+/// Быстрый подсчёт файлов/байт в папке под фильтр типов (см. routes/archive.rs).
+fn api_archive_source_preview(body: &[u8]) -> Response<Vec<u8>> {
+    let v = body_json(body);
+    let Some(path) = v.get("path").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
+        return err(400, "Укажите путь");
+    };
+    let file_types = v.get("fileTypes").and_then(|x| x.as_str()).unwrap_or("*").to_string();
+    let path = path.to_string();
+    let (files, bytes, samples, truncated) = crate::ops::archive::source_preview(&path, &file_types);
+    json(200, serde_json::json!({ "files": files, "bytes": bytes, "samples": samples, "truncated": truncated }).to_string())
 }
 
 /// Состояние службы Windows: установлена, запущена, тип запуска.
@@ -269,6 +331,12 @@ fn api_tray_hide() -> Response<Vec<u8>> {
 /// вызывается WebView2 не на UI-потоке, поэтому можно ждать результат.
 fn api_pick_folder() -> Response<Vec<u8>> {
     let picked = rfd::FileDialog::new().pick_folder().map(|p| p.display().to_string());
+    json(200, serde_json::json!({ "path": picked }).to_string())
+}
+
+/// Нативный диалог выбора файла (установка OCR-пака из ZIP).
+fn api_pick_file() -> Response<Vec<u8>> {
+    let picked = rfd::FileDialog::new().pick_file().map(|p| p.display().to_string());
     json(200, serde_json::json!({ "path": picked }).to_string())
 }
 

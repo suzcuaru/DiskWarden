@@ -95,6 +95,9 @@ fn tick(rt: &tokio::runtime::Runtime, state: &SharedState, server: &str, port: i
     let overview = api_json(rt, state, "GET", "/api/v1/overview", Vec::new());
     let disks = api_json(rt, state, "GET", "/api/v1/disks", Vec::new());
     let logs = api_json(rt, state, "GET", "/api/v1/logs?limit=100", Vec::new());
+    // Общие правила DWM сверяются с локальными правилами очистки/архивации DiskWarden.
+    let rules = api_json(rt, state, "GET", "/api/rules", Vec::new());
+    let archive = api_json(rt, state, "GET", "/api/archive-rules", Vec::new());
     let host = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "DiskWarden".into());
     let payload = json!({
         "agentId": agent_id(state),
@@ -104,6 +107,8 @@ fn tick(rt: &tokio::runtime::Runtime, state: &SharedState, server: &str, port: i
         "overview": overview,
         "disks": disks,
         "logs": logs,
+        "rules": rules,
+        "archive": archive,
     });
     // 2. отправляем на DWM-сервер, в ответ приходят команды
     let resp = http_request(server, port, "POST", "/api/agent/telemetry", Some(payload.to_string().as_bytes()))?;
@@ -117,6 +122,10 @@ fn tick(rt: &tokio::runtime::Runtime, state: &SharedState, server: &str, port: i
         .cloned()
         .or_else(|| answer.as_array().cloned())
         .unwrap_or_default();
+    // Обновление через DWM (этап 2): сервер назначил пакет — скачиваем и запускаем
+    if let Some(upd) = answer.get("update").filter(|u| !u.is_null()) {
+        handle_dwm_update(state, &server, port, upd);
+    }
     if commands.is_empty() {
         return Ok(());
     }
@@ -201,6 +210,148 @@ fn http_request(server: &str, default_port: i64, method: &str, path: &str, body:
         body_bytes = decode_chunked(&body_bytes);
     }
     Ok(HttpResp { status, body: body_bytes })
+}
+
+// ───────────────────── обновления через DWM (этап 2) ─────────────────────
+
+/// Текущая выполняемая задача обновления (updateId), чтобы не стартовать дважды.
+fn update_in_progress(state: &SharedState, update_id: i64) -> bool {
+    let conn = state.db.0.lock().unwrap_or_else(|p| p.into_inner());
+    db::get_setting(&conn, "dwmUpdateTask").is_some_and(|s| s == update_id.to_string())
+}
+
+fn set_update_task(state: &SharedState, update_id: i64) {
+    let conn = state.db.0.lock().unwrap_or_else(|p| p.into_inner());
+    let _ = db::set_setting(&conn, "dwmUpdateTask", &update_id.to_string());
+}
+
+fn clear_update_task(state: &SharedState) {
+    let conn = state.db.0.lock().unwrap_or_else(|p| p.into_inner());
+    let _ = db::set_setting(&conn, "dwmUpdateTask", "");
+}
+
+fn report_update_status(server: &str, port: i64, agent: &str, update_id: i64, status: &str, progress: i64, message: &str) {
+    let payload = json!({
+        "agentId": agent,
+        "updateId": update_id,
+        "status": status,
+        "progress": progress.clamp(0, 100),
+        "message": message,
+    });
+    let _ = http_request(server, port, "POST", "/api/agent/update-status", Some(payload.to_string().as_bytes()));
+}
+
+/// Скачивает пакет обновления с DWM, проверяет SHA-256 и запускает обновляющий exe.
+/// Обновляющий exe (без интерфейса) сам закрывает DiskWarden, устанавливает пакет,
+/// перезапускает DiskWarden, удаляет файл и рапортует прогресс в DWM.
+fn handle_dwm_update(state: &SharedState, server: &str, port: i64, upd: &Value) {
+    let update_id = upd.get("updateId").and_then(Value::as_i64).unwrap_or(0);
+    let version = upd.get("version").and_then(Value::as_str).unwrap_or("").to_string();
+    let sha = upd.get("sha256").and_then(Value::as_str).unwrap_or("").to_string();
+    if update_id <= 0 || version.is_empty() {
+        return;
+    }
+    // уже установленная/более новая версия — просто закрываем задачу
+    if !version_newer(&routes::VERSION, &version) {
+        clear_update_task(state);
+        return;
+    }
+    if update_in_progress(state, update_id) {
+        return;
+    }
+    let agent = agent_id(state);
+    set_update_task(state, update_id);
+    report_update_status(server, port, &agent, update_id, "downloading", 5, "загрузка пакета с DWM");
+
+    let resp = match http_request(server, port, "GET", &format!("/api/agent/update/{update_id}?agentId={agent}"), None) {
+        Ok(r) if (200..300).contains(&r.status) => r,
+        Ok(r) => {
+            clear_update_task(state);
+            report_update_status(server, port, &agent, update_id, "failed", 0, &format!("DWM ответил HTTP {}", r.status));
+            return;
+        }
+        Err(e) => {
+            clear_update_task(state);
+            report_update_status(server, port, &agent, update_id, "failed", 0, &format!("загрузка: {e}"));
+            return;
+        }
+    };
+    if !sha.is_empty() {
+        use sha2::{Digest, Sha256};
+        let got = hex_lower(&Sha256::digest(&resp.body));
+        if got != sha.to_ascii_lowercase() {
+            clear_update_task(state);
+            report_update_status(server, port, &agent, update_id, "failed", 0, "SHA-256 не совпал — файл отброшен");
+            return;
+        }
+    }
+    let Some(tmp) = std::env::var_os("TEMP").map(std::path::PathBuf::from) else {
+        clear_update_task(state);
+        return;
+    };
+    let path = tmp.join(format!("dw-update-{version}.exe"));
+    if std::fs::write(&path, &resp.body).is_err() {
+        clear_update_task(state);
+        report_update_status(server, port, &agent, update_id, "failed", 0, "не удалось сохранить пакет");
+        return;
+    }
+    report_update_status(server, port, &agent, update_id, "installing", 30, "запуск обновляющего exe");
+    // Аргументы для обновляющего exe: адрес DWM и агент, чтобы он сам рапортовал прогресс.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let args = format!(
+            "\"{}\" --dwm-server {}:{} --agent-id {} --update-id {} --from {}",
+            path.display(),
+            server,
+            port,
+            agent,
+            update_id,
+            routes::VERSION
+        );
+        match std::process::Command::new("cmd")
+            .args(["/C", "start", "", "/B", &args])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+        {
+            Ok(_) => {
+                report_update_status(server, port, &agent, update_id, "installing", 40, "обновление выполняется");
+            }
+            Err(e) => {
+                clear_update_task(state);
+                report_update_status(server, port, &agent, update_id, "failed", 0, &format!("запуск: {e}"));
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new(&path).spawn();
+    }
+}
+
+/// Версии вида "1.2.3": from < to?
+fn version_newer(from: &str, to: &str) -> bool {
+    let nums = |s: &str| -> Vec<u64> {
+        s.split('-').next().unwrap_or(s).split('.').map(|p| p.parse::<u64>().unwrap_or(0)).collect()
+    };
+    let (a, b) = (nums(from), nums(to));
+    for i in 0..a.len().max(b.len()) {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        if x != y {
+            return x < y;
+        }
+    }
+    false
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
 }
 
 fn decode_chunked(data: &[u8]) -> Vec<u8> {

@@ -57,6 +57,7 @@ pub mod service_host;
 mod smart_core;
 mod smart;
 mod svcctl;
+mod ui_assets;
 mod update;
 mod webaccess;
 #[cfg(all(windows, feature = "gui"))]
@@ -460,6 +461,16 @@ fn main_gui() {
                 }
             }
         })
-        .run(tauri::generate_context!())
-        .expect("ошибка запуска DiskWarden");
+        .build(tauri::generate_context!())
+        .expect("ошибка запуска DiskWarden")
+        .run(|_app, event| {
+            // выход из приложения — остановить OCR sidecar (llama-server)
+            // немедленно, не дожидаясь джанитора простоя (5 мин)
+            if matches!(
+                event,
+                tauri::RunEvent::Exit | tauri::RunEvent::ExitRequested { .. }
+            ) {
+                crate::ops::ocr_pack::sidecar_stop("выход из приложения");
+            }
+        });
 }

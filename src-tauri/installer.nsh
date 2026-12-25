@@ -29,6 +29,12 @@
 !include "WinVer.nsh"
 !include "x64.nsh"
 
+; Показывать диалог выбора языка при КАЖДОЙ установке. Без этого MUI2 молча
+; восстанавливает язык из HKCU\...\Installer Language (English от прошлой
+; установки), и на другом ПК установщик не переключался на русский.
+; Хуки включаются шаблоном раньше MUI-define-ов, поэтому define виден им всем.
+!define MUI_LANGDLL_ALWAYSSHOW
+
 ; Visual C++ Runtime (ucrtbase.dll): проверяем для разрядности установленного
 ; exe и при отсутствии ставим официальный пакет VS 2022 (vs/17 — последний для Win8/2012).
 !macro DW_ENSURE_VC_RUNTIME

@@ -304,6 +304,57 @@ export interface ArchiveRuleDTO {
   deviceKey: string;
   /** "move" — переместить; "keep" — оставить оригинал; "delete" — удалить после копирования */
   originalAction: "move" | "keep" | "delete";
+  /** "plain" — папка-архив; "zip" — сжатие в один архив */
+  archiveMode: "plain" | "zip";
+  /** формат архива при сжатии (движок RustyRar) */
+  compressFormat: "zip" | "7z" | "tar.gz" | "tar.zst";
+  /** имя zip/7z-архива (режим zip); пусто — "archive" */
+  archiveName: string;
+  /** степень сжатия 1..=9 */
+  zipLevel: number;
+  /** структура приёмника: подстрока "ymd" (год/месяц/день), "" — плоско */
+  structure: string;
+  /** "none" | "days" (хранить N дней) | "count" (хранить N последних) */
+  retentionMode: "none" | "days" | "count";
+  /** значение удержания (дни или количество) */
+  retentionValue: number;
+  /** тихие часы «ЧЧ:ММ» — не запускать внутри окна; пусто — не задано */
+  quietStart: string;
+  quietEnd: string;
+  /** минимальное свободное место на приёмнике, МБ (0 — не проверять) */
+  minFreeMb: number;
+  /** версионирование: перезаписанные файлы сохраняются в .dw-versions */
+  versioning: boolean;
+  /** "count" (хранить N версий файла) | "days" (хранить N дней) */
+  versionKeepMode: "count" | "days";
+  /** значение хранения версий */
+  versionKeepValue: number;
+  /** idle | queued | running — живой прогресс выполнения (пишется в БД) */
+  runState: "idle" | "queued" | "running";
+  /** прогресс 0..100 при running */
+  runProgress: number;
+  /** режим «Версии»: наблюдаемая папка (пусто — обычное правило архивации) */
+  versionSource: string;
+  /** триггер версии-режима: "change" (при изменении файлов) | "schedule" */
+  versionTrigger: "change" | "schedule";
+}
+
+export interface ArchiveVersionEntry {
+  /** имя файла версии в .dw-versions ({ts}_{orig}) */
+  name: string;
+  size: number;
+  /** время изменения версии, мс */
+  mtime: number;
+}
+
+export interface ArchiveVersionsFile {
+  /** путь файла относительно приёмника */
+  path: string;
+  /** текущий размер (null — файла больше нет на месте) */
+  size: number | null;
+  mtime: number | null;
+  /** сохранённые версии, новые сверху */
+  versions: ArchiveVersionEntry[];
 }
 
 export interface JunkItem {
@@ -362,13 +413,12 @@ export interface LogDTO {
 
 export interface ArchivePreviewDTO {
   ruleName: string;
-  globalIndex: string;
-  yearIndex: string;
-  monthIndex: string;
-  dayIndex: string;
-  year: number;
-  month: string;
-  day: number;
+  sourcePath: string;
+  targetPath: string;
+  /** "plain" | "zip" */
+  archiveMode: "plain" | "zip";
+  /** человекочитаемая структура приёмника */
+  structureLabel: string;
   files: ArchiveMovedFile[];
 }
 
@@ -385,7 +435,10 @@ export interface ArchiveRunResultDTO {
   movedBytes: number;
   durationMs: number;
   files: ArchiveMovedFile[];
-  indexesCreated: string[];
+  /** сколько старых архивов удалено удержанием */
+  retentionRemoved: number;
+  /** сетевой ресурс — правило передано клиенту, результата ещё нет */
+  queued?: boolean;
 }
 
 // ───────────── Поиск файлов по индексу ─────────────
@@ -466,6 +519,18 @@ export interface IndexFullSearchDTO {
   results: IndexHitDTO[];
 }
 
+/** GET /api/index/file-content?id= — текст проиндексированного документа для панели просмотра. */
+export interface IndexFileContentDTO {
+  fileId: string;
+  name: string;
+  path: string;
+  ext: string;
+  sizeBytes: number;
+  modifiedAt: number;
+  content: string;
+  truncated: boolean;
+}
+
 /** OCR-пак (GET /api/index/ocr-pack). */
 export interface OcrPackDTO {
   installed: boolean;
@@ -474,4 +539,13 @@ export interface OcrPackDTO {
   model?: string | null;
   path: string | null;
   missing: string[];
+  /** запрошенное устройство инференса: "cpu" | "gpu" */
+  device?: string;
+  /** устройство, с которым sidecar работает/запустится (gpu без бэкенда → cpu) */
+  deviceUsed?: string;
+  /** в паке есть GPU-бэкенд llama.cpp (ggml-vulkan/cuda) */
+  gpuSupported?: boolean;
+  /** режим нагрузки модели: "max" | "medium" | "background" */
+  loadMode?: string;
+  enabled?: boolean;
 }

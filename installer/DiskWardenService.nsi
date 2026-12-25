@@ -28,10 +28,6 @@ ShowUninstDetails show
 !endif
 !define MUI_ICON "${DW_ASSETS}\icon.ico"
 !define MUI_UNICON "${DW_ASSETS}\icon.ico"
-!define MUI_WELCOMEFINISHPAGE_BITMAP "${DW_ASSETS}\welcome.bmp"
-!define MUI_HEADERIMAGE
-!define MUI_HEADERIMAGE_BITMAP "${DW_ASSETS}\header.bmp"
-!define MUI_HEADERIMAGE_RIGHT
 !define MUI_BGCOLOR "08080A"
 !define MUI_TEXTCOLOR "EDEDF0"
 !define MUI_HEADERTEXTCOLOR "EDEDF0"

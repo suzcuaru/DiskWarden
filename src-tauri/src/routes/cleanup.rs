@@ -50,7 +50,10 @@ pub(crate) async fn api_cleanup_scan(State(_st): State<SharedState>, body: Optio
         let t0 = std::time::Instant::now();
         let locals: Vec<&RealDisk> = sel.iter().filter(|d| d.kind == "local").collect();
         let n_net = ops::CATEGORIES.iter().filter(|c| c.network_only).count() as i64;
-        let total = locals.len() as i64 + n_net;
+        // флаг из окна диска: корзины выбранных локальных томов отдельными категориями
+        let local_categories = body.get("localCategories").and_then(|v| v.as_bool()).unwrap_or(false);
+        let n_recycle = if local_categories { locals.len() as i64 } else { 0 };
+        let total = locals.len() as i64 + n_net + n_recycle;
         let mut junk: Vec<serde_json::Value> = Vec::new();
         let mut net_results: Vec<JunkCategoryResult> = Vec::new();
         let (mut files_acc, mut bytes_acc) = (0i64, 0i64);
@@ -65,9 +68,33 @@ pub(crate) async fn api_cleanup_scan(State(_st): State<SharedState>, body: Optio
             }
             mark(idx as i64 + 1, total, files_acc, bytes_acc, &d.code);
         }
+        let mut done = locals.len() as i64;
+        // корзина каждого выбранного локального диска — отдельной строкой: окно диска
+        // показывает мусор ИМЕННО этого тома (его корзину), а не корзину системы
+        if local_categories {
+            for d in locals.iter() {
+                mark(done, total, files_acc, bytes_acc, &d.code);
+                let d2 = (*d).clone();
+                let scan = ops::scan_category("recycle-bin", &[d2]);
+                files_acc += scan.files_found;
+                bytes_acc += scan.bytes;
+                net_results.push(JunkCategoryResult {
+                    categoryId: "recycle-bin".into(),
+                    label: format!("Корзина {}", d.code.to_uppercase()),
+                    path: junk_path_label("$Recycle.Bin", &scan.paths),
+                    filesFound: scan.files_found,
+                    bytes: scan.bytes,
+                    samples: scan.samples.clone(),
+                    available: scan.available,
+                    note: None,
+                });
+                done += 1;
+                mark(done, total, files_acc, bytes_acc, &d.code);
+            }
+        }
         // сетевые диски: их категории мусора считаются как раньше
         for (idx, c) in ops::CATEGORIES.iter().filter(|c| c.network_only).enumerate() {
-            mark(locals.len() as i64 + idx as i64, total, files_acc, bytes_acc, c.label);
+            mark(done + idx as i64, total, files_acc, bytes_acc, c.label);
             let targets: Vec<RealDisk> = sel.iter().filter(|d| d.kind == "network").cloned().collect();
             let scan = ops::scan_category(c.id, &targets);
             files_acc += scan.files_found;
@@ -82,7 +109,7 @@ pub(crate) async fn api_cleanup_scan(State(_st): State<SharedState>, body: Optio
                 available: scan.available,
                 note: if scan.available { Some("Сетевой ресурс: удаление выполняется по SMB/NFS".into()) } else { scan.note.clone() },
             });
-            mark(locals.len() as i64 + idx as i64 + 1, total, files_acc, bytes_acc, c.label);
+            mark(done + idx as i64 + 1, total, files_acc, bytes_acc, c.label);
         }
         mark(total, total, files_acc, bytes_acc, "");
         return Json(json!({

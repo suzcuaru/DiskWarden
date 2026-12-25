@@ -58,7 +58,7 @@ function DiskRow({ disk, onOpen }: { disk: DiskDTO; onOpen: () => void }) {
       {/* шапка строки: иконка типа · имя · занято */}
       <span className="flex w-full items-center gap-2 text-xs">
         <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-muted">
-          <DiskIcon kind={disk.kind} driveType={disk.driveType} className={cn("h-3.5 w-3.5", iconTone)} />
+          <DiskIcon kind={disk.kind} driveType={disk.driveType} virtual={disk.virtualDisk} className={cn("h-3.5 w-3.5", iconTone)} />
         </span>
         <span className="flex min-w-0 items-center gap-1.5">
           <span className="truncate text-foreground">{cleanName}</span>

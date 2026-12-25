@@ -22,19 +22,23 @@ import type { UpdState } from "./bits";
 import { cn, isWebMode } from "@/lib/utils";
 import { BackupPanel } from "./backup-panel";
 import { ServicePanel } from "./service-panel";
+import { PackPanel } from "./pack-panel";
 import type { SettingsDTO, StateDTO } from "@/lib/types";
+
+/** Подвкладки настроек: группа смысловых разделов, переключатель — в шапке вкладки. */
+export type SettingsView = "general" | "network" | "monitoring" | "data" | "service" | "pack" | "about";
+
 interface SettingsSectionProps {
   state: StateDTO;
   refresh: () => Promise<void>;
+  /** внешний запрос на открытие раздела (например из карточки OCR на вкладке индексации) */
+  settingsIntent?: { view: SettingsView; nonce: number } | null;
 }
 
 const GH_REPO_URL = "https://github.com/suzcuaru/DiskWarden";
 const SPONSOR_URL = "https://github.com/sponsors/suzcuaru";
 
-/** Подвкладки настроек: группа смысловых разделов, переключатель — в шапке вкладки. */
-type SettingsView = "general" | "network" | "monitoring" | "data" | "service" | "about";
-
-export function SettingsSection({ state, refresh }: SettingsSectionProps) {
+export function SettingsSection({ state, refresh, settingsIntent }: SettingsSectionProps) {
   const [local, setLocal] = useState<SettingsDTO>(state.settings);
   const [savingKey, setSavingKey] = useState<string | null>(null);
   const [resetOpen, setResetOpen] = useState(false);
@@ -117,7 +121,44 @@ export function SettingsSection({ state, refresh }: SettingsSectionProps) {
   const [pw, setPw] = useState("");
   const [showKey, setShowKey] = useState(false);
   const [wlDraft, setWlDraft] = useState("");
+  // политика EnableLinkedConnections: видны ли net use диски в диалогах выбора папки
+  const [linkedOn, setLinkedOn] = useState(false);
+  const [linkedBusy, setLinkedBusy] = useState(false);
+  useEffect(() => {
+    fetchJson<{ enabled: boolean }>("/api/net/linked")
+      .then((r) => {
+        if (r && typeof r.enabled === "boolean") setLinkedOn(r.enabled);
+      })
+      .catch(() => {});
+  }, []);
+  const saveLinked = async (v: boolean) => {
+    setLinkedBusy(true);
+    try {
+      const r = await fetchJson<{ ok?: boolean; error?: string }>("/api/net/linked", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled: v }),
+      });
+      if (r && typeof r.error === "string" && r.error) {
+        toast({ title: t("Не удалось изменить"), description: r.error });
+      } else {
+        setLinkedOn(v);
+        toast({
+          title: v ? t("Политика включена") : t("Политика выключена"),
+          description: v ? t("Сетевые диски появятся в диалогах после перезапуска программы") : undefined,
+        });
+      }
+    } catch {
+      toast({ title: t("Не удалось изменить"), description: t("Требуется запуск от администратора") });
+    } finally {
+      setLinkedBusy(false);
+    }
+  };
   const [view, setView] = useState<SettingsView>("general");
+  // внешний запрос навигации (dw:navigate из других вкладок) — открываем раздел
+  useEffect(() => {
+    if (settingsIntent) setView(settingsIntent.view);
+  }, [settingsIntent]);
   useEffect(() => setPortDraft(String(local.webPort)), [local.webPort]);
   // мгновенно применяем переключатель анимаций, не дожидаясь обновления состояния
   useEffect(() => {
@@ -181,6 +222,7 @@ export function SettingsSection({ state, refresh }: SettingsSectionProps) {
               { value: "monitoring", label: t("Мониторинг") },
               { value: "data", label: t("Данные") },
               { value: "service", label: t("Служба") },
+              { value: "pack", label: t("Пак") },
               { value: "about", label: t("О программе") },
             ]}
           />
@@ -466,6 +508,19 @@ export function SettingsSection({ state, refresh }: SettingsSectionProps) {
               checked={s.localApiEnabled}
               busy={savingKey === "localApiEnabled"}
               onChange={(v) => patch("localApiEnabled", { localApiEnabled: v })}
+            />
+          </Section>
+
+          {/* Сетевые диски в диалогах: политика EnableLinkedConnections (HKLM) —
+              повышенный клиент без неё не видит net use диски пользователя */}
+          <Section id="settings-network-linked" title={t("Сетевые диски в диалогах")}>
+            <SettingSwitch
+              id="setting-linked-connections"
+              label={t("Видеть сетевые диски в диалогах выбора папки")}
+              hint={t("Без этой политики Windows не показывает ваши сетевые диски (net use) в диалогах выбора папки программы. Включение записывает политику EnableLinkedConnections в реестр — нужен запуск от администратора, действует после перезапуска программы.")}
+              checked={linkedOn}
+              busy={linkedBusy}
+              onChange={(v) => void saveLinked(v)}
             />
           </Section>
 
@@ -804,6 +859,8 @@ export function SettingsSection({ state, refresh }: SettingsSectionProps) {
             <ServicePanel settings={s} savingKey={savingKey} patch={patch} />
           </div>
         )}
+
+        {view === "pack" && <PackPanel refresh={refresh} />}
 
         {view === "about" && (
           <>

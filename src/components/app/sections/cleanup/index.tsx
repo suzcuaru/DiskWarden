@@ -540,9 +540,10 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
             )}
           </div>
 
-          {/* список дисков: строка на диск с собственной кнопкой «Проверить» */}
+          {/* список дисков: строка на диск с собственной кнопкой «Проверить»;
+              в очистке — только локальные диски: флешки/MTP/сетевые и прочие съёмные не показываем */}
           <div className="space-y-1.5" id="disk-rows" role="group" aria-label={t("Диски")}>
-            {state.disks.map((d) => {
+            {state.disks.filter((d) => d.kind === "local").map((d) => {
               const on = disks.includes(d.id);
               const isNet = d.kind === "network";
               return (
@@ -563,7 +564,7 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
                     aria-label={d.name}
                     className="shrink-0"
                   />
-                  <DiskIcon kind={d.kind} driveType={d.driveType} className="h-4 w-4 shrink-0" />
+                  <DiskIcon kind={d.kind} driveType={d.driveType} virtual={d.virtualDisk} className="h-4 w-4 shrink-0" />
                   <span className="font-mono text-xs font-semibold">{d.code.toUpperCase()}</span>
                   <span className="min-w-0 flex-1 truncate text-sm">{d.name}</span>
                   <span className="hidden shrink-0 text-[11px] text-muted-foreground tabular-nums sm:inline">{fmtBytes(d.freeBytes, 0)} {t("свободно из")} {fmtBytes(d.totalBytes, 0)}</span>
@@ -583,7 +584,7 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
 
           <p className="text-[11px] text-muted-foreground" id="disk-rows-hint">
             {t("Выбрано: {n}", { n: disks.length })}
-            {disks.length === 1 && state.disks.length > 1 ? " · " + t("по умолчанию только системный диск — отметьте другие, чтобы проверить и их") : ""}
+            {disks.length === 1 && state.disks.filter((d) => d.kind === "local").length > 1 ? " · " + t("по умолчанию только системный диск — отметьте другие, чтобы проверить и их") : ""}
           </p>
       </div>
 

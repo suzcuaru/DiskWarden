@@ -14,7 +14,7 @@ import { Segmented } from "../../custom-select";
 import { Badge, EmptyState, Panel, Spinner } from "../../ui-kit";
 import { ActivityChart, AttrTile, fmtRate, Range, RANGE_MS, SectorHistoryChart, signedDelta, signedNum, TempHistoryChart } from "./charts";
 import { MonthHeatmapGrid, YearHeatmapGrid, type MonthCell } from "../heatmap";
-import { usageLevel, type Tone } from "@/lib/levels";
+import { tempLevelTone, usageLevel, TEMP_WARN, TEMP_CRIT, type Tone } from "@/lib/levels";
 import { SmartUnavailableBox } from "./smart";
 import type { ActivityPoint, DiskDetailsDTO, DiskDTO, HistoryPoint, TempPoint } from "@/lib/types";
 // ─────────────── График истории ───────────────
@@ -107,6 +107,69 @@ function buildYearMap(
       label: lines.join("\n"),
       tone: usageLevel(pct),
       intensity: maxAbsDelta > 0 ? (deltaByDay.get(dayMs) ?? 0) / maxAbsDelta : 0,
+      dayNum: d.getDate(),
+    });
+  }
+  return { cells, weeks, monthLabels };
+}
+
+/** Годовая карта температур (7×53): тон — уровень максимальной температуры за день
+    (tempLevelTone: <45 норма, 45–55 внимание, ≥56 перегрев), интенсивность — насколько
+    день был горячим; данные — записи истории (p.tempC). */
+function buildTempYearMap(
+  history: HistoryPoint[],
+): { cells: (MonthCell | null)[]; weeks: number; monthLabels: (string | null)[] } {
+  const nowMs = Date.now();
+  const year = new Date().getFullYear();
+  const start = new Date(year, 0, 1);
+  start.setHours(0, 0, 0, 0);
+  const end = new Date(year, 11, 31);
+  end.setHours(0, 0, 0, 0);
+
+  const perDay = new Map<number, { tMin: number; tMax: number }>();
+  for (const p of history) {
+    if (p.tempC == null) continue;
+    const d = new Date(p.t);
+    const day = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+    if (day < start.getTime() || day > end.getTime()) continue;
+    const agg = perDay.get(day);
+    if (!agg) perDay.set(day, { tMin: p.tempC, tMax: p.tempC });
+    else {
+      agg.tMin = Math.min(agg.tMin, p.tempC);
+      agg.tMax = Math.max(agg.tMax, p.tempC);
+    }
+  }
+
+  const dow0 = (start.getDay() + 6) % 7;
+  const daysInYear = Math.round((end.getTime() - start.getTime()) / 86400000) + 1;
+  const weeks = Math.ceil((daysInYear + dow0) / 7);
+  const cells: (MonthCell | null)[] = [];
+  const monthLabels: (string | null)[] = Array.from({ length: weeks }, () => null);
+  let lastMonth = -1;
+  for (let i = 0; i < weeks * 7; i++) {
+    const dayMs = start.getTime() + (i - dow0) * 86400000;
+    const d = new Date(dayMs);
+    if (dayMs < start.getTime() || dayMs > end.getTime()) { cells.push(null); continue; }
+    if (d.getMonth() !== lastMonth) {
+      monthLabels[Math.floor(i / 7)] = d.toLocaleDateString(numberLocale, { month: "short" });
+      lastMonth = d.getMonth();
+    }
+    const agg = perDay.get(dayMs);
+    const dateStr = d.toLocaleDateString(numberLocale, { day: "2-digit", month: "long", year: "numeric" });
+    if (!agg) {
+      cells.push({
+        day: d.toLocaleDateString(numberLocale),
+        label: `${dateStr}\n${dayMs > nowMs ? t("данные появятся позже") : t("нет данных температуры")}`,
+        tone: "empty",
+        dayNum: d.getDate(),
+      });
+      continue;
+    }
+    cells.push({
+      day: d.toLocaleDateString(numberLocale),
+      label: `${dateStr}\n${t("Мин")}: ${agg.tMin} °C · ${t("Макс")}: ${agg.tMax} °C`,
+      tone: tempLevelTone(agg.tMax),
+      intensity: Math.min(1, Math.max(0, (agg.tMax - TEMP_WARN + 5) / (TEMP_CRIT - TEMP_WARN + 15))),
       dayNum: d.getDate(),
     });
   }
@@ -384,7 +447,14 @@ export function DiskHistoryTab({ details, disk, activity, temps, range, setRange
   loading: boolean;
   pollActivitySec: number;
 }) {
-  const hasTemp = details.history.some((p) => p.tempC != null) || !!temps.length;
+  // панель температуры — только при РЕАЛЬНЫХ числовых данных: флешки, сеть,
+  // виртуальные диски и MTP температуру не передают; если данные появятся — покажем
+  const hasTemp =
+    details.history.some((p) => typeof p.tempC === "number") ||
+    temps.some((p) => typeof p.v === "number");
+  // режим панели температуры: график или годовая карта (как у занятости)
+  const [tempMode, setTempMode] = useState<"graph" | "map">("graph");
+  const tempMap = useMemo(() => buildTempYearMap(details.history), [details.history]);
   // период метрик SMART: дельты и спарклайны считаются по окну 7 или 30 дней (по умолчанию месяц)
   const [smRange, setSmRange] = useState<"week" | "month">("month");
   const smCut = Date.now() - RANGE_MS[smRange];
@@ -476,43 +546,66 @@ export function DiskHistoryTab({ details, disk, activity, temps, range, setRange
         />
       )}
 
-      {/* температура по записям истории: свой переключатель периода, как у занятости */}
-      <Panel
-        id="disk-tab-temp-history"
-        title={t("Температура")}
-        hintId="hint-temp-history"
-        hint={t("Температура носителя из SMART на момент каждой записи истории. Данные копятся с этой версии DiskWarden.")}
-        icon={<Thermometer className="h-4 w-4 text-warning" />}
-        actions={
-          hasTemp ? (
-            <Segmented<Range>
-              id="temp-range-tab"
-              ariaLabel={t("Период температуры")}
-              value={range}
-              onChange={setRange}
-              options={[
-                { value: "day", label: t("24 часа") },
-                { value: "week", label: t("7 дней") },
-                { value: "month", label: t("30 дней") },
-              ]}
-            />
-          ) : undefined
-        }
-      >
-        {hasTemp ? (
-          <LazyChart id="disk-tab-temp-chart" height={220}>
-            <div><TempHistoryChart points={details.history} range={range} temps={temps} /></div>
-          </LazyChart>
-        ) : (
-          <EmptyState
-            id="temp-history-empty"
-            icon={<Thermometer className="h-5 w-5" />}
-            title={t("Данные ещё копятся")}
-            description={t("Температура записывается в историю с этой версии программы — график появится, когда наберутся точки.")}
-            className="py-6"
-          />
-        )}
-      </Panel>
+      {/* температура по записям истории: свой переключатель периода, как у занятости.
+          Панель не рисуем вовсе, пока данных температуры нет (сеть/флешки/MTP) */}
+      {hasTemp && (
+        <Panel
+          id="disk-tab-temp-history"
+          title={t("Температура")}
+          hintId="hint-temp-history"
+          hint={t("Температура носителя из SMART на момент каждой записи истории. Данные копятся с этой версии DiskWarden.")}
+          icon={<Thermometer className="h-4 w-4 text-warning" />}
+          actions={
+            <div className="flex items-center gap-1.5">
+              <Segmented<"graph" | "map">
+                id="temp-mode-tab"
+                ariaLabel={t("Режим отображения")}
+                value={tempMode}
+                onChange={setTempMode}
+                options={[
+                  { value: "graph", label: t("График") },
+                  { value: "map", label: t("Карта") },
+                ]}
+              />
+              <div
+                id="temp-range-wrap"
+                aria-hidden={tempMode === "map"}
+                className={cn(
+                  "overflow-hidden transition-[max-width,opacity,transform] duration-200 ease-out motion-reduce:transition-none",
+                  tempMode === "map" ? "pointer-events-none max-w-0 -translate-x-2 opacity-0" : "max-w-[16rem] translate-x-0 opacity-100",
+                )}
+              >
+                <div className="min-w-max">
+                  <Segmented<Range>
+                    id="temp-range-tab"
+                    ariaLabel={t("Период температуры")}
+                    value={range}
+                    onChange={setRange}
+                    options={[
+                      { value: "day", label: t("24 часа") },
+                      { value: "week", label: t("7 дней") },
+                      { value: "month", label: t("30 дней") },
+                    ]}
+                  />
+                </div>
+              </div>
+            </div>
+          }
+        >
+          {tempMode === "map" ? (
+            // та же геометрия, что у карты занятости: компенсация внутренних отступов панели
+            <div className="-mx-4 px-3 sm:-mx-5">
+              <div className="w-full">
+                <YearHeatmapGrid id="history-temp-map" cells={tempMap.cells} weeks={tempMap.weeks} monthLabels={tempMap.monthLabels} />
+              </div>
+            </div>
+          ) : (
+            <LazyChart id="disk-tab-temp-chart" height={220}>
+              <div><TempHistoryChart points={details.history} range={range} temps={temps} /></div>
+            </LazyChart>
+          )}
+        </Panel>
+      )}
 
       {/* секторы 05/197/198 — многослойный ступенчатый график */}
       {hasSectors && (

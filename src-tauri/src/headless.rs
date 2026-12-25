@@ -111,6 +111,8 @@ pub(crate) fn main_headless() {
     while !crate::EXITING.load(std::sync::atomic::Ordering::SeqCst) {
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
+    // выход — остановить OCR sidecar (llama-server) немедленно
+    crate::ops::ocr_pack::sidecar_stop("остановка службы");
 }
 
 /// Папка интерфейса для службы: установленная `ui/` рядом с exe (её отдаёт

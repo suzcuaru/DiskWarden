@@ -199,6 +199,8 @@ id — строковые (db::new_id()), времена — epoch ms (db::now_m
 
 ### Установщик пака
 
+> **С 2.8.4 устарело:** отдельного установщика OCR-пака больше нет. Доп. софт лежит в `build\pack\` и пакуется сборщиком в `dst\DiskWarden-Pack-<версия>.zip`; установка — из приложения (Настройки → «Пак»: с GitHub, из ZIP или по пути к файлу).
+
 `scripts/build-ocr-pack.ps1` собирает **установщик** `dst/DiskWarden-OCR-Pack-Setup-<версия>.exe`
 (NSIS, `installer/DiskWardenOcrPack.nsi` + сгенерированный `installer/ocr-pack-models.nsh`):
 

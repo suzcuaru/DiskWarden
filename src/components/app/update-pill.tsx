@@ -43,7 +43,9 @@ export function UpdatePill() {
   }, []);
 
   // пока идёт скачивание — опрашиваем чаще
-  const busy = st?.progress.state === "downloading" || st?.progress.state === "installing";
+  // прогресс может отсутствовать (старое ядро / мок-сервер) — считаем его idle
+  const prog = st?.progress ?? { state: "idle" as const, pct: 0 };
+  const busy = prog.state === "downloading" || prog.state === "installing";
   useEffect(() => {
     if (!busy) return;
     const id = setInterval(() => {
@@ -53,7 +55,7 @@ export function UpdatePill() {
   }, [busy]);
 
   if (!st) return null;
-  const p = st.progress;
+  const p = prog;
   if (!st.available && p.state === "idle") return null;
 
   const install = async () => {

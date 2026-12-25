@@ -775,8 +775,7 @@ export function SpaceAnalyzerDialog({
         testId="space-analyzer"
         closeId="btn-space-close"
         closeLabel={scanning ? t("Отменить анализ и закрыть") : undefined}
-        size="2xl"
-        expandable={!embedded}
+        size="fullsize"
         embedded={embedded}
         onWindowAction={onWindowAction}
         // в отдельном окне без рамки шапку закрывает своя кнопка, крестик модалки не нужен

@@ -6,12 +6,13 @@
 // archive (архивация с index.MD); здесь — константы, форматтеры байт,
 // справочник категорий и экспорт журнала.
 
-mod archive;
+pub mod archive;
 mod cleanup;
 mod dups;
 mod index;
 pub mod ocr_pack;
 mod ocr_index;
+pub mod pack;
 pub mod profiles;
 mod space;
 

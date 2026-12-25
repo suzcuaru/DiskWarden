@@ -354,9 +354,17 @@ pub fn scan_space(disk: &RealDisk) -> SpaceScan {
     }
     let mut handles = Vec::with_capacity(buckets.len());
     for b in buckets {
-        let shared = std::sync::Arc::clone(&shared);
-        let cancel = std::sync::Arc::clone(&cancel);
-        handles.push(std::thread::spawn(move || walk_chunk(&b, &shared, &cancel)));
+        // spawn может упасть при нехватке commit-памяти (os error 1455) —
+        // паника здесь валила весь процесс (panic=abort в release).
+        // Нет памяти под поток — считаем bucket в текущем потоке.
+        let b = std::sync::Arc::new(b);
+        let bb = std::sync::Arc::clone(&b);
+        let sh2 = std::sync::Arc::clone(&shared);
+        let ca2 = std::sync::Arc::clone(&cancel);
+        match std::thread::Builder::new().spawn(move || walk_chunk(&bb, &sh2, &ca2)) {
+            Ok(h) => handles.push(h),
+            Err(_) => walk_chunk(&b, &shared, &cancel),
+        }
     }
     // Пока воркеры трудятся — публикуем прогресс и «живой» частичный срез
     let mut last_tick = std::time::Instant::now();

@@ -9,7 +9,7 @@ import { capFirst } from "@/lib/utils";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { ArrowLeft, Brush, Info, PieChart, Plus, Signal, Thermometer, X } from "lucide-react";
+import { ArrowLeft, Brush, Info, PieChart, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { fmtBytes } from "@/lib/format";
 import { fetchJson, fetchJsonOk } from "@/lib/client-api";
@@ -19,16 +19,15 @@ import { ACTIVITY_POLL_MS, ActivityMiniChart, Range, trimActivityWindow } from "
 import { Fact } from "./bits";
 import { DiskHistoryTab, HealthForecast } from "./history";
 import { DriveLifeBlock, driveTypeLabel } from "./life";
-import { SmartTableBlock, SmartUnavailableBox } from "./smart";
+import { SmartTableBlock } from "./smart";
 import { DiskRulesBlock } from "./rules-block";
 import { SpaceAnalyzerDialog } from "../space-analyzer";
+import { JunkModal } from "../cleanup/junk-modal";
 import type { ActivityPoint, DiskDetailsDTO, StateDTO, TempPoint } from "@/lib/types";
 interface DiskSectionProps {
   state: StateDTO;
   diskId: string;
   onBack: () => void;
-  onOpenCleanup: (diskId: string) => void;
-  onCreateRule: (diskId: string) => void;
   refresh: () => Promise<void>;
   /** счётчик сохранений правил из модалки: перезагрузить блок правил диска */
   rulesReload?: number;
@@ -38,7 +37,7 @@ interface DiskSectionProps {
  * Вкладка конкретного диска: открывается по клику на карточку в обзоре.
  * Обзор — базовый экран; «Сведения» открывают боковую панель справа.
  */
-export function DiskSection({ state, diskId, onBack, onOpenCleanup, onCreateRule, refresh, rulesReload }: DiskSectionProps) {
+export function DiskSection({ state, diskId, onBack, refresh, rulesReload }: DiskSectionProps) {
   const [range, setRange] = useState<Range>("day");
   const [details, setDetails] = useState<DiskDetailsDTO | null>(null);
   const [notFound, setNotFound] = useState(false);
@@ -48,6 +47,8 @@ export function DiskSection({ state, diskId, onBack, onOpenCleanup, onCreateRule
   const [detailsOpen, setDetailsOpen] = useState(false);
   // «Анализ места»: модалка вместо отдельного окна
   const [spaceOpen, setSpaceOpen] = useState(false);
+  // «Очистка мусора»: модалка поверх вкладки диска (скан → выбор → удаление)
+  const [junkOpen, setJunkOpen] = useState(false);
 
   const disk = useMemo(() => state.disks.find((d) => d.id === diskId) ?? null, [state.disks, diskId]);
 
@@ -56,18 +57,10 @@ export function DiskSection({ state, diskId, onBack, onOpenCleanup, onCreateRule
     setSpaceOpen(true);
   }, []);
 
-  /** «Очистка» — отдельное окно Windows (как «Анализ места»): повторное нажатие
-      просто выводит окно на передний план, в веб-режиме открываем страницу вкладкой. */
-  const openCleanupWindow = useCallback(() => {
-    const code = disk?.code ?? "";
-    void fetchJsonOk("/api/app/cleanup", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ diskCode: code }),
-    }).then((r) => {
-      if (r === null) window.open(`/cleanup.html?disk=${encodeURIComponent(code)}`, "_blank", "noopener,noreferrer");
-    });
-  }, [disk?.code]);
+  /** «Очистка мусора» — модалка JunkModal поверх вкладки диска (как «Анализ места»). */
+  const openJunk = useCallback(() => {
+    setJunkOpen(true);
+  }, []);
 
   // у нового диска панель сведений закрыта
   useEffect(() => {
@@ -215,62 +208,11 @@ export function DiskSection({ state, diskId, onBack, onOpenCleanup, onCreateRule
 
   // скрытый (запомненный, но не подключённый) диск: действия недоступны, оставляем только «Сведения»
   const offline = disk.connected === false;
-  const smartSection = details === null ? null : details.kind === "portable" ? (
-    <SmartUnavailableBox
-      id="disk-tab-smart-mtp"
-      tone="success"
-      icon={<Thermometer className="h-4 w-4 text-success" />}
-      title={t("SMART недоступен для MTP-устройства")}
-      hintId="hint-smart-mtp-tab"
-      hint={t("Телефон подключён по MTP: он не предоставляет ни SMART, ни команды анализа места. Данные читаются через оболочку Windows в сессии пользователя.")}
-      body={details.target}
-    />
-  ) : details.smartSupported ? (
+  // SMART/температура/ресурс показываем только там, где они реально есть
+  // (локальные и внешние USB); сеть, виртуальные, флешки и MTP — без этих панелей
+  const smartSection = details === null ? null : details.smartSupported ? (
     <SmartTableBlock smart={details.smart} />
-  ) : details.virtualDisk ? (
-    <SmartUnavailableBox
-      id="disk-tab-smart-virtual"
-      tone="teal"
-      icon={<Thermometer className="h-4 w-4 text-teal-500" />}
-      title={t("SMART недоступен: виртуальный диск")}
-      hintId="hint-smart-virtual-tab"
-      hint={t("Гипервизор (Hyper-V, VMware, KVM, VirtualBox) не пробрасывает гостевой системе SMART физического накопителя хоста.")}
-      body={<>{t("Виртуальный диск не отдаёт таблицу SMART. Для контроля физического накопителя установите DiskWarden на сам хост гипервизора.")}</>}
-    />
-  ) : details.kind === "network" ? (
-    <SmartUnavailableBox
-      id="disk-tab-smart-network"
-      tone="teal"
-      icon={<Signal className="h-4 w-4 text-teal-500" />}
-      title={t("SMART недоступен для сетевого диска")}
-      hintId="hint-smart-network-tab"
-      hint={t("Протоколы SMB и NFS не передают атрибуты SMART удалённого носителя. Состояние отслеживается по доступности тома, задержке и динамике занятого места.")}
-      body={<>{details.target} · {details.protocol ?? "SMB"} — {t("смотрите консоль NAS или включите SMART на самом устройстве")}</>}
-    />
-  ) : details.smartUnavailableReason === "removable" ? (
-    <SmartUnavailableBox
-      id="disk-tab-smart-removable"
-      tone="teal"
-      icon={<Thermometer className="h-4 w-4 text-teal-500" />}
-      title={t("SMART недоступен для съёмного носителя")}
-      hintId="hint-smart-removable-tab"
-      hint={t("Флешки, карты памяти и внешние USB-накопители обычно не передают SMART через USB-мост.")}
-      body={<>{t("Драйвер не отдаёт SMART для съёмного носителя — следите за свободным местом и делайте резервные копии.")}</>}
-    />
-  ) : (
-    <SmartUnavailableBox
-      id="disk-tab-smart-norights"
-      tone="success"
-      icon={<Thermometer className="h-4 w-4 text-success" />}
-      title={t("Полная таблица SMART недоступна")}
-      hintId="hint-smart-local-tab"
-      hint={t("Драйвер Windows не отдаёт таблицу атрибутов этого носителя текущему процессу. Больше данных даёт служба DiskWarden или запуск от имени администратора.")}
-      body={<>{details.temperatureC !== null
-        ? t("Температура и состояние определяются, но полный список атрибутов недоступен")
-        : t("Драйвер не отдаёт по этому диску данные SMART")}
-      {" — "}{t("запустите приложение от имени администратора")}</>}
-    />
-  );
+  ) : null;
 
   return (
     <div className="space-y-5" data-testid="section-disk">
@@ -283,12 +225,9 @@ export function DiskSection({ state, diskId, onBack, onOpenCleanup, onCreateRule
           <>
             {disk.kind !== "portable" && (
               <>
-                <Button id="btn-disk-cleanup" variant="bare" size="sm" disabled={offline} onClick={openCleanupWindow} className="gap-1.5" aria-label={t("Очистить мусор")}>
+                <Button id="btn-disk-cleanup" variant="bare" size="sm" disabled={offline} onClick={openJunk} className="gap-1.5" aria-label={t("Очистить мусор")}>
                   <Brush className="h-3.5 w-3.5" />
                   <span className="hidden md:inline">{t("Очистить мусор")}</span></Button>
-                <Button id="btn-disk-create-rule" variant="bare" size="sm" disabled={offline} onClick={() => onCreateRule(disk.id)} className="gap-1.5" aria-label={t("Создать правило")}>
-                  <Plus className="h-3.5 w-3.5" />
-                  <span className="hidden md:inline">{t("Создать правило")}</span></Button>
                 <Button id="btn-disk-space" variant="bare" size="sm" disabled={offline} onClick={openSpace} className="gap-1.5" aria-label={t("Анализ места")}>
                   <PieChart className="h-3.5 w-3.5" />
                   <span className="hidden md:inline">{t("Анализ места")}</span></Button>
@@ -374,7 +313,7 @@ export function DiskSection({ state, diskId, onBack, onOpenCleanup, onCreateRule
         ) : (
           <>
             {/* прогноз по SMART — перед блоком ресурса и температурой */}
-            {details.kind !== "network" && details.kind !== "portable" && <HealthForecast details={details} />}
+            {details.driveLife && <HealthForecast details={details} />}
             {details.driveLife && <DriveLifeBlock life={details.driveLife} driveType={details.driveType} temperatureC={details.temperatureC} />}
 
             {/* графики и история — перенесены из «Истории» в обзор */}
@@ -443,6 +382,11 @@ export function DiskSection({ state, diskId, onBack, onOpenCleanup, onCreateRule
       {/* «Анализ места» — модалка поверх вкладки диска (отдельное окно больше не открывается) */}
       {disk && (
         <SpaceAnalyzerDialog disk={disk} open={spaceOpen} onOpenChange={setSpaceOpen} onChanged={refresh} />
+      )}
+
+      {/* «Очистка мусора» — модалка поверх вкладки диска: скан этого диска → выбор → удаление */}
+      {disk && (
+        <JunkModal disk={disk} open={junkOpen} onOpenChange={setJunkOpen} onChanged={refresh} />
       )}
     </div>
   );

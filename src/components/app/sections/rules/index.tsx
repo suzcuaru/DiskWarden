@@ -221,7 +221,7 @@ export function RulesSection({ state, refresh }: RulesSectionProps) {
               className="flex items-center gap-2.5 rounded-lg border border-transparent px-2.5 py-1.5 text-left transition-colors hover:border-success/50 hover:bg-success/10"
               onClick={() => { setPickOpen(false); openCreateFor(d.id); }}
             >
-              <DiskIcon kind={d.kind} driveType={d.driveType} className="h-4 w-4 shrink-0" />
+              <DiskIcon kind={d.kind} driveType={d.driveType} virtual={d.virtualDisk} className="h-4 w-4 shrink-0" />
               <span className="min-w-0 flex-1 truncate text-sm">{d.name || d.code}</span>
             </button>
           ))}

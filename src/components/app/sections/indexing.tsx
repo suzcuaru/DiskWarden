@@ -4,6 +4,8 @@ import { t, plural, numberLocale } from "@/lib/i18n";
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  ChevronDown,
+  ChevronUp,
   Database,
   File,
   FileArchive,
@@ -18,6 +20,7 @@ import {
   RefreshCw,
   Search,
   SearchX,
+  Square,
   TriangleAlert,
   Trash2,
   X,
@@ -25,6 +28,7 @@ import {
 import { toast } from "@/hooks/use-toast";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Switch } from "@/components/ui/switch";
 import { cn } from "@/lib/utils";
 import { fmtAgo, fmtBytes, fmtDurationSec } from "@/lib/format";
 import { fetchJson, fetchJsonOk, pickFolder } from "@/lib/client-api";
@@ -47,6 +51,7 @@ import {
   Th,
 } from "../ui-kit";
 import type {
+  IndexFileContentDTO,
   IndexFullSearchDTO,
   IndexJobDTO,
   IndexSourceDTO,
@@ -68,7 +73,7 @@ export function IndexSection({ refresh }: IndexSectionProps) {
   const [view, setView] = useState<IndexView>("search");
 
   return (
-    <div className="space-y-5" data-testid="section-index">
+    <div className={view === "search" ? "flex h-full min-h-0 flex-col gap-4" : "space-y-5"} data-testid="section-index">
       <PageHeader
         id="index-header"
         title={t("Индексация")}
@@ -101,7 +106,11 @@ function FileSearch() {
   const [sources, setSources] = useState<IndexSourceDTO[] | null>(null);
   const [data, setData] = useState<{ key: string; dto: IndexFullSearchDTO } | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [preview, setPreview] = useState<{ id: string; dto: IndexFileContentDTO | null; loading: boolean; error: string | null } | null>(null);
+  const [reloadTick, setReloadTick] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
+  const rowRefs = useRef<Map<string, HTMLTableRowElement>>(new Map());
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const readOnly = useReadOnly();
 
@@ -146,6 +155,8 @@ function FileSearch() {
   /** Свежая выдача; во время ввода показываем прошлую приглушённо. */
   const shown = data ? data.dto : null;
   const dimmed = ready && stale && !!data;
+  const shownResults = shown?.results ?? [];
+  const selIdx = selectedId ? shownResults.findIndex((r) => r.fileId === selectedId) : -1;
 
   /** Enter — искать сразу, не дожидаясь debounce. */
   const searchNow = () => {
@@ -156,7 +167,7 @@ function FileSearch() {
     setDebounced(query.trim());
   };
 
-  /** Открыть файл в проводнике (клик по имени в результатах). */
+  /** Открыть файл в проводнике (кнопка в панели просмотра). */
   const revealFile = async (path: string) => {
     const r = await fetchJson<{ ok?: boolean; error?: string }>("/api/index/reveal", {
       method: "POST",
@@ -188,155 +199,409 @@ function FileSearch() {
     setLoadingMore(false);
   };
 
+  // содержимое выбранного документа для боковой панели просмотра
+  useEffect(() => {
+    if (!selectedId) {
+      setPreview(null);
+      return;
+    }
+    let cancelled = false;
+    setPreview({ id: selectedId, dto: null, loading: true, error: null });
+    fetchJsonOk<IndexFileContentDTO>(`/api/index/file-content?id=${encodeURIComponent(selectedId)}`).then((d) => {
+      if (cancelled) return;
+      if (d && typeof d.content === "string") {
+        setPreview({ id: selectedId, dto: d, loading: false, error: null });
+      } else {
+        setPreview({ id: selectedId, dto: null, loading: false, error: t("Не удалось загрузить документ") });
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedId, reloadTick]);
+
+  // выбранный файл пропал из новой выдачи — закрываем панель
+  useEffect(() => {
+    if (!selectedId || !shown || stale) return;
+    if (!shown.results.some((r) => r.fileId === selectedId)) setSelectedId(null);
+  }, [shown, stale, selectedId]);
+
+  // выбранная строка всегда видна в прокрутке списка
+  useEffect(() => {
+    if (!selectedId) return;
+    rowRefs.current.get(selectedId)?.scrollIntoView({ block: "nearest" });
+  }, [selectedId]);
+
+  /** Переход к соседнему результату (по кругу) — кнопки и стрелки ↑↓. */
+  const stepSelection = useCallback(
+    (dir: 1 | -1) => {
+      if (!shown || !shown.results.length) return;
+      const list = shown.results;
+      const n = list.length;
+      const cur = selectedId ? list.findIndex((r) => r.fileId === selectedId) : -1;
+      const nextIdx = cur < 0 ? (dir > 0 ? 0 : n - 1) : (cur + dir + n) % n;
+      setSelectedId(list[nextIdx].fileId);
+    },
+    [shown, selectedId],
+  );
+
+  // быстрая навигация с клавиатуры, пока открыта панель просмотра
+  useEffect(() => {
+    if (!selectedId) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const el = e.target as HTMLElement | null;
+      const tag = el?.tagName?.toLowerCase();
+      if (tag === "input" || tag === "textarea" || tag === "select" || el?.isContentEditable) return;
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        stepSelection(1);
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        stepSelection(-1);
+      } else if (e.key === "Escape") {
+        setSelectedId(null);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [selectedId, stepSelection]);
+
   const sourceOptions = [
     { value: "", label: t("Все источники") },
     ...(sources ?? []).filter((s) => s.enabled).map((s) => ({ value: s.id, label: s.path })),
   ];
+  const selectedHit = selIdx >= 0 ? shownResults[selIdx] : null;
+  const previewDto = preview?.id === selectedId ? preview.dto : null;
+  const previewLoading = !preview || preview.id !== selectedId || preview.loading;
+  const previewError = preview?.id === selectedId ? preview.error : null;
 
   return (
     <Panel
       id="index-search-card"
       testId="index-search"
+      className="flex min-h-0 flex-1 flex-col overflow-hidden"
+      bodyClassName="flex min-h-0 flex-1 flex-col gap-3 p-4"
     >
-      <div className="space-y-3">
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="relative min-w-0 flex-1">
-            <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-            <Input
-              id="index-search-input"
-              ref={inputRef}
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") searchNow();
+      {/* поисковая строка + фильтр источника */}
+      <div className="flex shrink-0 flex-wrap items-center gap-2">
+        <div className="relative min-w-0 flex-1">
+          <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+          <Input
+            id="index-search-input"
+            ref={inputRef}
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") searchNow();
+            }}
+            placeholder={t("Найти файл… например, отчёт или .pdf")}
+            className="pl-9 pr-8"
+            aria-label={t("Поиск файлов по индексу")}
+            data-testid="index-search-input"
+          />
+          {query && (
+            <button
+              type="button"
+              id="index-search-clear"
+              aria-label={t("Очистить")}
+              onClick={() => {
+                setQuery("");
+                inputRef.current?.focus();
               }}
-              placeholder={t("Найти файл… например, отчёт или .pdf")}
-              className="pl-9 pr-8"
-              aria-label={t("Поиск файлов по индексу")}
-              data-testid="index-search-input"
-            />
-            {query && (
-              <button
-                type="button"
-                id="index-search-clear"
-                aria-label={t("Очистить")}
-                onClick={() => {
-                  setQuery("");
-                  inputRef.current?.focus();
-                }}
-                className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-1 text-muted-foreground transition-colors hover:text-foreground"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
-            )}
-          </div>
-          <CustomSelect
-            id="index-search-source"
-            className="w-40 shrink-0"
-            triggerClassName="h-9 px-2.5 text-xs"
-            ariaLabel={t("Источник для поиска")}
-            value={sourceId}
-            onChange={setSourceId}
-            options={sourceOptions}
-          />
+              className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-1 text-muted-foreground transition-colors hover:text-foreground"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          )}
         </div>
+        <CustomSelect
+          id="index-search-source"
+          className="w-40 shrink-0"
+          triggerClassName="h-9 px-2.5 text-xs"
+          ariaLabel={t("Источник для поиска")}
+          value={sourceId}
+          onChange={setSourceId}
+          options={sourceOptions}
+        />
+      </div>
 
-        <div className="min-h-[1rem] text-[11px] text-muted-foreground" id="index-search-status">
-          {!ready ? (
-            <span>{t("Введите минимум 2 символа — поиск идёт по индексу мгновенно, диски не опрашиваются.")}</span>
-          ) : stale ? (
-            <span className="inline-flex items-center gap-1.5">
-              <Spinner className="h-3 w-3" />
-              {t("Поиск…")}</span>
-          ) : shown ? (
-            <span data-testid="index-search-status">
-              {t("Найдено:")}{" "}<b className="text-foreground">{shown.total.toLocaleString(numberLocale)}</b> {plural(shown.total, "файл", "файла", "файлов")}
-            </span>
-          ) : null}
-        </div>
-
+      <div className="min-h-[1rem] shrink-0 text-[11px] text-muted-foreground" id="index-search-status">
         {!ready ? (
-          <EmptyState
-            id="index-search-idle"
-            testId="index-search-idle"
-            icon={<Search className="h-5 w-5" />}
-            title={t("Введите запрос")}
-            description={t("Поиск работает по индексу: имена файлов и их содержимое. Введите минимум 2 символа.")}
-          />
-        ) : !shown ? (
-          <LoadingRows rows={2} />
-        ) : shown.results.length === 0 && !dimmed ? (
-          <EmptyState
-            id="index-search-empty"
-            testId="index-search-empty"
-            icon={<SearchX className="h-5 w-5" />}
-            title={t("Ничего не найдено")}
-            description={t("Попробуйте более короткий запрос, проверьте раскладку или выберите другой источник.")}
-          />
-        ) : (
-          <div className={cn(dimmed && "pointer-events-none opacity-60")}>
-            <DataTable
-              testId="index-search-results"
-              head={
-                <tr>
-                  <Th>{t("Файл")}</Th>
-                  <Th className="hidden sm:table-cell">{t("Папка")}</Th>
-                  <Th className="text-right">{t("Размер")}</Th>
-                  <Th className="hidden text-right md:table-cell">{t("Изменён")}</Th>
-                  <Th className="text-center">{t("Тип")}</Th>
-                </tr>
-              }
-              rows={
-                <>
-                  {shown.results.map((f) => (
-                    <tr key={f.fileId} className="border-t border-border transition-colors hover:bg-accent/40" data-testid="index-search-row">
-                      <td className="max-w-72 px-3 py-2 text-xs">
-                        <button
-                          type="button"
-                          data-testid="index-reveal-file"
-                          disabled={readOnly}
-                          onClick={() => void revealFile(f.path)}
-                          className="flex w-full items-center gap-2 truncate rounded text-left font-medium text-foreground outline-none transition-colors hover:text-success focus-visible:ring-2 focus-visible:ring-ring/50 disabled:pointer-events-none disabled:opacity-50"
-                        >
-                          <ExtIcon ext={f.ext} />
-                          <span className="truncate">{f.name}</span>
-                        </button>
-                        {f.snippet && (
-                          <div className="mt-1 line-clamp-2 text-[11px] leading-snug text-muted-foreground" data-testid="index-search-snippet">
-                            <Snippet snippet={f.snippet} />
-                          </div>
-                        )}
-                      </td>
-                      <td className="hidden max-w-56 px-3 py-2 text-xs sm:table-cell">
-                        <div className="flex items-center gap-1 truncate font-mono text-[11px] text-muted-foreground">
-                          <FolderOpen className="h-3 w-3 shrink-0 text-muted-foreground/60" />
-                          {f.path}
-                        </div>
-                      </td>
-                      <td className="whitespace-nowrap px-2 py-2 text-right font-mono text-[11px] text-muted-foreground tabular-nums">{fmtBytes(f.sizeBytes, 1)}</td>
-                      <td className="hidden whitespace-nowrap px-2 py-2 text-right font-mono text-[11px] text-muted-foreground md:table-cell">{fmtAgo(f.modifiedAt)}</td>
-                      <td className="px-3 py-2 text-center">
-                        <Badge variant="neutral" className="max-w-24 text-[10px] uppercase">
-                          <span className="truncate">{f.ext}</span>
-                        </Badge>
-                      </td>
-                    </tr>
-                  ))}
-                </>
-              }
+          <span>{t("Введите минимум 2 символа — поиск идёт по индексу мгновенно, диски не опрашиваются.")}</span>
+        ) : stale ? (
+          <span className="inline-flex items-center gap-1.5">
+            <Spinner className="h-3 w-3" />
+            {t("Поиск…")}</span>
+        ) : shown ? (
+          <span data-testid="index-search-status">
+            {t("Найдено:")}{" "}<b className="text-foreground">{shown.total.toLocaleString(numberLocale)}</b> {plural(shown.total, "файл", "файла", "файлов")}
+          </span>
+        ) : null}
+      </div>
+
+      {/* выдача слева + боковая панель просмотра справа */}
+      <div className="flex min-h-0 flex-1 gap-0">
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+          {!ready ? (
+            <EmptyState
+              id="index-search-idle"
+              testId="index-search-idle"
+              icon={<Search className="h-5 w-5" />}
+              title={t("Введите запрос")}
+              description={t("Поиск работает по индексу: имена файлов и их содержимое. Введите минимум 2 символа.")}
             />
-            {shown.results.length < shown.total && (
-              <div className="pt-3 text-center">
-                <Button id="index-search-more" variant="outline" size="sm" disabled={loadingMore || dimmed} onClick={() => void showMore()} data-testid="index-search-more">
-                  {loadingMore ? <Spinner className="h-3.5 w-3.5" /> : <RefreshCw className="h-3.5 w-3.5" />}
-                  {t("Показать ещё")} ({shown.results.length.toLocaleString(numberLocale)} {t("из")} {shown.total.toLocaleString(numberLocale)})
+          ) : !shown ? (
+            <LoadingRows rows={2} />
+          ) : shown.results.length === 0 && !dimmed ? (
+            <EmptyState
+              id="index-search-empty"
+              testId="index-search-empty"
+              icon={<SearchX className="h-5 w-5" />}
+              title={t("Ничего не найдено")}
+              description={t("Попробуйте более короткий запрос, проверьте раскладку или выберите другой источник.")}
+            />
+          ) : (
+            <div className={cn("app-scroll min-h-0 flex-1 overflow-y-auto", dimmed && "pointer-events-none opacity-60")}>
+              <DataTable
+                testId="index-search-results"
+                head={
+                  <tr>
+                    <Th>{t("Файл")}</Th>
+                    <Th className="hidden sm:table-cell">{t("Папка")}</Th>
+                    <Th className="text-right">{t("Размер")}</Th>
+                    <Th className="hidden text-right md:table-cell">{t("Изменён")}</Th>
+                    <Th className="text-center">{t("Тип")}</Th>
+                  </tr>
+                }
+                rows={
+                  <>
+                    {shown.results.map((f) => {
+                      const active = f.fileId === selectedId;
+                      return (
+                        <tr
+                          key={f.fileId}
+                          ref={(el) => {
+                            if (el) rowRefs.current.set(f.fileId, el);
+                            else rowRefs.current.delete(f.fileId);
+                          }}
+                          className={cn(
+                            "border-t border-border transition-colors hover:bg-accent/40",
+                            active && "bg-accent/55 hover:bg-accent/55",
+                          )}
+                          data-testid="index-search-row"
+                          data-active={active ? "1" : undefined}
+                        >
+                          <td className="max-w-72 px-3 py-2 text-xs">
+                            <button
+                              type="button"
+                              data-testid="index-reveal-file"
+                              onClick={() => setSelectedId(f.fileId)}
+                              className={cn(
+                                "flex w-full items-center gap-2 truncate rounded text-left font-medium outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring/50",
+                                active ? "text-success" : "text-foreground hover:text-success",
+                              )}
+                            >
+                              <ExtIcon ext={f.ext} />
+                              <span className="truncate">{f.name}</span>
+                            </button>
+                            {f.snippet && (
+                              <div className="mt-1 line-clamp-2 text-[11px] leading-snug text-muted-foreground" data-testid="index-search-snippet">
+                                <Snippet snippet={f.snippet} />
+                              </div>
+                            )}
+                          </td>
+                          <td className="hidden max-w-56 px-3 py-2 text-xs sm:table-cell">
+                            <div className="flex items-center gap-1 truncate font-mono text-[11px] text-muted-foreground">
+                              <FolderOpen className="h-3 w-3 shrink-0 text-muted-foreground/60" />
+                              {f.path}
+                            </div>
+                          </td>
+                          <td className="whitespace-nowrap px-2 py-2 text-right font-mono text-[11px] text-muted-foreground tabular-nums">{fmtBytes(f.sizeBytes, 1)}</td>
+                          <td className="hidden whitespace-nowrap px-2 py-2 text-right font-mono text-[11px] text-muted-foreground md:table-cell">{fmtAgo(f.modifiedAt)}</td>
+                          <td className="px-3 py-2 text-center">
+                            <Badge variant="neutral" className="max-w-24 text-[10px] uppercase">
+                              <span className="truncate">{f.ext}</span>
+                            </Badge>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </>
+                }
+              />
+              {shown.results.length < shown.total && (
+                <div className="py-3 text-center">
+                  <Button id="index-search-more" variant="outline" size="sm" disabled={loadingMore || dimmed} onClick={() => void showMore()} data-testid="index-search-more">
+                    {loadingMore ? <Spinner className="h-3.5 w-3.5" /> : <RefreshCw className="h-3.5 w-3.5" />}
+                    {t("Показать ещё")} ({shown.results.length.toLocaleString(numberLocale)} {t("из")} {shown.total.toLocaleString(numberLocale)})
+                  </Button>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* боковая панель: содержимое выбранного документа с подсветкой совпадений */}
+        {selectedId && (
+          <aside
+            id="index-preview"
+            data-testid="index-preview"
+            aria-label={t("Просмотр документа")}
+            className="flex min-h-0 w-[44%] min-w-[17rem] max-w-[34rem] shrink-0 flex-col gap-2 border-l border-border pl-3"
+          >
+            <div className="flex shrink-0 items-start justify-between gap-2">
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
+                  <ExtIcon ext={previewDto?.ext ?? selectedHit?.ext ?? ""} />
+                  <span className="truncate" data-testid="index-preview-name">{previewDto?.name ?? selectedHit?.name ?? ""}</span>
+                </div>
+                <div className="mt-0.5 truncate font-mono text-[10px] text-muted-foreground" data-testid="index-preview-path">
+                  {previewDto?.path ?? selectedHit?.path ?? ""}
+                </div>
+              </div>
+              <div className="flex shrink-0 items-center gap-0.5">
+                <span className="px-1 font-mono text-[10px] tabular-nums text-muted-foreground" data-testid="index-preview-counter">
+                  {selIdx >= 0 ? `${selIdx + 1}/${shownResults.length}` : ""}
+                </span>
+                <Button
+                  id="index-preview-prev"
+                  variant="ghost"
+                  size="icon"
+                  className="size-7"
+                  aria-label={t("Предыдущий файл")}
+                  disabled={shownResults.length < 2}
+                  onClick={() => stepSelection(-1)}
+                  data-testid="index-preview-prev"
+                >
+                  <ChevronUp className="h-3.5 w-3.5" />
+                </Button>
+                <Button
+                  id="index-preview-next"
+                  variant="ghost"
+                  size="icon"
+                  className="size-7"
+                  aria-label={t("Следующий файл")}
+                  disabled={shownResults.length < 2}
+                  onClick={() => stepSelection(1)}
+                  data-testid="index-preview-next"
+                >
+                  <ChevronDown className="h-3.5 w-3.5" />
+                </Button>
+                <Button
+                  id="index-preview-close"
+                  variant="ghost"
+                  size="icon"
+                  className="size-7"
+                  aria-label={t("Закрыть просмотр")}
+                  onClick={() => setSelectedId(null)}
+                  data-testid="index-preview-close"
+                >
+                  <X className="h-3.5 w-3.5" />
                 </Button>
               </div>
-            )}
-          </div>
+            </div>
+
+            <div className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1 text-[10px] text-muted-foreground">
+              {previewDto && (
+                <>
+                  <Badge variant="neutral" className="text-[10px] uppercase">{previewDto.ext || "—"}</Badge>
+                  <span className="font-mono tabular-nums">{fmtBytes(previewDto.sizeBytes, 1)}</span>
+                  <span>{fmtAgo(previewDto.modifiedAt)}</span>
+                </>
+              )}
+              <span className="ml-auto inline-flex items-center gap-1">
+                <kbd className="rounded border border-border bg-muted/40 px-1 font-mono text-[9px]">↑</kbd>
+                <kbd className="rounded border border-border bg-muted/40 px-1 font-mono text-[9px]">↓</kbd>
+                {t("переключение файлов")}
+              </span>
+            </div>
+
+            <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-lg border border-border bg-muted/20" data-testid="index-preview-body">
+              {previewLoading ? (
+                <div className="flex flex-1 items-center justify-center gap-2 py-10 text-xs text-muted-foreground">
+                  <Spinner className="h-4 w-4" />
+                  {t("Загрузка документа…")}
+                </div>
+              ) : previewError ? (
+                <div className="flex flex-1 flex-col items-center justify-center gap-2 px-4 py-10 text-center text-xs text-muted-foreground">
+                  <TriangleAlert className="h-5 w-5 text-warning" />
+                  <span>{previewError}</span>
+                  <Button id="index-preview-retry" variant="outline" size="sm" onClick={() => setReloadTick((n) => n + 1)}>
+                    <RefreshCw className="h-3 w-3" />
+                    {t("Повторить")}
+                  </Button>
+                </div>
+              ) : previewDto ? (
+                previewDto.content.trim().length === 0 ? (
+                  <div className="flex flex-1 items-center justify-center px-4 py-10 text-center text-xs text-muted-foreground">
+                    {t("Текст документа не извлечён или файл пуст")}
+                  </div>
+                ) : (
+                  <>
+                    <div className="app-scroll min-h-0 flex-1 overflow-y-auto whitespace-pre-wrap break-words p-3 text-[12px] leading-relaxed text-foreground" data-testid="index-preview-content">
+                      <HighlightedText text={previewDto.content} query={debounced} />
+                    </div>
+                    {previewDto.truncated && (
+                      <div className="shrink-0 border-t border-border bg-warning/10 px-3 py-1.5 text-[10px] text-warning" data-testid="index-preview-truncated">
+                        {t("Показано начало документа — файл слишком большой для полного просмотра")}
+                      </div>
+                    )}
+                  </>
+                )
+              ) : null}
+            </div>
+
+            <div className="flex shrink-0 items-center justify-between gap-2">
+              <Button
+                id="index-preview-reveal"
+                variant="outline"
+                size="sm"
+                disabled={readOnly || !(previewDto?.path ?? selectedHit?.path)}
+                onClick={() => {
+                  const path = previewDto?.path ?? selectedHit?.path;
+                  if (path) void revealFile(path);
+                }}
+                data-testid="index-preview-reveal"
+              >
+                <FolderOpen className="h-3.5 w-3.5" />
+                {t("Показать в проводнике")}
+              </Button>
+              <span className="truncate font-mono text-[10px] text-muted-foreground" data-testid="index-preview-id">
+                {selectedId}
+              </span>
+            </div>
+          </aside>
         )}
       </div>
     </Panel>
+  );
+}
+
+/** Текст документа с подсветкой всех совпадений поискового запроса (без innerHTML). */
+function HighlightedText({ text, query }: { text: string; query: string }) {
+  const terms = Array.from(new Set(query.trim().toLowerCase().split(/\s+/).filter((w) => w.length >= 2)));
+  if (terms.length === 0) return <>{text}</>;
+  const esc = terms.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  let re: RegExp;
+  try {
+    re = new RegExp(`(${esc.join("|")})`, "gi");
+  } catch {
+    return <>{text}</>;
+  }
+  const parts = text.split(re);
+  return (
+    <>
+      {parts.map((part, i) =>
+        i % 2 === 1 ? (
+          <mark key={i} className="rounded-sm bg-warning/30 px-0.5 text-inherit">
+            {part}
+          </mark>
+        ) : (
+          <span key={i}>{part}</span>
+        ),
+      )}
+    </>
   );
 }
 
@@ -365,6 +630,7 @@ function IndexSetup({ onChanged }: { onChanged?: () => Promise<void> | void }) {
   const [status, setStatus] = useState<IndexStatusDTO | null>(null);
   const [ocrPack, setOcrPack] = useState<OcrPackDTO | null>(null);
   const [jobId, setJobId] = useState<string | null>(null);
+  const [jobSourceId, setJobSourceId] = useState<string | null>(null);
   const [job, setJob] = useState<IndexJobDTO | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [removing, setRemoving] = useState<IndexSourceDTO | null>(null);
@@ -372,10 +638,6 @@ function IndexSetup({ onChanged }: { onChanged?: () => Promise<void> | void }) {
   const [newAuto, setNewAuto] = useState(true);
   const [adding, setAdding] = useState(false);
   const [picking, setPicking] = useState(false);
-  // установка/обновление OCR-пака из zip-архива
-  const [packPath, setPackPath] = useState("");
-  const [packBusy, setPackBusy] = useState(false);
-  const [packPicking, setPackPicking] = useState(false);
 
   const loadSources = useCallback(async () => {
     const d = await fetchJson<IndexSourceDTO[]>("/api/index/sources");
@@ -391,46 +653,25 @@ function IndexSetup({ onChanged }: { onChanged?: () => Promise<void> | void }) {
     const d = await fetchJsonOk<OcrPackDTO>("/api/index/ocr-pack");
     if (d) setOcrPack(d);
   }, []);
+  // устройство инференса OCR: cpu | gpu (sidecar перезапускается сам)
+  const setOcrDevice = useCallback(async (dev: string) => {
+    const r = await fetchJson<OcrPackDTO>("/api/index/ocr-pack/device", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ device: dev }),
+    });
+    if (r) setOcrPack(r);
+  }, []);
 
-  /** Установка/обновление OCR-пака из zip-архива: бэкенд проверяет состав
-      (llama-server.exe, модель и mmproj GGUF, манифест PACK.json с SHA-256),
-      распаковывает в %ProgramData%\DiskWarden\ocr-pack\ и поднимает sidecar. */
-  const installPack = async () => {
-    const p = packPath.trim();
-    if (!p) {
-      toast({ title: t("Укажите путь к zip-архиву OCR-пака"), variant: "destructive" });
-      return;
-    }
-    setPackBusy(true);
-    try {
-      const res = await fetchJson<{ ok?: boolean; version?: string | null; error?: string }>("/api/index/ocr-pack/install", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ zipPath: p }),
-      });
-      if (!res?.ok) throw new Error(res?.error ?? t("Не удалось установить OCR-пак"));
-      toast({ title: res.version ? t("OCR-пак установлен, версия: {v1}", { v1: res.version }) : t("OCR-пак установлен") });
-      setPackPath("");
-      await loadOcrPack();
-    } catch (e) {
-      toast({ title: t("Ошибка установки OCR-пака"), description: e instanceof Error ? e.message : undefined, variant: "destructive" });
-    } finally {
-      setPackBusy(false);
-    }
-  };
-
-  /** нативный выбор zip-архива (в веб-режиме кнопка скрыта) */
-  const browsePack = async () => {
-    setPackPicking(true);
-    try {
-      const p = await pickFolder();
-      if (p) setPackPath(p);
-    } catch {
-      toast({ title: t("Не удалось открыть диалог выбора папки"), variant: "destructive" });
-    } finally {
-      setPackPicking(false);
-    }
-  };
+  // режим нагрузки OCR: max | medium | background (потоки CPU, приоритет, порог простоя)
+  const setOcrLoad = useCallback(async (mode: string) => {
+    const r = await fetchJson<OcrPackDTO>("/api/index/ocr-pack/load", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mode }),
+    });
+    if (r) setOcrPack(r);
+  }, []);
 
   // первичная загрузка при открытии вкладки
   useEffect(() => {
@@ -468,12 +709,20 @@ function IndexSetup({ onChanged }: { onChanged?: () => Promise<void> | void }) {
       if (j.done) {
         finished = true;
         setJobId(null);
+        setJobSourceId(null);
         setJob(null);
         if (j.summary) {
-          toast({
-            title: t("Индексация завершена"),
-            description: t("{v1} файлов · {v2}", { v1: (j.summary.filesIndexed.toLocaleString(numberLocale)), v2: (fmtDurationSec(j.summary.durationSec)) }),
-          });
+          if (j.ok === false) {
+            toast({
+              title: t("Индексация остановлена"),
+              description: t("{v1} файлов · {v2}", { v1: (j.summary.filesIndexed.toLocaleString(numberLocale)), v2: (fmtDurationSec(j.summary.durationSec)) }),
+            });
+          } else {
+            toast({
+              title: t("Индексация завершена"),
+              description: t("{v1} файлов · {v2}", { v1: (j.summary.filesIndexed.toLocaleString(numberLocale)), v2: (fmtDurationSec(j.summary.durationSec)) }),
+            });
+          }
         }
         if (j.errors > 0) {
           toast({ title: t("Индексация завершена с ошибками"), description: t("Ошибок: {v1}", { v1: (j.errors.toLocaleString(numberLocale)) }), variant: "destructive" });
@@ -517,11 +766,19 @@ function IndexSetup({ onChanged }: { onChanged?: () => Promise<void> | void }) {
         return;
       }
       setJob(null);
+      setJobSourceId(s.id);
       setJobId(r.jobId);
     } finally {
       setBusyId(null);
     }
   };
+  // остановка активной индексации: бэкенд ставит stop-флаг, job завершится с ok=false
+  const stopScan = useCallback(async () => {
+    const r = await fetchJson<{ ok?: boolean; error?: string }>("/api/index/stop", { method: "POST" });
+    if (!r?.ok) {
+      toast({ title: t("Не удалось остановить индексацию"), description: r?.error, variant: "destructive" });
+    }
+  }, []);
 
   // удаление источника (после подтверждения): DELETE удаляет и строки индекса
   const confirmRemove = async () => {
@@ -603,35 +860,12 @@ function IndexSetup({ onChanged }: { onChanged?: () => Promise<void> | void }) {
         <StatTile id="index-summary-ocr" icon={<Package className="h-3.5 w-3.5 text-violet-500" />} label={t("OCR-очередь")} value={totals ? totals.ocrPending.toLocaleString(numberLocale) : "—"} />
       </div>
 
-      {/* прогресс активного job'а пересканирования */}
-      {jobId && (
-        <Panel
-          id="index-job-progress"
-          testId="index-job-progress"
-          icon={<Spinner className="h-3.5 w-3.5 text-warning" />}
-          title={t("Идёт индексация")}
-          actions={job && job.errors > 0 ? <Badge variant="danger">{t("Ошибок: {v1}", { v1: (job.errors.toLocaleString(numberLocale)) })}</Badge> : undefined}
-        >
-          <div className="space-y-2">
-            <ProgressBar value={job && job.filesTotal > 0 ? (job.filesDone / job.filesTotal) * 100 : 0} ariaLabel={t("Прогресс индексации")} testId="index-job-bar" />
-            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
-              <span>
-                {job
-                  ? t("Файлы: {v1} из {v2} · {v3}", { v1: (job.filesDone.toLocaleString(numberLocale)), v2: (job.filesTotal.toLocaleString(numberLocale)), v3: (job.phase === "extract" ? t("Извлечение текста") : t("Сканирование файлов")) })
-                  : t("Запуск задачи…")}
-              </span>
-              {job?.currentPath && <span className="min-w-0 max-w-full truncate font-mono">{job.currentPath}</span>}
-            </div>
-          </div>
-        </Panel>
-      )}
-
-      {/* OCR-пак: в Ф1 — карточка-заглушка, установка/удаление — Ф2 */}
+      {/* распознавание текста: статус пака и наши настройки (пак ставится на вкладке «Пак») */}
       <Panel
         id="index-ocr-card"
         testId="index-ocr"
         icon={<Package className="h-4 w-4 text-violet-500" />}
-        title={t("OCR-пак")}
+        title={t("Распознавание текста")}
         hint={t("OCR-пак добавляет распознавание текста на картинках и в PDF без текстового слоя. Поиск по обычному тексту работает и без него.")}
         hintId="hint-index-ocr"
         actions={
@@ -648,50 +882,75 @@ function IndexSetup({ onChanged }: { onChanged?: () => Promise<void> | void }) {
             <Spinner className="h-3 w-3" />
             {t("Проверяем…")}
           </div>
-        ) : (
-          <div className="space-y-3" data-testid={ocrPack.installed ? "index-ocr-installed" : "index-ocr-missing"}>
-            {ocrPack.installed ? (
-              <div className="space-y-1 text-xs leading-relaxed text-muted-foreground">
-                <div>
-                  {t("Распознавание текста на картинках и в PDF включено.")}
-                  {ocrPack.version ? " " + t("Версия: {v1}", { v1: (ocrPack.version) }) : ""}
-                  {ocrPack.model ? " · " + t("Модель: {v1}", { v1: ocrPack.model }) : ""}
-                </div>
-                {ocrPack.path && <div className="truncate font-mono text-[11px]">{ocrPack.path}</div>}
-                {(ocrPack.missing?.length ?? 0) > 0 && (
-                  <div className="text-warning">{t("В папке пака не хватает файлов: {v1}", { v1: ocrPack.missing.join(", ") })}</div>
-                )}
-              </div>
-            ) : (
-              <div className="text-xs leading-relaxed text-muted-foreground">
-                {t("OCR-пак не установлен — поиск по тексту работает, распознавание картинок/PDF появится после установки пака.")}
-              </div>
+        ) : ocrPack.installed ? (
+          <div className="space-y-1 text-xs leading-relaxed text-muted-foreground" data-testid="index-ocr-installed">
+            <div>
+              {t("Распознавание текста на картинках и в PDF включено.")}
+              {ocrPack.model ? " " + t("Модель: {v1}", { v1: ocrPack.model }) : ""}
+            </div>
+            {(ocrPack.missing?.length ?? 0) > 0 && (
+              <div className="text-warning">{t("В папке пака не хватает файлов: {v1}", { v1: ocrPack.missing.join(", ") })}</div>
             )}
-
-            {/* установка/обновление из zip-архива: путь до архива указывается здесь,
-                распаковку, проверку манифеста и контрольных сумм делает бэкенд */}
-            <div className="flex flex-wrap items-center gap-2" id="index-ocr-install-row">
-              <Input
-                id="index-ocr-zip"
-                value={packPath}
-                onChange={(e) => setPackPath(e.target.value)}
-                onKeyDown={(e) => { if (e.key === "Enter" && packPath.trim()) void installPack(); }}
-                placeholder={t("Путь к zip-архиву OCR-пака")}
-                className="min-w-0 flex-1 font-mono text-xs"
-                aria-label={t("Путь к zip-архиву OCR-пака")}
-                data-testid="index-ocr-zip"
+            {/* устройство инференса: CPU/GPU */}
+            <div className="flex flex-wrap items-center gap-2 pt-1.5">
+              <span className="shrink-0">{t("Устройство:")}</span>
+              <CustomSelect
+                id="index-ocr-device"
+                className="w-32"
+                triggerClassName="h-7 px-2 text-xs"
+                ariaLabel={t("Устройство OCR")}
+                value={ocrPack.device === "gpu" ? "gpu" : "cpu"}
+                onChange={(v) => void setOcrDevice(v)}
+                options={[
+                  { value: "cpu", label: t("CPU") },
+                  { value: "gpu", label: t("GPU") },
+                ]}
               />
-              <Button id="index-ocr-browse" variant="outline" size="icon" disabled={packPicking || packBusy} aria-label={t("Выбрать архив")} onClick={() => void browsePack()} data-testid="index-ocr-browse">
-                {packPicking ? <Spinner className="h-4 w-4" /> : <FolderOpen className="h-4 w-4" />}
-              </Button>
-              <Button id="index-ocr-install" disabled={packBusy || !packPath.trim()} onClick={() => void installPack()} data-testid="index-ocr-install">
-                {packBusy ? <Spinner className="h-3.5 w-3.5" /> : <HardDriveDownload className="h-3.5 w-3.5" />}
-                {ocrPack.installed ? t("Обновить пак") : t("Установить")}
-              </Button>
+              {ocrPack.device === "gpu" && ocrPack.gpuSupported === false && (
+                <span className="text-warning">{t("Нужен пак с GPU-сборкой llama.cpp — сейчас работает CPU")}</span>
+              )}
+              {ocrPack.deviceUsed === "gpu" && <span className="text-success">{t("Работает на GPU")}</span>}
             </div>
-            <div className="text-[11px] leading-relaxed text-muted-foreground" id="index-ocr-hint">
-              {t("Архив должен содержать llama-server.exe, модели .gguf и манифест PACK.json (версия и SHA-256). Установка поверх обновляет пак; повреждённые файлы отбраковываются по контрольным суммам.")}
+            {/* режим нагрузки модели: сколько ресурсов системы отдаём OCR */}
+            <div className="flex flex-wrap items-center gap-2 pt-1.5">
+              <span className="shrink-0">{t("Нагрузка:")}</span>
+              <CustomSelect
+                id="index-ocr-load"
+                className="w-40"
+                triggerClassName="h-7 px-2 text-xs"
+                ariaLabel={t("Нагрузка OCR-модели")}
+                value={ocrPack.loadMode ?? "medium"}
+                onChange={(v) => void setOcrLoad(v)}
+                options={[
+                  { value: "max", label: t("Максимальная") },
+                  { value: "medium", label: t("Умеренная") },
+                  { value: "background", label: t("Фоновая") },
+                ]}
+              />
+              <span className="text-[11px] text-muted-foreground/70">
+                {ocrPack.loadMode === "max"
+                  ? t("Все ядра CPU, модель не выгружается из памяти")
+                  : ocrPack.loadMode === "background"
+                    ? t("2 потока, пониженный приоритет, пауза через 2 мин простоя")
+                    : t("Половина ядер CPU, пауза через 5 мин простоя")}
+              </span>
             </div>
+          </div>
+        ) : (
+          <div className="space-y-2 text-xs leading-relaxed text-muted-foreground" data-testid="index-ocr-missing">
+            <div>
+              {t("OCR-пак не установлен — PDF и картинки без текстового слоя не индексируются. Установите пак на вкладке «Пак» в настройках.")}
+            </div>
+            <Button
+              id="index-ocr-install"
+              size="sm"
+              variant="outline"
+              onClick={() => window.dispatchEvent(new CustomEvent("dw:navigate", { detail: { section: "settings", view: "pack" } }))}
+              data-testid="index-ocr-install"
+            >
+              <Package className="h-3.5 w-3.5" />
+              {t("Установить пак")}
+            </Button>
           </div>
         )}
       </Panel>
@@ -741,7 +1000,7 @@ function IndexSetup({ onChanged }: { onChanged?: () => Promise<void> | void }) {
         </div>
       </Panel>
 
-      {/* источники */}
+      {/* источники — таблица: папки, счётчики и действия в одной строке */}
       {sources === null ? (
         <LoadingRows rows={2} />
       ) : sources.length === 0 ? (
@@ -753,18 +1012,38 @@ function IndexSetup({ onChanged }: { onChanged?: () => Promise<void> | void }) {
           description={t("Добавьте диск или папку — программа построит полнотекстовый индекс содержимого для мгновенного поиска.")}
         />
       ) : (
-        <div className="grid grid-cols-1 gap-4 xl:grid-cols-2" id="index-sources-grid">
-          {sources.map((s) => (
-            <SourceCard
-              key={s.id}
-              source={s}
-              busy={busyId === s.id || removing?.id === s.id}
-              onToggle={(patch) => void patchSource(s, patch)}
-              onRescan={() => void rescan(s)}
-              onRemove={() => setRemoving(s)}
-            />
-          ))}
-        </div>
+        <DataTable
+          testId="index-sources-table"
+          head={
+            <tr>
+              <Th>{t("Источник")}</Th>
+              <Th className="text-right">{t("Файлов")}</Th>
+              <Th className="hidden text-right md:table-cell">{t("В очереди")}</Th>
+              <Th className="hidden text-right lg:table-cell">{t("С ошибками")}</Th>
+              <Th className="hidden text-right xl:table-cell">{t("OCR-очередь")}</Th>
+              <Th className="hidden text-right lg:table-cell">{t("Сканировано:")}</Th>
+              <Th className="text-center">{t("Включён")}</Th>
+              <Th className="text-center">{t("Авто")}</Th>
+              <Th className="text-right">{t("Действия")}</Th>
+            </tr>
+          }
+          rows={
+            <>
+              {sources.map((s) => (
+                <SourceRow
+                  key={s.id}
+                  source={s}
+                  busy={busyId === s.id || removing?.id === s.id}
+                  job={jobSourceId === s.id && jobId !== null ? job : null}
+                  onToggle={(patch) => void patchSource(s, patch)}
+                  onStop={() => void stopScan()}
+                  onRescan={() => void rescan(s)}
+                  onRemove={() => setRemoving(s)}
+                />
+              ))}
+            </>
+          }
+        />
       )}
 
       <ConfirmDialog
@@ -781,92 +1060,133 @@ function IndexSetup({ onChanged }: { onChanged?: () => Promise<void> | void }) {
   );
 }
 
-// ─────────────── Карточка источника индексации ───────────────
+// ─────────────── Строка источника индексации (таблица) ───────────────
 
-interface SourceCardProps {
+interface SourceRowProps {
   source: IndexSourceDTO;
   busy: boolean;
+  /** активный job пересканирования именно этого источника (иначе null) */
+  job: IndexJobDTO | null;
   onToggle: (patch: { enabled?: boolean; auto?: boolean }) => void;
   onRescan: () => void;
   onRemove: () => void;
+  onStop: () => void;
 }
 
-function SourceCard({ source: s, busy, onToggle, onRescan, onRemove }: SourceCardProps) {
+function SourceRow({ source: s, busy, job, onToggle, onRescan, onRemove, onStop }: SourceRowProps) {
+  const scanningThis = job !== null;
+  const pct = job && job.filesTotal > 0 ? Math.max(0, Math.min(100, Math.round((job.filesDone / job.filesTotal) * 100))) : 0;
   return (
-    <Panel
-      id={`index-source-${s.id}`}
-      testId="index-source-card"
-      className={cn(busy && "opacity-80")}
-      title={
-        <span className="flex min-w-0 items-center gap-2">
+    <tr id={`index-source-${s.id}`} className={cn("border-t border-border align-top transition-colors hover:bg-accent/30", busy && "opacity-80")} data-testid="index-source-row">
+      <td className="max-w-[26rem] px-3 py-2.5">
+        <div className="flex min-w-0 items-center gap-2">
           {s.kind === "disk" ? <HardDriveDownload className="h-3.5 w-3.5 shrink-0 text-success" /> : <FolderOpen className="h-3.5 w-3.5 shrink-0 text-teal-500" />}
-          <span className="truncate font-mono text-xs">{s.path}</span>
-        </span>
-      }
-      actions={
-        <div className="flex items-center gap-1.5">
+          <span className="truncate font-mono text-xs text-foreground" data-testid={`index-source-path-${s.id}`}>{s.path}</span>
+        </div>
+        <div className="mt-1 flex flex-wrap items-center gap-1.5">
           <Badge variant={s.kind === "disk" ? "neutral" : "teal"} testId={`index-source-kind-${s.id}`}>
             {s.kind === "disk" ? t("Диск") : t("Папка")}
           </Badge>
           <SourceStatusBadge source={s} />
         </div>
-      }
-      bodyClassName="p-4 pt-3"
-    >
-      <div className="space-y-3">
-        <div className="grid grid-cols-2 gap-2 sm:grid-cols-4" id={`index-source-stats-${s.id}`}>
-          <StatTile label={t("Файлов")} value={s.files.toLocaleString(numberLocale)} className="px-3 py-2" />
-          <StatTile label={t("В очереди")} value={s.pending.toLocaleString(numberLocale)} tone={s.pending > 0 ? "amber" : "default"} className="px-3 py-2" />
-          <StatTile label={t("С ошибками")} value={s.failed.toLocaleString(numberLocale)} tone={s.failed > 0 ? "red" : "default"} className="px-3 py-2" />
-          <StatTile label={t("OCR-очередь")} value={s.ocrPending.toLocaleString(numberLocale)} tone={s.ocrPending > 0 ? "violet" : "default"} className="px-3 py-2" />
-        </div>
-
         {s.error && (
-          <div className="flex items-start gap-1.5 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-[11px] leading-snug text-destructive" data-testid="index-source-error">
+          <div className="mt-1.5 flex items-start gap-1.5 text-[11px] leading-snug text-destructive" data-testid="index-source-error">
             <TriangleAlert className="mt-0.5 h-3 w-3 shrink-0" />
             <span className="min-w-0 break-words">{s.error}</span>
           </div>
         )}
-
-        <div className="space-y-2 rounded-lg border border-border bg-muted/30 px-3 py-2">
-          <SwitchRow
-            id={`index-source-enabled-${s.id}`}
-            label={t("Индексировать источник")}
-            hint={s.status === "unavailable" ? t("Путь недоступен — проверьте, что диск или сетевая папка подключены") : undefined}
-            checked={s.enabled}
-            busy={busy}
-            onChange={(v) => onToggle({ enabled: v })}
-            testId={`index-source-enabled-${s.id}`}
-          />
-          <SwitchRow
-            id={`index-source-auto-${s.id}`}
-            label={t("Авто-индексация")}
-            hint={t("Новые и изменённые файлы будут попадать в индекс автоматически")}
-            checked={s.auto}
-            disabled={!s.enabled || busy}
-            onChange={(v) => onToggle({ auto: v })}
-            mutedLabel
-            testId={`index-source-auto-${s.id}`}
-          />
-        </div>
-
-        <div className="flex flex-wrap items-center justify-between gap-2" id={`index-source-actions-${s.id}`}>
-          <span className="text-[11px] text-muted-foreground">
-            {t("Сканировано:")} {fmtAgo(s.lastScanAt)}
-          </span>
-          <span className="flex gap-2">
-            <Button id={`btn-index-rescan-${s.id}`} variant="outline" size="sm" disabled={busy || s.status === "scanning"} onClick={onRescan} data-testid="index-source-rescan">
-              {busy || s.status === "scanning" ? <Spinner className="h-3.5 w-3.5" /> : <RefreshCw className="h-3.5 w-3.5" />}
-              {t("Пересканировать")}
+      </td>
+      <td className="whitespace-nowrap px-2 py-2.5 text-right font-mono text-xs tabular-nums" data-testid={`index-source-files-${s.id}`}>
+        {s.files.toLocaleString(numberLocale)}
+      </td>
+      <td className={cn("hidden whitespace-nowrap px-2 py-2.5 text-right font-mono text-xs tabular-nums md:table-cell", s.pending > 0 ? "text-warning" : "text-muted-foreground")} data-testid={`index-source-pending-${s.id}`}>
+        {s.pending.toLocaleString(numberLocale)}
+      </td>
+      <td className={cn("hidden whitespace-nowrap px-2 py-2.5 text-right font-mono text-xs tabular-nums lg:table-cell", s.failed > 0 ? "text-destructive" : "text-muted-foreground")} data-testid={`index-source-failed-${s.id}`}>
+        {s.failed.toLocaleString(numberLocale)}
+      </td>
+      <td className={cn("hidden whitespace-nowrap px-2 py-2.5 text-right font-mono text-xs tabular-nums xl:table-cell", s.ocrPending > 0 ? "text-violet-400" : "text-muted-foreground")} data-testid={`index-source-ocr-${s.id}`}>
+        {s.ocrPending.toLocaleString(numberLocale)}
+      </td>
+      <td className="hidden whitespace-nowrap px-2 py-2.5 text-right font-mono text-[11px] text-muted-foreground lg:table-cell" data-testid={`index-source-scanned-${s.id}`}>
+        {fmtAgo(s.lastScanAt)}
+      </td>
+      <td className="px-2 py-2.5 text-center">
+        <Switch
+          id={`index-source-enabled-${s.id}`}
+          checked={s.enabled}
+          disabled={busy}
+          onCheckedChange={(v) => onToggle({ enabled: v })}
+          aria-label={t("Индексировать источник")}
+          data-testid={`index-source-enabled-${s.id}`}
+        />
+      </td>
+      <td className="px-2 py-2.5 text-center">
+        <Switch
+          id={`index-source-auto-${s.id}`}
+          checked={s.auto}
+          disabled={!s.enabled || busy}
+          onCheckedChange={(v) => onToggle({ auto: v })}
+          aria-label={t("Авто-индексация")}
+          data-testid={`index-source-auto-${s.id}`}
+        />
+      </td>
+      <td className="whitespace-nowrap px-3 py-2.5 text-right">
+        <div className="inline-flex items-center gap-1.5" id={`index-source-actions-${s.id}`}>
+          {scanningThis && (
+            <Button
+              id={`btn-index-cancel-${s.id}`}
+              variant="outline"
+              size="sm"
+              onClick={onStop}
+              aria-label={t("Остановить индексацию")}
+              data-testid="index-source-cancel"
+            >
+              <Square className="h-3.5 w-3.5" />
+              {t("Стоп")}
             </Button>
-            <Button id={`btn-index-remove-${s.id}`} variant="outline" size="sm" disabled={busy} onClick={onRemove} aria-label={t("Удалить")} data-testid="index-source-remove">
-              <Trash2 className="h-3.5 w-3.5 text-destructive" />
-              {t("Удалить")}
-            </Button>
-          </span>
+          )}
+          <Button
+            id={`btn-index-rescan-${s.id}`}
+            variant="outline"
+            size="sm"
+            className="relative min-w-[10rem] overflow-hidden"
+            disabled={busy || s.status === "scanning" || scanningThis}
+            onClick={onRescan}
+            data-testid="index-source-rescan"
+          >
+            {scanningThis && (
+              <span
+                aria-hidden
+                className="pointer-events-none absolute inset-y-0 left-0 bg-success/20 transition-[width] duration-300"
+                style={{ width: `${pct}%` }}
+                data-testid="index-rescan-progress"
+              />
+            )}
+            <span className="relative z-10 inline-flex items-center gap-1.5">
+              {scanningThis || busy || s.status === "scanning" ? <Spinner className="h-3.5 w-3.5" /> : <RefreshCw className="h-3.5 w-3.5" />}
+              {scanningThis
+                ? job && job.filesTotal > 0
+                  ? `${t("Пересканировать")} · ${pct}%`
+                  : t("Сканирование…")
+                : t("Пересканировать")}
+            </span>
+          </Button>
+          <Button
+            id={`btn-index-remove-${s.id}`}
+            variant="outline"
+            size="icon"
+            className="size-8"
+            disabled={busy}
+            onClick={onRemove}
+            aria-label={t("Удалить")}
+            data-testid="index-source-remove"
+          >
+            <Trash2 className="h-3.5 w-3.5 text-destructive" />
+          </Button>
         </div>
-      </div>
-    </Panel>
+      </td>
+    </tr>
   );
 }
 

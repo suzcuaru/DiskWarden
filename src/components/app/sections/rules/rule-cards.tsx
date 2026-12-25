@@ -95,12 +95,11 @@ export function RuleCard({ rule, running, onRun, onEdit, onDelete, onToggle, jun
 function LastRunCell({ rule, withResult }: { rule: CleanupRuleDTO; withResult?: boolean }) {
   return (
     <span
-      className="inline-flex flex-col leading-tight"
-     
+      className="inline-block whitespace-nowrap tabular-nums leading-tight"
     >
-      <span className="tabular-nums">{fmtDateTime(rule.lastRunAt)}</span>
+      {fmtDateTime(rule.lastRunAt)}
       <span className="text-[10px] text-muted-foreground/70">
-        {fmtAgo(rule.lastRunAt)}
+        {" · "}{fmtAgo(rule.lastRunAt)}
         {withResult && rule.lastRunResult ? ` · ${rule.lastRunResult}` : ""}
       </span>
     </span>

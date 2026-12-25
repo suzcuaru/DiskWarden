@@ -18,7 +18,10 @@ node_modules
 /out/
 
 # production
-/build
+/build/*
+!build/pack
+build/pack/*
+!build/pack/README.md
 
 # misc
 .DS_Store
@@ -80,3 +83,4 @@ llama-*.zip
 /FIX_SUMMARY.md
 /dwm/target/
 /dwm/ui/.next/
+promo/__pycache__/

@@ -366,7 +366,7 @@ export function RuleEditorDialog({ open, onOpenChange, state, editing, presetDis
 
           {singleDisk && (
             <div className="flex items-center gap-2 rounded-lg border border-border bg-muted/30 px-2.5 py-1.5 text-xs" id="rule-target-disk">
-              <DiskIcon kind={singleDisk.kind} driveType={singleDisk.driveType} className="h-4 w-4 shrink-0" />
+              <DiskIcon kind={singleDisk.kind} driveType={singleDisk.driveType} virtual={singleDisk.virtualDisk} className="h-4 w-4 shrink-0" />
               <span className="min-w-0 truncate font-medium">{singleDisk.name || singleDisk.code}</span>
               <span className="ml-auto shrink-0 text-[11px] tabular-nums text-muted-foreground">
                 {fmtBytes(singleDisk.freeBytes, 1)} {t("свободно")}

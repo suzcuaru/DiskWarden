@@ -52,8 +52,44 @@ pub(crate) async fn api_archive_post(State(st): State<SharedState>, body: Option
         Some("delete") => "delete",
         _ => "move",
     };
+    // режим архивации: plain (папка) или zip (сжатие), структура приёмника, удержание
+    let archive_mode = if body.get("archiveMode").and_then(|v| v.as_str()) == Some("zip") { "zip" } else { "plain" };
+    let structure = crate::ops::archive::normalize_structure(body.get("structure").and_then(|v| v.as_str()).unwrap_or(""));
+    let archive_name = body.get("archiveName").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let zip_level = (body.get("zipLevel").and_then(|v| v.as_f64()).unwrap_or(6.0) as i64).clamp(1, 9);
+    let retention_mode = match body.get("retentionMode").and_then(|v| v.as_str()) {
+        Some("days") => "days",
+        Some("count") => "count",
+        _ => "none",
+    };
+    let retention_value = (body.get("retentionValue").and_then(|v| v.as_f64()).unwrap_or(0.0) as i64).max(0);
+    // формат сжатия (движок RustyRar): zip | 7z | tar.gz | tar.zst
+    let compress_format = match body.get("compressFormat").and_then(|v| v.as_str()) {
+        Some("7z") => "7z",
+        Some("tar.gz") => "tar.gz",
+        Some("tar.zst") => "tar.zst",
+        _ => "zip",
+    };
+    // условия: тихие часы «HH:MM»–«HH:MM» и мин. свободное место на приёмнике (МБ)
+    let hm = |v: Option<&str>| -> String {
+        let s = v.unwrap_or("").trim();
+        if !s.is_empty() && crate::engine::parse_hm(s).is_some() { s.to_string() } else { String::new() }
+    };
+    let quiet_start = hm(body.get("quietStart").and_then(|v| v.as_str()));
+    let quiet_end = hm(body.get("quietEnd").and_then(|v| v.as_str()));
+    let min_free_mb = (body.get("minFreeMb").and_then(|v| v.as_f64()).unwrap_or(0.0) as i64).max(0);
+    // версионирование («локальный git попроще»): копии перезаписанных файлов
+    let versioning = body.get("versioning").and_then(|v| v.as_bool()).unwrap_or(false);
+    let version_keep_mode = match body.get("versionKeepMode").and_then(|v| v.as_str()) {
+        Some("days") => "days",
+        _ => "count",
+    };
+    let version_keep_value = (body.get("versionKeepValue").and_then(|v| v.as_f64()).unwrap_or(10.0) as i64).clamp(1, 500);
+    // версионирование-режим: наблюдаемая папка и триггер (change | schedule)
+    let version_source = body.get("versionSource").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let version_trigger = if body.get("versionTrigger").and_then(|v| v.as_str()) == Some("change") { "change" } else { "schedule" };
     let _ = conn.execute(
-        "INSERT INTO ArchiveRule(id,name,sourcePath,targetPath,fileTypes,dateSource,intervalHours,enabled,createdAt,scheduleDays,scheduleTime,triggerType,deviceKey,originalAction) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+        "INSERT INTO ArchiveRule(id,name,sourcePath,targetPath,fileTypes,dateSource,intervalHours,enabled,createdAt,scheduleDays,scheduleTime,triggerType,deviceKey,originalAction,archiveMode,structure,archiveName,zipLevel,retentionMode,retentionValue,compressFormat,quietStart,quietEnd,minFreeMB,versioning,versionKeepMode,versionKeepValue,versionSource,versionTrigger) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29)",
         params![
             id, name, src, dst,
             body.get("fileTypes").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).unwrap_or("*"),
@@ -66,6 +102,21 @@ pub(crate) async fn api_archive_post(State(st): State<SharedState>, body: Option
             trigger,
             device_key,
             original_action,
+            archive_mode,
+            structure,
+            archive_name,
+            zip_level,
+            retention_mode,
+            retention_value,
+            compress_format,
+            quiet_start,
+            quiet_end,
+            min_free_mb,
+            versioning,
+            version_keep_mode,
+            version_keep_value,
+            version_source,
+            version_trigger,
         ],
     );
     db::log_event(&conn, "archive", "info", &format!("Создано правило архивации «{name}»: {src} → {dst}"), None);
@@ -119,6 +170,67 @@ pub(crate) async fn api_archive_put(State(st): State<SharedState>, Path(id): Pat
             _ => "move".to_string(),
         });
     }
+    if let Some(v) = body.get("archiveMode") {
+        add!("archiveMode", if v.as_str() == Some("zip") { "zip".to_string() } else { "plain".to_string() });
+    }
+    if let Some(v) = body.get("structure") {
+        add!("structure", crate::ops::archive::normalize_structure(v.as_str().unwrap_or("")));
+    }
+    if let Some(v) = body.get("archiveName") {
+        add!("archiveName", v.as_str().unwrap_or("").trim());
+    }
+    if let Some(v) = body.get("zipLevel").and_then(|v| v.as_f64()) {
+        add!("zipLevel", (v as i64).clamp(1, 9));
+    }
+    if let Some(v) = body.get("retentionMode") {
+        add!("retentionMode", match v.as_str() {
+            Some("days") => "days".to_string(),
+            Some("count") => "count".to_string(),
+            _ => "none".to_string(),
+        });
+    }
+    if let Some(v) = body.get("retentionValue").and_then(|v| v.as_f64()) {
+        add!("retentionValue", (v as i64).max(0));
+    }
+    if let Some(v) = body.get("compressFormat") {
+        add!("compressFormat", match v.as_str() {
+            Some("7z") => "7z",
+            Some("tar.gz") => "tar.gz",
+            Some("tar.zst") => "tar.zst",
+            _ => "zip",
+        });
+    }
+    // условия: тихие часы и мин. свободное место на приёмнике
+    if let Some(v) = body.get("quietStart") {
+        let s = v.as_str().unwrap_or("").trim();
+        add!("quietStart", if s.is_empty() || crate::engine::parse_hm(s).is_some() { s.to_string() } else { String::new() });
+    }
+    if let Some(v) = body.get("quietEnd") {
+        let s = v.as_str().unwrap_or("").trim();
+        add!("quietEnd", if s.is_empty() || crate::engine::parse_hm(s).is_some() { s.to_string() } else { String::new() });
+    }
+    if let Some(v) = body.get("minFreeMb").and_then(|v| v.as_f64()) {
+        add!("minFreeMB", (v as i64).max(0));
+    }
+    // версионирование
+    if let Some(v) = body.get("versioning").and_then(|v| v.as_bool()) {
+        add!("versioning", v);
+    }
+    if let Some(v) = body.get("versionKeepMode") {
+        add!("versionKeepMode", match v.as_str() {
+            Some("days") => "days".to_string(),
+            _ => "count".to_string(),
+        });
+    }
+    if let Some(v) = body.get("versionKeepValue").and_then(|v| v.as_f64()) {
+        add!("versionKeepValue", (v as i64).clamp(1, 500));
+    }
+    if let Some(v) = body.get("versionSource") {
+        add!("versionSource", v.as_str().unwrap_or("").trim().to_string());
+    }
+    if let Some(v) = body.get("versionTrigger") {
+        add!("versionTrigger", if v.as_str() == Some("change") { "change".to_string() } else { "schedule".to_string() });
+    }
     if !sets.is_empty() {
         vals.push(Box::new(id.clone()));
         let sql = format!("UPDATE ArchiveRule SET {} WHERE id=?", sets.join(","));
@@ -141,15 +253,12 @@ pub(crate) async fn api_archive_delete(State(st): State<SharedState>, Path(id): 
 pub(crate) async fn api_archive_preview(State(st): State<SharedState>, Path(id): Path<String>) -> Response {
     let conn = st.db.0.lock().unwrap_or_else(|p| p.into_inner());
     match ops::archive_preview(&conn, &id) {
-        Some((rule_name, gi, year, month, day, files, yi, mi, di, _dst)) => Json(ArchivePreviewDTO {
+        Some((rule_name, src, dst, mode, structure_label, files)) => Json(ArchivePreviewDTO {
             ruleName: rule_name,
-            globalIndex: gi,
-            yearIndex: yi,
-            monthIndex: mi,
-            dayIndex: di,
-            year,
-            month,
-            day,
+            sourcePath: src,
+            targetPath: dst,
+            archiveMode: mode,
+            structureLabel: structure_label,
             files,
         })
         .into_response(),
@@ -168,23 +277,102 @@ pub(crate) async fn api_archive_run(State(st): State<SharedState>, Path(id): Pat
     if !exists {
         return not_found("Правило архивации не найдено");
     }
-    let (rule_src, rule_dst): (String, String) = conn
-        .query_row("SELECT COALESCE(sourcePath,''), COALESCE(targetPath,'') FROM ArchiveRule WHERE id=?1", [&id], |r| Ok((r.get(0)?, r.get(1)?)))
+    let (rule_src, rule_dst, is_versioning, vsrc): (String, String, i64, String) = conn
+        .query_row(
+            "SELECT COALESCE(sourcePath,''), COALESCE(targetPath,''), COALESCE(versioning,0), COALESCE(versionSource,'') FROM ArchiveRule WHERE id=?1",
+            [&id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
         .unwrap_or_default();
+    // версионирование как самостоятельный режим: источник — папка наблюдения
+    if is_versioning != 0 && !vsrc.trim().is_empty() {
+        let net_v = crate::disks::is_network_path(&vsrc);
+        if net_v {
+            db::enqueue_client_job(&conn, "archive", &id, "вручную из панели");
+            let _ = conn.execute("UPDATE ArchiveRule SET runState='queued', runProgress=0 WHERE id=?1", [&id]);
+            return Json(json!({ "ok": true, "movedCount": 0, "movedBytes": 0, "durationMs": 0, "files": [], "retentionRemoved": 0, "queued": true })).into_response();
+        }
+        return match ops::archive::version_pass(&conn, &id) {
+            Some((saved, bytes, ms, files, retention)) => Json(json!({
+                "ok": true, "movedCount": saved, "movedBytes": bytes, "durationMs": ms,
+                "files": files, "retentionRemoved": retention,
+            }))
+            .into_response(),
+            None => not_found("Правило архивации не найдено"),
+        };
+    }
     let net = src_override.is_none()
         && (crate::disks::is_network_path(&rule_src) || crate::disks::is_network_path(&rule_dst));
     if net {
         db::enqueue_client_job(&conn, "archive", &id, "вручную из панели");
-        return Json(json!({ "ok": true, "movedCount": 0, "movedBytes": 0, "durationMs": 0, "files": [], "indexesCreated": [], "queued": true })).into_response();
+        // живой прогресс: задание ушло клиенту — правило в очереди
+        let _ = conn.execute("UPDATE ArchiveRule SET runState='queued', runProgress=0 WHERE id=?1", [&id]);
+        return Json(json!({ "ok": true, "movedCount": 0, "movedBytes": 0, "durationMs": 0, "files": [], "retentionRemoved": 0, "queued": true })).into_response();
     }
     match ops::archive_run_with(&conn, &id, src_override, action_override) {
-        Some((count, bytes, ms, files, indexes)) => Json(json!({
+        Some((count, bytes, ms, files, retention)) => Json(json!({
             "ok": true, "movedCount": count, "movedBytes": bytes, "durationMs": ms,
-            "files": files, "indexesCreated": indexes,
+            "files": files, "retentionRemoved": retention,
         }))
         .into_response(),
         None => not_found("Правило архивации не найдено"),
     }
+}
+
+/// Статус движка сжатия RustyRar: найден ли CLI и его версия.
+pub(crate) async fn api_archive_engine() -> Response {
+    let (found, path, version) = tokio::task::spawn_blocking(crate::ops::archive::engine_status)
+        .await
+        .unwrap_or((false, None, None));
+    Json(json!({ "found": found, "path": path, "version": version })).into_response()
+}
+
+/// Версии файлов приёмника (версионирование «локальный git попроще»).
+/// Считается в вызывающем процессе: для клиента это его сессия с правами на шары.
+/// targetPath передаётся в теле — обработчик без состояния (одинаков у клиента и службы).
+pub(crate) async fn api_archive_versions(body: Option<Json<Value>>) -> Response {
+    let Json(body) = body.unwrap_or(Json(json!({})));
+    let t = |k: &str| body.get(k).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+    let (Some(id), Some(dst)) = (t("ruleId"), t("targetPath")) else {
+        return bad("Укажите правило и приёмник");
+    };
+    let files = tokio::task::spawn_blocking(move || ops::archive::versions_list(&dst, &id))
+        .await
+        .unwrap_or_default();
+    Json(json!({ "files": files })).into_response()
+}
+
+/// Откат файла к выбранной версии.
+pub(crate) async fn api_archive_versions_restore(body: Option<Json<Value>>) -> Response {
+    let Json(body) = body.unwrap_or(Json(json!({})));
+    let t = |k: &str| body.get(k).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+    let (Some(id), Some(dst), Some(rel), Some(version)) = (t("ruleId"), t("targetPath"), t("path"), t("version")) else {
+        return bad("Укажите правило, приёмник, путь и версию");
+    };
+    let res = tokio::task::spawn_blocking(move || ops::archive::versions_restore(&dst, &id, &rel, &version))
+        .await
+        .unwrap_or_else(|e| Err(format!("{e}")));
+    match res {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => bad(&e),
+    }
+}
+
+/// Быстрая проверка папки-источника из диалога: сколько файлов/байт под фильтр
+/// типов попадает сейчас (считается в вызывающем процессе — для клиента это его сессия
+/// с правами на сетевые шары).
+pub(crate) async fn api_archive_source_preview(body: Option<Json<Value>>) -> Response {
+    let Json(body) = body.unwrap_or(Json(json!({})));
+    let path = body.get("path").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+    let Some(path) = path else {
+        return bad("Укажите путь");
+    };
+    let file_types = body.get("fileTypes").and_then(|v| v.as_str()).unwrap_or("*").to_string();
+    let path = path.to_string();
+    let res = tokio::task::spawn_blocking(move || crate::ops::archive::source_preview(&path, &file_types))
+        .await
+        .unwrap_or((0, 0, Vec::new(), false));
+    Json(json!({ "files": res.0, "bytes": res.1, "samples": res.2, "truncated": res.3 })).into_response()
 }
 // ───────────────────────── /api/duplicates ─────────────────────────
 

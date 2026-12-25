@@ -350,10 +350,27 @@ pub(crate) fn archive_dto(row: &rusqlite::Row) -> rusqlite::Result<ArchiveRuleDT
         triggerType: row.get(12)?,
         deviceKey: row.get(13)?,
         originalAction: row.get(14)?,
+        archiveMode: row.get(15)?,
+        structure: row.get(16)?,
+        archiveName: row.get(17)?,
+        zipLevel: row.get(18)?,
+        retentionMode: row.get(19)?,
+        retentionValue: row.get(20)?,
+        compressFormat: row.get(21)?,
+        quietStart: row.get(22)?,
+        quietEnd: row.get(23)?,
+        minFreeMb: row.get(24)?,
+        versioning: row.get::<_, i64>(25)? != 0,
+        versionKeepMode: row.get(26)?,
+        versionKeepValue: row.get(27)?,
+        runState: row.get(28)?,
+        runProgress: row.get(29)?,
+        versionSource: row.get(30)?,
+        versionTrigger: row.get(31)?,
     })
 }
 
-pub(crate) const ARCH_COLS: &str = "id,name,sourcePath,targetPath,fileTypes,dateSource,intervalHours,enabled,lastRunAt,lastRunResult,scheduleDays,scheduleTime,triggerType,deviceKey,originalAction";
+pub(crate) const ARCH_COLS: &str = "id,name,sourcePath,targetPath,fileTypes,dateSource,intervalHours,enabled,lastRunAt,lastRunResult,scheduleDays,scheduleTime,triggerType,deviceKey,originalAction,COALESCE(archiveMode,'plain'),COALESCE(structure,'ymd'),COALESCE(archiveName,''),COALESCE(zipLevel,6),COALESCE(retentionMode,'none'),COALESCE(retentionValue,0),COALESCE(compressFormat,'zip'),COALESCE(quietStart,''),COALESCE(quietEnd,''),COALESCE(minFreeMB,0),COALESCE(versioning,0),COALESCE(versionKeepMode,'count'),COALESCE(versionKeepValue,10),COALESCE(runState,'idle'),COALESCE(runProgress,0),COALESCE(versionSource,''),COALESCE(versionTrigger,'schedule')";
 pub(crate) fn index_dto_for(conn: &rusqlite::Connection, d: &RealDisk) -> IndexDTO {
     let (enabled, watch, files, total, db_mb, last_scan, dur, status): (bool, bool, i64, i64, f64, Option<i64>, f64, String) = conn
         .query_row(

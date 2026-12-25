@@ -1,6 +1,6 @@
 [package]
 name = "diskwarden"
-version = "2.8.3"
+version = "2.8.4"
 description = "DiskWarden — менеджер дисков: реальные тома, SMART, очистка, индексация"
 authors = ["DiskWarden"]
 edition = "2021"
@@ -23,6 +23,8 @@ tauri-plugin-single-instance = { version = "2", optional = true }
 tauri-plugin-notification = { version = "2", optional = true }
 
 axum = "0.8"
+# UI вшит в бинарь: портативная версия — один exe без папки ui/ (см. ui_assets.rs)
+rust-embed = "8"
 # ServiceExt::oneshot — вызов API-роутера напрямую из пайпа (без TCP)
 tower = { version = "0.5", features = ["util"] }
 tokio = { version = "1", features = ["full"] }
@@ -30,6 +32,11 @@ tower-http = { version = "0.6", features = ["fs"] }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Шифрование БД (SQLCipher): фичи bundled-sqlcipher + bundled-sqlcipher-vendored-openssl.
+# Сборка OpenSSL требует perl (C:\Users\Suzuc\tools\msys64\usr\bin) и свободную память;
+# на текущей машине дефицит commit-памяти — сборка падает (cc1 out of memory).
+# ВЕРНУТЬ после перезагрузки: rusqlite = { version = "0.32", features = ["bundled-sqlcipher", "bundled-sqlcipher-vendored-openssl"] }
+# Пароль БД — серийный номер системного диска (идея пользователя, 23.12).
 rusqlite = { version = "0.32", features = ["bundled"] }
 uuid = { version = "1", features = ["v4"] }
 chrono = "0.4"

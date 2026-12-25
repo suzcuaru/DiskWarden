@@ -59,6 +59,12 @@ call node scripts\i18n-check.cjs
 call npx next build --webpack || (echo [X] Ошибка сборки интерфейса & exit /b 1)
 if not exist "out\index.html" (echo [X] out\index.html не создан & exit /b 1)
 
+rem ---- чистка dst: в релизе только артефакты текущей версии ---------------
+rem удаляем ВСЁ старое до шага службы: service-setup копируется в dst на 3/5
+if exist dst rmdir /s /q dst
+if exist dst rmdir /s /q dst
+if not exist dst mkdir dst
+
 rem ---- [3/5] Rust-ядро -----------------------------------------------------
 echo [3/5] Ядро: Rust release + установщик NSIS
 if %CLEAN%==1 (
@@ -147,8 +153,7 @@ copy /y "%SETUP%" "dst\DiskWarden-Setup-%VERSION%.exe" >nul || (echo [X] Не удал
 set PORTDIR=dst\DiskWarden-Portable-%VERSION%
 mkdir "%PORTDIR%"
 copy /y "%EXE%" "%PORTDIR%\DiskWarden.exe" >nul
-xcopy /e /i /y out "%PORTDIR%\ui" >nul
-%SystemRoot%\System32\tar.exe -a -c -f "dst\DiskWarden-Portable-%VERSION%.zip" -C dst "DiskWarden-Portable-%VERSION%" || (echo [X] Не удалось упаковать портативную версию & exit /b 1)
+rem портативную версию оставляем папкой (zip не нужен по требованию)
 
 rem ---- [5/5] подпись -------------------------------------------------------
 rem Линейная форма с goto: внутри скобочных блоков exit /b после call не выходил
@@ -163,13 +168,22 @@ call :sign_file "%SVC_SETUP%"
 if errorlevel 1 goto fail
 rem пересобираем портативный zip уже с подписанным exe
 copy /y "%EXE%" "%PORTDIR%\DiskWarden.exe" >nul
-%SystemRoot%\System32\tar.exe -a -c -f "dst\DiskWarden-Portable-%VERSION%.zip" -C dst "DiskWarden-Portable-%VERSION%"
+rem портативную версию оставляем папкой (zip не нужен по требованию)
 if errorlevel 1 goto fail
 goto signed
 :nosign
 echo [5/5] Подпись пропущена - /nosign
 :signed
-rmdir /s /q "%PORTDIR%"
+rem папку портативной версии оставляем в dst: 3 exe (Setup, Service, Portable)
+
+rem ---- пак компонентов (OCR-модель + rustyrar.exe) -> dst ------------------
+rem Если в build\pack\ лежат файлы пака (модель, llama-server, PACK.json,
+rem rustyrar.exe), сборщик упаковывает их в DiskWarden-Pack-<версия>.zip.
+rem Сами файлы пака в git не хранятся - только README с инструкцией.
+del /q "dst\DiskWarden-Pack-%VERSION%.zip" 2>nul
+if exist "build\pack\PACK.json" %SystemRoot%\System32\tar.exe -a -c -f "dst\DiskWarden-Pack-%VERSION%.zip" -C "build\pack" .
+if errorlevel 1 (echo [X] Не удалось упаковать пак компонентов & exit /b 1)
+if exist "dst\DiskWarden-Pack-%VERSION%.zip" echo Пак компонентов: dst\DiskWarden-Pack-%VERSION%.zip
 
 rem ---- итог ----------------------------------------------------------------
 echo.
@@ -178,11 +192,10 @@ dir /b dst
 echo.
 echo Версия: %VERSION%   Подпись: %SIGN%
 echo Установщик:  dst\DiskWarden-Setup-%VERSION%.exe
-echo Портативная: dst\DiskWarden-Portable-%VERSION%.zip
+echo Портативная: dst\DiskWarden-Portable-%VERSION%\ (папка)
 echo Служба:     dst\DiskWarden-Service-Setup-%VERSION%.exe
 exit /b 0
 :fail
-if defined PORTDIR if exist "%PORTDIR%" rmdir /s /q "%PORTDIR%"
 echo.
 echo [X] Сборка прервана с ошибкой.
 exit /b 1

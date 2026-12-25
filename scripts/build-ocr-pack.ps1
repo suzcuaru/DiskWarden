@@ -220,9 +220,9 @@ try {
   [void]$sb.AppendLine("  `${If} `$0 == error")
   [void]$sb.AppendLine("    Abort")
   [void]$sb.AppendLine("  `${EndIf}")
-  [void]$sb.AppendLine('  ${NSD_CreateLabel} 0 0 100% 20u "' + (NsEsc $pageIntro) + '"')
+  [void]$sb.AppendLine('  ${NSD_CreateLabel} 0 0 100% 14u "' + (NsEsc $pageIntro) + '"')
   [void]$sb.AppendLine("  Pop `$0")
-  $y = 24
+  $y = 18
   for ($i = 0; $i -lt $models.Count; $i++) {
     [void]$sb.AppendLine('  ${NSD_CreateRadioButton} 0 ' + $y + 'u 100% 12u "${DWOCR_M' + $i + '_NAME}"')
     [void]$sb.AppendLine("  Pop `$hDwM$i")
@@ -232,15 +232,15 @@ try {
   }
   $reqLabelY = $y + 2
   $reqTextY = $reqLabelY + 10
-  $recLabelY = $reqTextY + 50
+  $recLabelY = $reqTextY + 38
   $recTextY = $recLabelY + 10
   [void]$sb.AppendLine('  ${NSD_CreateLabel} 0 ' + $reqLabelY + 'u 100% 8u "' + (NsEsc $reqLabel) + '"')
   [void]$sb.AppendLine("  Pop `$0")
-  [void]$sb.AppendLine('  ${NSD_CreateLabel} 0 ' + $reqTextY + 'u 100% 48u "${DWOCR_M0_REQ_DISP}"')
+  [void]$sb.AppendLine('  ${NSD_CreateLabel} 0 ' + $reqTextY + 'u 100% 34u "${DWOCR_M0_REQ_DISP}"')
   [void]$sb.AppendLine("  Pop `$hDwReq")
   [void]$sb.AppendLine('  ${NSD_CreateLabel} 0 ' + $recLabelY + 'u 100% 8u "' + (NsEsc $recLabel) + '"')
   [void]$sb.AppendLine("  Pop `$0")
-  [void]$sb.AppendLine('  ${NSD_CreateLabel} 0 ' + $recTextY + 'u 100% 48u "${DWOCR_M0_REC_DISP}"')
+  [void]$sb.AppendLine('  ${NSD_CreateLabel} 0 ' + $recTextY + 'u 100% 34u "${DWOCR_M0_REC_DISP}"')
   [void]$sb.AppendLine("  Pop `$hDwRec")
   for ($i = 0; $i -lt $models.Count; $i++) {
     [void]$sb.AppendLine('  ${If} $DwSel == "' + $i + '"')

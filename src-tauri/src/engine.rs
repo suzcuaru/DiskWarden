@@ -240,39 +240,80 @@ fn execute_cleanup_rule(conn: &mut rusqlite::Connection, rule: &CleanupRule, now
 
 /// 2б) Правила архивации
 fn tick_archive_rules(conn: &mut rusqlite::Connection, now: i64) {
-    let archives: Vec<(String, String, i64, Option<i64>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>)> = conn
-        .prepare("SELECT id, name, intervalHours, lastRunAt, scheduleDays, scheduleTime, triggerType, sourcePath, targetPath FROM ArchiveRule WHERE enabled=1")
+    let archives: Vec<(String, String, i64, Option<i64>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, i64, String, String)> = conn
+        .prepare("SELECT id, name, intervalHours, lastRunAt, scheduleDays, scheduleTime, triggerType, sourcePath, targetPath, COALESCE(quietStart,''), COALESCE(quietEnd,''), COALESCE(versioning,0), COALESCE(versionSource,''), COALESCE(versionTrigger,'schedule') FROM ArchiveRule WHERE enabled=1")
         .unwrap()
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)))
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?, r.get(13)?)))
         .unwrap()
         .flatten()
         .collect();
 
-    for (id, _name, interval_h, last_run, days_json, time_s, trigger, source_path, target_path) in archives {
+    for (id, _name, interval_h, last_run, days_json, time_s, trigger, source_path, target_path, quiet_start, quiet_end, versioning, version_source, version_trigger) in archives {
         if trigger.as_deref() == Some("onconnect") {
             continue;
         }
-        let sched_days: Vec<i64> = serde_json::from_str(&days_json.unwrap_or_default()).unwrap_or_default();
-        let due = match parse_hm(&time_s.unwrap_or_default()) {
-            Some((h, m)) => next_occurrence(last_run.unwrap_or(0), h, m, &sched_days).is_some_and(|n| now >= n),
-            None => {
-                (sched_days.is_empty() || sched_days.contains(&(weekday_of(now) as i64)))
-                    && now - last_run.unwrap_or(0) >= interval_h.max(1) * 3_600_000
+        // тихие часы: внутри окна правило не запускается автоматически
+        if in_quiet(now, &quiet_start.unwrap_or_default(), &quiet_end.unwrap_or_default()) {
+            continue;
+        }
+        // версионирование-режим: отдельный триггер «при изменении файлов» (опрос раз в 60 с)
+        let versioning_mode = versioning != 0 && !version_source.trim().is_empty();
+        let due = if versioning_mode && version_trigger == "change" {
+            let key = format!("_vsnScan_{id}");
+            let last_scan: i64 = crate::db::get_setting(conn, &key).and_then(|v| v.parse().ok()).unwrap_or(0);
+            if now - last_scan >= 60_000 {
+                let _ = crate::db::set_setting(conn, &key, &now.to_string());
+                true
+            } else {
+                false
+            }
+        } else {
+            let sched_days: Vec<i64> = serde_json::from_str(&days_json.unwrap_or_default()).unwrap_or_default();
+            match parse_hm(&time_s.unwrap_or_default()) {
+                Some((h, m)) => next_occurrence(last_run.unwrap_or(0), h, m, &sched_days).is_some_and(|n| now >= n),
+                None => {
+                    (sched_days.is_empty() || sched_days.contains(&(weekday_of(now) as i64)))
+                        && now - last_run.unwrap_or(0) >= interval_h.max(1) * 3_600_000
+                }
             }
         };
         if due {
-            let net = crate::disks::is_network_path(&source_path.unwrap_or_default())
-                || crate::disks::is_network_path(&target_path.unwrap_or_default());
+            let scan_path = if versioning_mode { version_source.clone() } else { String::new() };
+            let net = crate::disks::is_network_path(&if scan_path.is_empty() { source_path.unwrap_or_default() } else { scan_path.clone() })
+                || (!versioning_mode && crate::disks::is_network_path(&target_path.unwrap_or_default()));
             if net {
                 crate::db::enqueue_client_job(conn, "archive", &id, "автоматически по правилу (сетевой путь)");
                 let _ = conn.execute(
-                    "UPDATE ArchiveRule SET lastRunAt=?1, lastRunResult=?2 WHERE id=?3",
+                    "UPDATE ArchiveRule SET lastRunAt=?1, lastRunResult=?2, runState='queued', runProgress=0 WHERE id=?3",
                     rusqlite::params![now, "передано клиенту (сетевой путь)", id],
                 );
             } else {
                 let _ = crate::ops::archive_run(conn, &id);
             }
         }
+    }
+}
+
+/// Тихие часы «HH:MM»–«HH:MM»: сейчас внутри окна? Пустые/некорректные — нет.
+/// Окно через полночь (23:00–07:00) тоже работает.
+fn in_quiet(now: i64, start: &str, end: &str) -> bool {
+    let (Some((sh, sm)), Some((eh, em))) = (parse_hm(start), parse_hm(end)) else {
+        return false;
+    };
+    use chrono::{TimeZone as _, Timelike as _};
+    let Some(dt) = chrono::Local.timestamp_millis_opt(now).single() else {
+        return false;
+    };
+    let cur = dt.hour() * 60 + dt.minute();
+    let s = sh * 60 + sm;
+    let e = eh * 60 + em;
+    if s == e {
+        return false;
+    }
+    if s < e {
+        cur >= s && cur < e
+    } else {
+        cur >= s || cur < e
     }
 }
 

@@ -108,7 +108,7 @@ export function SchedulePicker({
                 <button type="button" id={`${p}-days-end`} className="text-muted-foreground underline-offset-2 hover:text-foreground hover:underline" onClick={() => onChange({ ...value, scheduleDays: [5, 6] })}>
                   {t("Выходные")}
                 </button>
-                <button type="button" id={`${p}-days-all`} className="text-muted-foreground underline-offset-2 hover:text-foreground hover:underline" onClick={() => onChange({ ...value, scheduleDays: [] })}>
+                <button type="button" id={`${p}-days-all`} className="text-muted-foreground underline-offset-2 hover:text-foreground hover:underline" onClick={() => onChange({ ...value, scheduleDays: [0, 1, 2, 3, 4, 5, 6] })}>
                   {t("Каждый день")}
                 </button>
               </span>

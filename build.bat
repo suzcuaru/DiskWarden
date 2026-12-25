@@ -108,8 +108,6 @@ mkdir "%PORTDIR%"
 if errorlevel 1 goto fail
 copy /y "%EXE%" "%PORTDIR%\DiskWarden.exe" >nul
 if errorlevel 1 goto fail
-xcopy /e /i /y out "%PORTDIR%\ui" >nul
-if not exist "%PORTDIR%\ui\index.html" goto fail
 %SystemRoot%\System32\tar.exe -a -c -f "dst\DiskWarden-Portable-%VERSION%.zip" -C dst "DiskWarden-Portable-%VERSION%"
 if errorlevel 1 goto fail
 echo     портативная готова.

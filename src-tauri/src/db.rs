@@ -200,6 +200,32 @@ pub fn open() -> Connection {
         "ALTER TABLE ArchiveRule ADD COLUMN triggerType TEXT NOT NULL DEFAULT 'schedule'",
         "ALTER TABLE ArchiveRule ADD COLUMN deviceKey TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE ArchiveRule ADD COLUMN originalAction TEXT NOT NULL DEFAULT 'move'",
+        // переработка архивации: тип (plain — по файлам, zip — сжатие в архив),
+        // структура хранения (подмножество «ymd»), имя zip-архива и его уровень
+        "ALTER TABLE ArchiveRule ADD COLUMN archiveMode TEXT NOT NULL DEFAULT 'plain'",
+        "ALTER TABLE ArchiveRule ADD COLUMN structure TEXT NOT NULL DEFAULT 'ymd'",
+        "ALTER TABLE ArchiveRule ADD COLUMN archiveName TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE ArchiveRule ADD COLUMN zipLevel INTEGER NOT NULL DEFAULT 6",
+        // удержание архивов: none | days (сколько дней) | count (сколько штук)
+        "ALTER TABLE ArchiveRule ADD COLUMN retentionMode TEXT NOT NULL DEFAULT 'none'",
+        "ALTER TABLE ArchiveRule ADD COLUMN retentionValue INTEGER NOT NULL DEFAULT 0",
+        // формат сжатия (zip|7z|tar.gz|tar.zst) — движок RustyRar
+        "ALTER TABLE ArchiveRule ADD COLUMN compressFormat TEXT NOT NULL DEFAULT 'zip'",
+        // условия: тихие часы (не запускать внутри окна «HH:MM»–«HH:MM») и мин. свободное место на приёмнике
+        "ALTER TABLE ArchiveRule ADD COLUMN quietStart TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE ArchiveRule ADD COLUMN quietEnd TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE ArchiveRule ADD COLUMN minFreeMB INTEGER NOT NULL DEFAULT 0",
+        // версионирование («локальный git попроще»): копии перезаписанных файлов в .dw-versions
+        "ALTER TABLE ArchiveRule ADD COLUMN versioning INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE ArchiveRule ADD COLUMN versionKeepMode TEXT NOT NULL DEFAULT 'count'",
+        "ALTER TABLE ArchiveRule ADD COLUMN versionKeepValue INTEGER NOT NULL DEFAULT 10",
+        // версионирование как самостоятельный режим: наблюдаемая папка и триггер запуска
+        // (change — отслеживание изменений файлов с опросом; schedule — по расписанию)
+        "ALTER TABLE ArchiveRule ADD COLUMN versionSource TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE ArchiveRule ADD COLUMN versionTrigger TEXT NOT NULL DEFAULT 'schedule'",
+        // живой прогресс выполнения правила (переживает перезагрузку страницы — пишется в БД)
+        "ALTER TABLE ArchiveRule ADD COLUMN runState TEXT NOT NULL DEFAULT 'idle'",
+        "ALTER TABLE ArchiveRule ADD COLUMN runProgress INTEGER NOT NULL DEFAULT 0",
         // встроенная архивация в правилах очистки (2.7.4)
         "ALTER TABLE CleanupRule ADD COLUMN archiveEnabled INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE CleanupRule ADD COLUMN archivePath TEXT NOT NULL DEFAULT ''",

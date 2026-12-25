@@ -127,31 +127,15 @@ pub fn proxy_to_service(req: &Request<Vec<u8>>) -> Response<Vec<u8>> {
 }
 
 fn mime_of(path: &str) -> &'static str {
-    match path.rsplit('.').next().unwrap_or("").to_ascii_lowercase().as_str() {
-        "html" => "text/html; charset=utf-8",
-        "js" | "mjs" => "text/javascript; charset=utf-8",
-        "css" => "text/css; charset=utf-8",
-        "json" => "application/json; charset=utf-8",
-        "svg" => "image/svg+xml",
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "ico" => "image/x-icon",
-        "webp" => "image/webp",
-        "woff" => "font/woff",
-        "woff2" => "font/woff2",
-        "ttf" => "font/ttf",
-        "txt" | "map" => "text/plain; charset=utf-8",
-        "wasm" => "application/wasm",
-        _ => "application/octet-stream",
-    }
+    crate::ui_assets::mime_by_ext(path)
 }
 
 /// Отдать файл статики. Пути с `..` отбрасываются — только внутри ui_dir.
+/// Нет файла на диске — берём из вшитых ресурсов (портативная: один exe без ui/).
 pub fn serve_static(ui_dir: &Path, raw_path: &str) -> Response<Vec<u8>> {
     let rel = raw_path.trim_start_matches('/');
     if rel.is_empty() {
-        return serve_file(ui_dir, &ui_dir.join("index.html"), true);
+        return serve_index(ui_dir);
     }
     let candidate = ui_dir.join(rel);
     // защита от обхода каталога: канонический путь должен оставаться внутри ui_dir
@@ -162,8 +146,42 @@ pub fn serve_static(ui_dir: &Path, raw_path: &str) -> Response<Vec<u8>> {
     if candidate.is_file() {
         return serve_file(ui_dir, &candidate, false);
     }
+    if let Some((data, mime)) = crate::ui_assets::get(rel) {
+        return serve_bytes(rel, data, mime);
+    }
     // SPA-fallback: неизвестный путь → index.html (навигация на стороне клиента)
-    serve_file(ui_dir, &ui_dir.join("index.html"), true)
+    serve_index(ui_dir)
+}
+
+/// index.html: с диска (переопределение интерфейса без пересборки) либо вшитый.
+fn serve_index(ui_dir: &Path) -> Response<Vec<u8>> {
+    let index = ui_dir.join("index.html");
+    if index.is_file() {
+        return serve_file(ui_dir, &index, true);
+    }
+    match crate::ui_assets::get("index.html") {
+        Some((data, mime)) => serve_bytes("index.html", data, mime),
+        None => Response::builder()
+            .status(404)
+            .header("Content-Type", "text/plain; charset=utf-8")
+            .body("Интерфейс не найден".to_string().into_bytes())
+            .unwrap(),
+    }
+}
+
+/// Ответ из вшитых байтов — заголовки кэша те же, что у файлов с диска.
+fn serve_bytes(rel: &str, data: Vec<u8>, mime: &'static str) -> Response<Vec<u8>> {
+    let immutable = rel.contains("_next") && !rel.ends_with(".html");
+    let mut b = Response::builder()
+        .status(200)
+        .header("Content-Type", mime)
+        .header("Access-Control-Allow-Origin", "*");
+    if immutable {
+        b = b.header("Cache-Control", "public, max-age=31536000, immutable");
+    } else if rel.ends_with(".html") {
+        b = b.header("Cache-Control", "no-cache");
+    }
+    b.body(data).unwrap()
 }
 
 fn serve_file(_ui_dir: &Path, file: &Path, is_html: bool) -> Response<Vec<u8>> {

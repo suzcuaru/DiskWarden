@@ -130,6 +130,65 @@ fn reg_dword(value: windows::core::PCWSTR) -> Option<u32> {
     (rc == ERROR_SUCCESS).then_some(data)
 }
 
+/// Строковое значение из ключа CurrentVersion (DisplayVersion и т.п.).
+#[cfg(windows)]
+fn reg_string(value: windows::core::PCWSTR) -> Option<String> {
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
+
+    let mut buf = [0u16; 128];
+    let mut size = (buf.len() as u32) * 2;
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"),
+            value,
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+            Some(&mut size),
+        )
+    };
+    if rc != ERROR_SUCCESS {
+        return None;
+    }
+    let len = (size as usize / 2).min(buf.len());
+    let s = String::from_utf16_lossy(&buf[..len]);
+    let s = s.trim_end_matches('\0').trim().to_string();
+    if s.is_empty() { None } else { Some(s) }
+}
+
+/// Человекочитаемое имя ОС для телеметрии DWM: «Windows 11 24H2», «Windows 10 22H2» и т.п.
+/// На прочих платформах — «os arch».
+pub fn friendly_name() -> String {
+    #[cfg(windows)]
+    {
+        let build = reg_dword(w!("CurrentBuildNumber")).unwrap_or(0);
+        let display = reg_string(w!("DisplayVersion")).unwrap_or_default();
+        let name = if build >= 22000 {
+            "Windows 11"
+        } else if build >= 10240 {
+            "Windows 10"
+        } else {
+            match get_version() {
+                (6, 3) => "Windows 8.1",
+                (6, 2) => "Windows 8",
+                (6, 1) => "Windows 7",
+                _ => "Windows",
+            }
+        };
+        if display.is_empty() {
+            name.to_string()
+        } else {
+            format!("{name} {display}")
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        format!("{} {}", std::env::consts::OS, std::env::consts::ARCH)
+    }
+}
+
 #[cfg(windows)]
 fn get_version() -> (u32, u32) {
     use windows::Win32::System::SystemInformation::{GetVersionExW, OSVERSIONINFOW};

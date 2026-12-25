@@ -12,7 +12,7 @@
 // соединением db::open() одной транзакцией на батч, чтобы не замирал API.
 
 use crate::db;
-use crate::dto::{FullSearchDTO, IndexFullSearchResultDTO, IndexJobDTO, IndexJobSummaryDTO, IndexSourceDTO};
+use crate::dto::{FullSearchDTO, IndexFileContentDTO, IndexFullSearchResultDTO, IndexJobDTO, IndexJobSummaryDTO, IndexSourceDTO};
 use rusqlite::{params, Connection};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -1143,6 +1143,58 @@ pub fn idx_search(conn: &Connection, query: &str, limit: i64, offset: i64, sourc
         })
         .collect();
     FullSearchDTO { total, results }
+}
+
+/// Лимит текста, отдаваемого в панель просмотра (символы).
+const PREVIEW_MAX_CHARS: usize = 200_000;
+
+/// Текст проиндексированного документа по его fileId — для боковой панели
+/// просмотра результатов поиска. None — файл не найден в IdxFile.
+pub fn idx_file_content(conn: &Connection, file_id: &str) -> Option<IndexFileContentDTO> {
+    let id = file_id.trim();
+    if id.is_empty() {
+        return None;
+    }
+    let row = conn
+        .query_row(
+            "SELECT id, name, path, ext, sizeBytes, modifiedAt FROM IdxFile WHERE id=?1 LIMIT 1",
+            params![id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(5)?,
+                ))
+            },
+        )
+        .ok()?;
+    let full: String = conn
+        .query_row(
+            "SELECT content FROM IdxFts WHERE fileId=?1 LIMIT 1",
+            params![id],
+            |r| r.get(0),
+        )
+        .unwrap_or_default();
+    let total_chars = full.chars().count();
+    let truncated = total_chars > PREVIEW_MAX_CHARS;
+    let content = if truncated {
+        full.chars().take(PREVIEW_MAX_CHARS).collect()
+    } else {
+        full
+    };
+    Some(IndexFileContentDTO {
+        file_id: row.0,
+        name: row.1,
+        path: row.2,
+        ext: row.3,
+        size_bytes: row.4,
+        modified_at: row.5,
+        content,
+        truncated,
+    })
 }
 
 /// Сниппет вручную (LIKE-ветка, где snippet() недоступен): ±80 символов вокруг

@@ -1,0 +1,270 @@
+# -*- coding: utf-8 -*-
+"""build_ocr_pack.py — сборка установщика OCR-пака DiskWarden с выбором модели.
+
+Python-реплика scripts/build-ocr-pack.ps1 (powershell на машине агента зависает
+намертво, поэтому сборка ведётся питоном; логика, генерируемый installer\\ocr-pack-models.nsh
+и PACK.json — байт-в-байт те же).
+
+Источник моделей: scripts/ocr-pack-models.json (packVersion, ui, models[]).
+Файлы берутся из --model-dir (готовая папка пака: gguf/mmproj/llama-server.exe + DLL).
+
+Запуск: python scripts/build_ocr_pack.py [--model-dir dst/ocr-pack] [--server-exe dst/ocr-pack/llama-server.exe]
+"""
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SERVER_DLLS = ["llama-server-impl.dll", "llama.dll", "llama-common.dll", "mtmd.dll",
+               "ggml.dll", "ggml-base.dll", "ggml-cpu-x64.dll", "libomp.dll"]
+
+
+def sha256_file(p):
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for chunk in iter(lambda: f.read(4 * 1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def json_str(s):
+    """JSON-строка чисто ASCII: >126 и <32 → \\uXXXX (PACK.json пишется FileWrite'ом NSIS)."""
+    out = ['"']
+    for ch in s:
+        c = ord(ch)
+        if ch == '"':
+            out.append('\\"')
+        elif ch == "\\":
+            out.append("\\\\")
+        elif c < 32 or c > 126:
+            out.append("\\u%04x" % c)
+        else:
+            out.append(ch)
+    out.append('"')
+    return "".join(out)
+
+
+def json_arr(items):
+    if not items:
+        return "[]"
+    return "[" + ",".join(json_str(x) for x in items) + "]"
+
+
+def ns_esc(s):
+    return s.replace("$", "$$").replace('"', '$\\"')
+
+
+def bullets(items):
+    if not items:
+        return "-"
+    return "$\\r$\\n- " + "$\\r$\\n- ".join(ns_esc(x) for x in items)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--models-json", default=os.path.join(ROOT, "scripts", "ocr-pack-models.json"))
+    ap.add_argument("--model-dir", default="")
+    ap.add_argument("--server-exe", default=os.path.join(ROOT, "dst", "ocr-pack", "llama-server.exe"))
+    ap.add_argument("--out-dir", default=os.path.join(ROOT, "dst"))
+    ap.add_argument("--nsi", default=os.path.join(ROOT, "installer", "DiskWardenOcrPack.nsi"))
+    ap.add_argument("--makensis", default="")
+    args = ap.parse_args()
+
+    cfg = json.load(open(args.models_json, encoding="utf-8-sig"))
+    models = cfg["models"]
+    if not models:
+        sys.exit("ocr-pack-models.json: models list is empty")
+    pack_version = str(cfg["packVersion"])
+    ui = cfg["ui"]
+
+    # ── 1. staging ──────────────────────────────────────────────────────────
+    stage = tempfile.mkdtemp(prefix="dw-ocr-pack-stage-")
+    try:
+        # sidecar + DLL: берём из --server-exe (кэш dst\ocr-pack), иначе из --model-dir
+        server_dir = None
+        if os.path.isfile(args.server_exe):
+            server_dir = os.path.dirname(os.path.abspath(args.server_exe))
+            shutil.copyfile(args.server_exe, os.path.join(stage, "llama-server.exe"))
+            print("Sidecar llama-server:", os.path.abspath(args.server_exe))
+            for d in SERVER_DLLS:
+                src = os.path.join(server_dir, d)
+                if os.path.isfile(src):
+                    shutil.copyfile(src, os.path.join(stage, d))
+                else:
+                    print("WARN: нет DLL sidecar:", src)
+        # фирменные ресурсы установщика: иконка приложения + тёмные битмапы MUI
+        assets = os.path.join(ROOT, "installer", "assets")
+        for a in ("icon.ico", "welcome.bmp", "header.bmp"):
+            src = os.path.join(ROOT, "src-tauri", "icons", "icon.ico") if a == "icon.ico" else os.path.join(assets, a)
+            if os.path.isfile(src):
+                shutil.copyfile(src, os.path.join(stage, a))
+            else:
+                print("WARN: нет фирменного ресурса:", src)
+        # файлы моделей (gguf/mmproj) из --model-dir
+        for m in models:
+            for key in ("gguf", "mmproj"):
+                name = str(m.get(key, ""))
+                if not name:
+                    continue
+                src = os.path.join(args.model_dir, name)
+                if not os.path.isfile(src):
+                    sys.exit("File '%s' not found in --model-dir" % name)
+                shutil.copyfile(src, os.path.join(stage, name))
+
+        # ── 2. SHA-256 ──────────────────────────────────────────────────────
+        server_sha = sha256_file(os.path.join(stage, "llama-server.exe"))
+        dll_shas = {}
+        for d in SERVER_DLLS:
+            p = os.path.join(stage, d)
+            if os.path.isfile(p):
+                dll_shas[d] = sha256_file(p)
+
+        # ── 3. installer\ocr-pack-models.nsh ────────────────────────────────
+        L = []
+        L.append("; GENERATED by scripts/build_ocr_pack.py (packVersion %s) - DO NOT EDIT." % pack_version)
+        L.append("!define DWOCR_MCOUNT %d" % len(models))
+        L.append("!ifndef WS_GROUP")
+        L.append("!define WS_GROUP 0x00020000")
+        L.append("!endif")
+        L.append("Var hDwReq")
+        L.append("Var DwSel")
+        L.append("Var hDwRec")
+
+        for i, m in enumerate(models):
+            mid = str(m.get("id", ""))
+            gguf = str(m.get("gguf", ""))
+            mmproj = str(m.get("mmproj", ""))
+            ram = str(m.get("ramGb", "")).replace(",", ".") if m.get("ramGb") is not None else ""
+            name = str(m.get("name", ""))
+            reqs = [str(x) for x in m.get("requirements", [])]
+            recs = [str(x) for x in m.get("recommendations", [])]
+            if not mid or not gguf:
+                sys.exit("model #%d: id and gguf are required" % i)
+            files = ["llama-server.exe"] + [d for d in SERVER_DLLS if d in dll_shas]
+            shas = [server_sha] + [dll_shas[d] for d in SERVER_DLLS if d in dll_shas]
+            files.append(gguf)
+            shas.append(sha256_file(os.path.join(stage, gguf)))
+            if mmproj:
+                files.append(mmproj)
+                shas.append(sha256_file(os.path.join(stage, mmproj)))
+            entry = '{"id":' + json_str(mid) + ',"name":' + json_str(name) + ',"gguf":' + json_str(gguf)
+            if mmproj:
+                entry += ',"mmproj":' + json_str(mmproj)
+            if ram:
+                entry += ',"ramGb":' + ram
+            entry += ',"requirements":' + json_arr(reqs) + ',"recommendations":' + json_arr(recs) + '}'
+            pack_json = ('{"packVersion":' + json_str(pack_version) + ',"activeModel":' + json_str(mid)
+                         + ',"models":[' + entry + ']'
+                         + ',"files":' + json_arr(files) + ',"sha256":' + json_arr(shas) + '}')
+            L.append("Var hDwM%d" % i)
+            L.append('!define DWOCR_M%d_ID "%s"' % (i, ns_esc(mid)))
+            L.append('!define DWOCR_M%d_NAME "%s"' % (i, ns_esc(name)))
+            L.append('!define DWOCR_M%d_GGUF "%s"' % (i, ns_esc(gguf)))
+            if mmproj:
+                L.append('!define DWOCR_M%d_MMPROJ "%s"' % (i, ns_esc(mmproj)))
+            if ram:
+                L.append('!define DWOCR_M%d_RAM "%s"' % (i, ram))
+            L.append('!define DWOCR_M%d_REQ_DISP "%s"' % (i, bullets(reqs)))
+            L.append('!define DWOCR_M%d_REC_DISP "%s"' % (i, bullets(recs)))
+            L.append('!define DWOCR_M%d_PACK_JSON "%s"' % (i, ns_esc(pack_json)))
+            L.append("Function DwOcrPick%d" % i)
+            L.append('  StrCpy $DwSel "%d"' % i)
+            L.append('  ${NSD_SetText} $hDwReq "${DWOCR_M%d_REQ_DISP}"' % i)
+            L.append('  ${NSD_SetText} $hDwRec "${DWOCR_M%d_REC_DISP}"' % i)
+            L.append("FunctionEnd")
+
+        # страница выбора модели: интро 14u, радио с 18u, блоки до 126u — влезает
+        # в дефолтное окно MUI (раньше до 158u — текст налезал на футер)
+        L.append("!macro DWOCR_MODEL_PAGE")
+        L.append('  !insertmacro MUI_HEADER_TEXT "%s" "%s"' % (ns_esc(ui["pageTitle"]), ns_esc(ui["pageSub"])))
+        L.append("  nsDialogs::Create 1018")
+        L.append("  Pop $0")
+        L.append("  ${If} $0 == error")
+        L.append("    Abort")
+        L.append("  ${EndIf}")
+        L.append('  ${NSD_CreateLabel} 0 0 100%% 14u "%s"' % ns_esc(ui["pageIntro"]))
+        L.append("  Pop $0")
+        y = 18
+        for i in range(len(models)):
+            L.append('  ${NSD_CreateRadioButton} 0 %du 100%% 12u "${DWOCR_M%d_NAME}"' % (y, i))
+            L.append("  Pop $hDwM%d" % i)
+            if i == 0:
+                L.append("  ${NSD_AddStyle} $hDwM0 ${WS_GROUP}")
+            L.append("  ${NSD_OnClick} $hDwM%d DwOcrPick%d" % (i, i))
+            y += 14
+        req_label_y = y + 2
+        req_text_y = req_label_y + 10
+        rec_label_y = req_text_y + 38
+        rec_text_y = rec_label_y + 10
+        L.append('  ${NSD_CreateLabel} 0 %du 100%% 8u "%s"' % (req_label_y, ns_esc(ui["reqLabel"])))
+        L.append("  Pop $0")
+        L.append('  ${NSD_CreateLabel} 0 %du 100%% 34u "${DWOCR_M0_REQ_DISP}"' % req_text_y)
+        L.append("  Pop $hDwReq")
+        L.append('  ${NSD_CreateLabel} 0 %du 100%% 8u "%s"' % (rec_label_y, ns_esc(ui["recLabel"])))
+        L.append("  Pop $0")
+        L.append('  ${NSD_CreateLabel} 0 %du 100%% 34u "${DWOCR_M0_REC_DISP}"' % rec_text_y)
+        L.append("  Pop $hDwRec")
+        for i in range(len(models)):
+            L.append('  ${If} $DwSel == "%d"' % i)
+            L.append("    ${NSD_Check} $hDwM%d" % i)
+            L.append("  ${EndIf}")
+        for i in range(len(models)):
+            L.append('  ${If} $DwSel == "%d"' % i)
+            L.append('    ${NSD_SetText} $hDwReq "${DWOCR_M%d_REQ_DISP}"' % i)
+            L.append('    ${NSD_SetText} $hDwRec "${DWOCR_M%d_REC_DISP}"' % i)
+            L.append("  ${EndIf}")
+        L.append("  nsDialogs::Show")
+        L.append("!macroend")
+
+        # установка выбранной модели: DLL безусловно, веса по выбору + PACK.json
+        L.append("!macro DWOCR_INSTALL_MODELS")
+        for d in SERVER_DLLS:
+            if d in dll_shas:
+                L.append('  File "/oname=%s" "${DWOCR_STAGE}\\%s"' % (d, d))
+        for i, m in enumerate(models):
+            gguf = str(m.get("gguf", "")).replace("/", "\\")
+            mmproj = str(m.get("mmproj", "")).replace("/", "\\")
+            L.append('  ${If} $DwSel == "%d"' % i)
+            L.append('    File "/oname=%s" "${DWOCR_STAGE}\\%s"' % (gguf, gguf))
+            if mmproj:
+                L.append('    File "/oname=%s" "${DWOCR_STAGE}\\%s"' % (mmproj, mmproj))
+            L.append('    FileOpen $1 "$DwPackDir\\PACK.json" w')
+            L.append('    ${If} $1 != ""')
+            L.append('      FileWrite $1 "${DWOCR_M%d_PACK_JSON}"' % i)
+            L.append("      FileClose $1")
+            L.append("    ${EndIf}")
+            L.append("  ${EndIf}")
+        L.append("!macroend")
+
+        nsh_path = os.path.join(ROOT, "installer", "ocr-pack-models.nsh")
+        with open(nsh_path, "w", encoding="utf-8-sig", newline="\r\n") as f:
+            f.write("\n".join(L) + "\n")
+        print("Generated:", nsh_path)
+
+        # ── 4. makensis ─────────────────────────────────────────────────────
+        makensis = args.makensis
+        if not makensis:
+            for c in (r"C:\Program Files (x86)\NSIS\makensis.exe", r"C:\Program Files\NSIS\makensis.exe"):
+                if os.path.isfile(c):
+                    makensis = c
+                    break
+        if not makensis:
+            sys.exit("makensis not found; nsh generated, stage: " + stage)
+        os.makedirs(args.out_dir, exist_ok=True)
+        out_exe = os.path.join(os.path.abspath(args.out_dir), "DiskWarden-OCR-Pack-Setup-%s.exe" % pack_version)
+        print("Compiling:", makensis)
+        r = subprocess.run([makensis, "/V2", "/DDWOCR_OUT=" + out_exe, "/DDWOCR_STAGE=" + stage, args.nsi])
+        if r.returncode != 0:
+            sys.exit("makensis failed with code %d" % r.returncode)
+        print("OK:", out_exe, os.path.getsize(out_exe), "bytes")
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()

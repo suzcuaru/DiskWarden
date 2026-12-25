@@ -279,6 +279,38 @@ pub struct ArchiveRuleDTO {
     pub deviceKey: String,
     /// "move" — переместить; "keep" — скопировать, оставить оригинал; "delete" — скопировать и удалить
     pub originalAction: String,
+    /// "plain" — папка-архив; "zip" — один zip-архив
+    pub archiveMode: String,
+    /// структура приёмника: подстрока "ymd" (год/месяц/день), "" — плоско
+    pub structure: String,
+    /// имя zip-архива (режим zip); пусто — "archive"
+    pub archiveName: String,
+    /// степень сжатия 1..=9 (режим zip)
+    pub zipLevel: i64,
+    /// "none" | "days" (хранить N дней) | "count" (хранить N последних)
+    pub retentionMode: String,
+    /// значение удержания (дни или количество); 0 — без очистки
+    pub retentionValue: i64,
+    /// формат сжатия: zip | 7z | tar.gz | tar.zst (движок RustyRar)
+    pub compressFormat: String,
+    /// тихие часы «HH:MM»–«HH:MM»: внутри окна правило не запускается (пусто — нет окна)
+    pub quietStart: String,
+    pub quietEnd: String,
+    /// минимальное свободное место на приёмнике, МБ (0 — не проверять)
+    pub minFreeMb: i64,
+    /// версионирование: копии перезаписанных файлов в .dw-versions (откат)
+    pub versioning: bool,
+    /// "count" (N последних версий на файл) | "days" (хранить N дней)
+    pub versionKeepMode: String,
+    pub versionKeepValue: i64,
+    /// живой прогресс: idle | queued | running (пишется в БД, переживает перезагрузку страницы)
+    pub runState: String,
+    /// 0..=100
+    pub runProgress: i64,
+    /// режим «Версии»: наблюдаемая папка (пусто — обычное правило архивации)
+    pub versionSource: String,
+    /// триггер версии: "schedule" (по расписанию) | "change" (при изменении файлов)
+    pub versionTrigger: String,
 }
 
 #[derive(Clone, Serialize)]
@@ -348,14 +380,34 @@ pub struct ArchiveMovedFile {
 #[derive(Clone, Serialize)]
 pub struct ArchivePreviewDTO {
     pub ruleName: String,
-    pub globalIndex: String,
-    pub yearIndex: String,
-    pub monthIndex: String,
-    pub dayIndex: String,
-    pub year: i64,
-    pub month: String,
-    pub day: i64,
+    pub sourcePath: String,
+    pub targetPath: String,
+    /// "plain" | "zip"
+    pub archiveMode: String,
+    /// человекочитаемая структура приёмника («Год\Месяц\День» или «без вложенных папок»)
+    pub structureLabel: String,
     pub files: Vec<ArchiveMovedFile>,
+}
+
+/// Одна сохранённая версия файла в каталоге .dw-versions.
+#[derive(Clone, Serialize)]
+pub struct ArchiveVersionEntry {
+    /// имя файла версии: «ГГГГММДД-ЧЧММСС_original.ext»
+    pub name: String,
+    pub size: i64,
+    pub mtime: i64,
+}
+
+/// Файл приёмника, у которого есть сохранённые версии (версионирование).
+#[derive(Clone, Serialize)]
+pub struct ArchiveVersionsFile {
+    /// относительный путь внутри приёмника
+    pub path: String,
+    /// текущий файл (если ещё существует): размер и время изменения
+    pub size: i64,
+    pub mtime: i64,
+    /// версии, новые сверху
+    pub versions: Vec<ArchiveVersionEntry>,
 }
 
 #[derive(Clone, Serialize)]
@@ -446,6 +498,21 @@ pub struct FullSearchDTO {
     pub total: i64,
     pub results: Vec<IndexFullSearchResultDTO>,
 }
+/// Ответ GET /api/index/file-content?id= — проиндексированный текст документа
+/// для боковой панели просмотра результатов поиска.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexFileContentDTO {
+    pub file_id: String,
+    pub name: String,
+    pub path: String,
+    pub ext: String,
+    pub size_bytes: i64,
+    pub modified_at: i64,
+    pub content: String,
+    /// текст обрезан до PREVIEW_MAX_CHARS
+    pub truncated: bool,
+}
 
 /// OCR-пак (Ф2, спека §1/§6/§8): статус надстройки + sidecar llama-server.
 /// Базовые поля 8.1 (installed/version/path/missing) не меняются, расширение минимально.
@@ -471,6 +538,14 @@ pub struct OcrPackDTO {
     pub message: Option<String>,
     /// тумблер OCR: пак участвует в сканах и в автозапуске sidecar
     pub enabled: bool,
+    /// запрошенное устройство инференса: "cpu" | "gpu" (настройка ocrDevice)
+    pub device: String,
+    /// устройство, с которым sidecar работает/запустится (gpu без бэкенда → cpu)
+    pub device_used: String,
+    /// в паке есть GPU-бэкенд llama.cpp (ggml-vulkan/cuda)
+    pub gpu_supported: bool,
+    /// режим нагрузки модели: "max" | "medium" | "background" (настройка ocrLoadMode)
+    pub load_mode: String,
 }
 
 // ── внутреннее представление реального диска (живое перечисление) ──

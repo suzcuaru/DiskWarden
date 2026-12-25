@@ -27,7 +27,7 @@ pub(crate) async fn api_v1_overview(State(st): State<SharedState>) -> Response {
         "app": "DiskWarden",
         "version": VERSION,
         "host": std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_default(),
-        "os": std::env::consts::OS,
+        "os": crate::os_support::friendly_name(),
         "arch": std::env::consts::ARCH,
         "time": now,
         "uptimeSec": st.started_at.max(0).saturating_div(1000).max(0).min(now / 1000).abs(),

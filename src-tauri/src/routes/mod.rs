@@ -16,10 +16,12 @@ mod index;
 mod logs;
 mod mon;
 mod maint;
+mod pack;
 mod space;
 mod system;
 
-use archive::{api_archive_delete, api_archive_get, api_archive_post, api_archive_preview, api_archive_put, api_archive_run, api_dup_delete, api_dup_ignore, api_dup_ignored, api_dup_scan, api_dup_unignore};
+use archive::{api_archive_delete, api_archive_engine, api_archive_get, api_archive_post, api_archive_preview, api_archive_put, api_archive_run, api_archive_source_preview, api_archive_versions, api_archive_versions_restore, api_dup_delete, api_dup_ignore, api_dup_ignored, api_dup_scan, api_dup_unignore};
+use pack::{api_pack_install, api_pack_install_github, api_pack_install_status};
 use auth::{api_access, api_access_apikey, api_admin_reset, api_auth_login, api_auth_logout, is_authenticated, is_public_read};
 use cleanup::{api_cleanup_progress, api_cleanup_quick, api_cleanup_run, api_cleanup_scan, api_junk_categories, api_rule_delete, api_rule_put, api_rule_run, api_rules_get, api_rules_post};
 use disks::{api_disk_activity, api_disk_analytics, api_disk_details, api_disk_temps, api_state};
@@ -29,7 +31,7 @@ pub use dto::settings_dto as settings_dto_pub;
 pub(crate) use dto::db_size_bytes;
 use index::{api_index_get, api_index_put, api_index_reveal, api_index_scan, api_index_search};
 use index::{
-    api_idx_full_search, api_idx_job, api_idx_ocr_pack, api_idx_ocr_pack_install, api_idx_ocr_pack_remove,
+    api_idx_file_content, api_idx_full_search, api_idx_job, api_idx_ocr_pack, api_idx_ocr_pack_device, api_idx_ocr_pack_install, api_idx_ocr_pack_load, api_idx_ocr_pack_remove,
     api_idx_rescan, api_idx_sources_delete, api_idx_sources_get, api_idx_sources_patch, api_idx_sources_post,
     api_idx_status, api_idx_stop,
 };
@@ -37,18 +39,17 @@ use logs::{api_logs_delete, api_logs_export, api_logs_get};
 use maint::{api_maintenance_backup, api_maintenance_backup_delete, api_maintenance_backup_restore, api_maintenance_compact, api_maintenance_get, api_maintenance_summarize};
 use mon::{api_monitor_approve, api_monitor_delete, api_monitors, api_v1_disk, api_v1_disks, api_v1_logs, api_v1_overview, api_v1_pair, api_v1_ping};
 use space::{api_space_browse, api_space_cancel, api_space_compress, api_space_delete, api_space_exts, api_space_exts_dir, api_space_list, api_space_move, api_space_open, api_space_progress, api_space_scan};
-use system::{api_app_exit, api_service_restart, api_service_status, api_app_open, api_app_window, api_locales, api_locale_dict, api_open_url, api_pick_folder, api_root, api_settings_get, api_settings_put, api_settings_export, api_tray_hide, api_update_check, api_update_install, api_update_status};
+use system::{api_app_exit, api_service_restart, api_service_status, api_app_open, api_app_window, api_locales, api_locale_dict, api_net_linked, api_net_linked_set, api_open_url, api_pick_folder, api_pick_file, api_root, api_settings_get, api_settings_put, api_settings_export, api_tray_hide, api_update_check, api_update_install, api_update_status};
 
 use crate::db::Db;
 use axum::extract::{ConnectInfo, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use serde_json::json;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tower_http::services::{ServeDir, ServeFile};
 
 /// Дескриптор GUI-приложения. В сборке без интерфейса — заглушка `()`:
 /// сервер работает, все оконные API отвечают «приложение недоступно».
@@ -228,16 +229,54 @@ pub fn api_router(state: SharedState) -> Router {
 
 /// Сетевой роутер: API + статика UI + проверка доступа (loopback/пароль/ключ).
 pub fn router(state: SharedState) -> Router {
-    let api = api_routes();
-
-    // статика UI (Next.js export) с fallback на index.html
-    let serve = ServeDir::new(&state.ui_dir)
-        .not_found_service(ServeFile::new(state.ui_dir.join("index.html")));
     Router::new()
-        .nest("/api", api)
-        .fallback_service(serve)
+        .nest("/api", api_routes())
+        .fallback(serve_ui)
         .layer(axum::middleware::from_fn_with_state(state.clone(), gate))
         .with_state(state)
+}
+
+/// Статика UI: папка на диске (переопределение без пересборки, у службы — ui-src
+/// из установщика) либо вшитые в бинарь ресурсы (портативная — один exe без ui/).
+/// Неизвестный путь → index.html (SPA-fallback).
+async fn serve_ui(State(state): State<SharedState>, uri: Uri) -> Response {
+    let rel = uri.path().trim_start_matches('/');
+    let ui = Path::new(&state.ui_dir);
+    let has_disk = !state.ui_dir.as_os_str().is_empty();
+    if !rel.is_empty() && !rel.contains("..") {
+        let candidate = ui.join(rel);
+        if has_disk && candidate.starts_with(ui) && candidate.is_file() {
+            if let Ok(data) = std::fs::read(&candidate) {
+                return static_response(rel, data, crate::ui_assets::mime_by_ext(rel));
+            }
+        }
+        if let Some((data, mime)) = crate::ui_assets::get(rel) {
+            return static_response(rel, data, mime);
+        }
+    }
+    // SPA-fallback: index.html с диска либо вшитый
+    if has_disk {
+        let index = ui.join("index.html");
+        if let Ok(data) = std::fs::read(&index) {
+            return static_response("index.html", data, "text/html; charset=utf-8");
+        }
+    }
+    match crate::ui_assets::get("index.html") {
+        Some((data, mime)) => static_response("index.html", data, mime),
+        None => not_found("Интерфейс не найден"),
+    }
+}
+
+/// Ответ со статикой и теми же заголовками кэша, что в client_shell.
+fn static_response(rel: &str, data: Vec<u8>, mime: &'static str) -> Response {
+    let immutable = rel.contains("_next") && !rel.ends_with(".html");
+    let mut b = Response::builder().header(header::CONTENT_TYPE, mime);
+    if immutable {
+        b = b.header("Cache-Control", "public, max-age=31536000, immutable");
+    } else if rel.ends_with(".html") || rel.is_empty() {
+        b = b.header("Cache-Control", "no-cache");
+    }
+    b.body(axum::body::Body::from(data)).unwrap()
 }
 
 /// Выполнить один API-запрос напрямую (служба: пайп IPC → сюда, без TCP).
@@ -297,6 +336,13 @@ fn api_routes() -> Router<SharedState> {
         .route("/archive-rules/{id}", put(api_archive_put).delete(api_archive_delete))
         .route("/archive-rules/{id}/preview", get(api_archive_preview))
         .route("/archive-rules/{id}/run", post(api_archive_run))
+        .route("/archive/engine", get(api_archive_engine))
+        .route("/archive/source-preview", post(api_archive_source_preview))
+        .route("/archive/versions", post(api_archive_versions))
+        .route("/archive/versions/restore", post(api_archive_versions_restore))
+        .route("/pack/install", post(api_pack_install))
+        .route("/pack/install-github", post(api_pack_install_github))
+        .route("/pack/install-status", get(api_pack_install_status))
         .route("/duplicates/scan", post(api_dup_scan))
         .route("/duplicates/delete", post(api_dup_delete))
         .route("/duplicates/ignored", get(api_dup_ignored))
@@ -313,10 +359,15 @@ fn api_routes() -> Router<SharedState> {
         .route("/index/stop", post(api_idx_stop))
         .route("/index/status", get(api_idx_status))
         .route("/index/full-search", get(api_idx_full_search))
+        .route("/index/file-content", get(api_idx_file_content))
         .route("/index/ocr-pack", get(api_idx_ocr_pack))
+        .route("/index/ocr-pack/device", post(api_idx_ocr_pack_device))
+        .route("/index/ocr-pack/load", post(api_idx_ocr_pack_load))
         .route("/index/ocr-pack/install", post(api_idx_ocr_pack_install))
         .route("/index/ocr-pack/remove", post(api_idx_ocr_pack_remove))
         .route("/pick-folder", post(api_pick_folder))
+        .route("/pick-file", post(api_pick_file))
+        .route("/net/linked", get(api_net_linked).post(api_net_linked_set))
         .route("/open-url", post(api_open_url))
         .route("/update/check", get(api_update_check))
         .route("/update/install", post(api_update_install))

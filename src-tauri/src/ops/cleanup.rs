@@ -482,8 +482,13 @@ pub(crate) fn match_ext(name: &str, patterns: &str) -> bool {
     let lower = name.to_lowercase();
     patterns
         .split(',')
-        .filter_map(|p| p.trim().strip_prefix("*."))
-        .any(|e| lower.ends_with(&format!(".{}", e.to_lowercase())))
+        .filter_map(|p| {
+            // допускаются формы «*.zip», «.zip» и «zip» (UI архивации шлёт без звёздочки и точки)
+            let e = p.trim().strip_prefix("*.").unwrap_or(p.trim());
+            let e = e.strip_prefix('.').unwrap_or(e).trim();
+            if e.is_empty() { None } else { Some(e.to_lowercase()) }
+        })
+        .any(|e| lower.ends_with(&format!(".{e}")))
 }
 
 /// Реальное выполнение правила: обход path, фильтр по типу/возрасту, удаление.
@@ -1496,8 +1501,11 @@ mod tests {
         assert!(match_ext("anything", ""));
         assert!(match_ext("anything", "  "));
         assert!(match_ext("a.tmp", "*.tmp"));
+        assert!(match_ext("a.tmp", ".tmp")); // с точкой
+        assert!(match_ext("a.tmp", "tmp")); // голое расширение (UI архивации)
         assert!(match_ext("A.TMP", "*.tmp")); // регистронезависимо
         assert!(match_ext("a.tmp", "*.tmp, *.log"));
+        assert!(match_ext("a.tmp", "tmp, log")); // список голых расширений
         assert!(match_ext("a.tmp", " *.tmp "));
         assert!(!match_ext("a.txt", "*.tmp"));
         assert!(!match_ext("a.tmpx", "*.tmp"));

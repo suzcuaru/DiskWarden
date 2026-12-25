@@ -133,6 +133,71 @@ pub fn set_enabled(conn: &Connection, on: bool) {
     db::log_event(conn, "index", "info", &format!("OCR-извлечение {}", if on { "включено" } else { "отключено" }), None);
 }
 
+/// Устройство инференса OCR (AppSetting ocrDevice: "cpu" | "gpu", по умолчанию cpu).
+pub fn device(conn: &Connection) -> String {
+    let d = db::get_setting(conn, "ocrDevice").unwrap_or_else(|| "cpu".into());
+    if d == "gpu" { "gpu".into() } else { "cpu".into() }
+}
+
+pub fn set_device(conn: &Connection, dev: &str) {
+    let dev = if dev == "gpu" { "gpu" } else { "cpu" };
+    db::set_setting(conn, "ocrDevice", dev);
+    db::log_event(conn, "index", "info", &format!("Устройство OCR: {}", if dev == "gpu" { "GPU" } else { "CPU" }), None);
+    // sidecar с другим устройством бесполезен — перезапустится на первом OCR-файле
+    sidecar_stop("смена устройства OCR");
+}
+
+/// Режим нагрузки OCR-модели (AppSetting ocrLoadMode):
+/// "max" — все ядра CPU, sidecar не останавливается по простою;
+/// "medium" — половина ядер, остановка после 5 минут простоя (по умолчанию);
+/// "background" — 2 потока, пониженный приоритет процесса, остановка после 2 минут.
+pub fn load_mode(conn: &Connection) -> String {
+    match db::get_setting(conn, "ocrLoadMode").as_deref() {
+        Some("max") => "max".into(),
+        Some("background") => "background".into(),
+        _ => "medium".into(),
+    }
+}
+
+pub fn set_load_mode(conn: &Connection, m: &str) {
+    let m = match m { "max" => "max", "background" => "background", _ => "medium" };
+    db::set_setting(conn, "ocrLoadMode", m);
+    db::log_event(conn, "index", "info", &format!("Режим нагрузки OCR: {}", match m {
+        "max" => "максимальный",
+        "background" => "фоновый",
+        _ => "умеренный",
+    }), None);
+    // потоки/приоритет задаются при запуске — останавливаем, новый режим подхватит следующий OCR-файл
+    sidecar_stop("смена режима нагрузки OCR");
+}
+
+/// Сколько потоков CPU отдать llama-server в заданном режиме.
+fn load_threads(mode: &str) -> usize {
+    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    match mode {
+        "max" => cores,
+        "background" => 2.min(cores),
+        _ => (cores / 2).max(1),
+    }
+}
+
+/// Простой в мс, после которого sidecar останавливается (в режиме max — не останавливать).
+pub(crate) fn idle_stop_ms(mode: &str) -> i64 {
+    match mode {
+        "max" => i64::MAX / 2,
+        "background" => 2 * 60_000,
+        _ => IDLE_STOP_MS,
+    }
+}
+
+/// В паке есть GPU-бэкенд llama.cpp (ggml-vulkan.dll / ggml-cuda.dll).
+/// Текущие паки — CPU-сборки: функция вернёт false, и селектор GPU в UI
+/// честно сообщит «нужен пак с GPU-сборкой».
+pub fn gpu_supported() -> bool {
+    let dir = pack_dir();
+    dir.join("ggml-vulkan.dll").is_file() || dir.join("ggml-cuda.dll").is_file()
+}
+
 /// GET /api/index/ocr-pack: статус пака + sidecar.
 pub fn status_dto(conn: &Connection) -> OcrPackDTO {
     let missing = missing_files();
@@ -147,6 +212,8 @@ pub fn status_dto(conn: &Connection) -> OcrPackDTO {
         ("not-installed", Some("Пак не установлен — PDF и изображения не индексируются".into()))
     };
     let model = active_model();
+    let device = device(conn);
+    let device_used = if device == "gpu" && gpu_supported() { "gpu".into() } else { "cpu".into() };
     OcrPackDTO {
         installed,
         version: pack_version(),
@@ -159,6 +226,10 @@ pub fn status_dto(conn: &Connection) -> OcrPackDTO {
         status: status.into(),
         message,
         enabled: pack_enabled(conn),
+        device,
+        device_used,
+        gpu_supported: gpu_supported(),
+        load_mode: load_mode(conn),
     }
 }
 
@@ -432,6 +503,21 @@ pub fn ensure_sidecar() -> Result<u16, String> {
         "--port",
         &port.to_string(),
     ]);
+    // устройство инференса: GPU только при выбранном "gpu" и наличии
+    // GPU-бэкенда в паке (ggml-vulkan/cuda); иначе честный fallback на CPU
+    let conn = db::open();
+    let want_gpu = device(&conn) == "gpu";
+    let use_gpu = want_gpu && gpu_supported();
+    if want_gpu && !use_gpu {
+        db::log_event(&conn, "index", "warning", "OCR: выбран GPU, но в паке нет GPU-сборки llama.cpp — работаем на CPU", None);
+    }
+    let mode = load_mode(&conn);
+    drop(conn);
+    if use_gpu {
+        cmd.arg("-ngl").arg("99");
+    }
+    // режим нагрузки: сколько потоков CPU отдать модели
+    cmd.arg("--threads").arg(load_threads(&mode).to_string());
     // вывод llama-server — в лог рядом с паком (диагностика падений), не в консоль службы
     match std::fs::OpenOptions::new().create(true).truncate(true).write(true).open(&log_path) {
         Ok(f) => {
@@ -446,7 +532,14 @@ pub fn ensure_sidecar() -> Result<u16, String> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        // CREATE_NO_WINDOW; в фоновом режиме — ещё и BELOW_NORMAL_PRIORITY_CLASS
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+        if mode == "background" {
+            cmd.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
+        } else {
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
     }
     let child = cmd.spawn().map_err(|e| format!("не удалось запустить llama-server: {e}"))?;
     *SIDE.lock().unwrap_or_else(|p| p.into_inner()) = Some(Sidecar { child, port });
@@ -518,8 +611,10 @@ fn start_janitor() {
                         .map(|sc| sc.child.try_wait().map(|s| s.is_none()).unwrap_or(true))
                         .unwrap_or(false)
                 };
-                if live && idle > IDLE_STOP_MS {
-                    sidecar_stop(&format!("простой > {} мин", IDLE_STOP_MS / 60_000));
+                // порог простоя зависит от режима нагрузки (max — не останавливать вовсе)
+                let limit = idle_stop_ms(&load_mode(&db::open()));
+                if live && idle > limit {
+                    sidecar_stop(&format!("простой > {} мин", limit / 60_000));
                 }
             })
             .ok();
