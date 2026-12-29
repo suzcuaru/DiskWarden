@@ -32,12 +32,11 @@ tower-http = { version = "0.6", features = ["fs"] }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# Шифрование БД (SQLCipher): фичи bundled-sqlcipher + bundled-sqlcipher-vendored-openssl.
-# Сборка OpenSSL требует perl (C:\Users\Suzuc\tools\msys64\usr\bin) и свободную память;
-# на текущей машине дефицит commit-памяти — сборка падает (cc1 out of memory).
-# ВЕРНУТЬ после перезагрузки: rusqlite = { version = "0.32", features = ["bundled-sqlcipher", "bundled-sqlcipher-vendored-openssl"] }
-# Пароль БД — серийный номер системного диска (идея пользователя, 23.12).
-rusqlite = { version = "0.32", features = ["bundled"] }
+# Шифрование БД (SQLCipher): ключ задаёт dbkey.rs — серийный номер системного
+# диска, при его отсутствии MachineGuid (уникальный id системы). Vendored
+# OpenSSL требует perl (C:\Users\Suzuc\tools\msys64\usr\bin в PATH) и свободной
+# памяти при сборке: на машине с дефицитом commit-памяти cc1 падает.
+rusqlite = { version = "0.32", features = ["bundled-sqlcipher", "bundled-sqlcipher-vendored-openssl"] }
 uuid = { version = "1", features = ["v4"] }
 chrono = "0.4"
 walkdir = "2"
@@ -48,6 +47,10 @@ zip = "0.6"
 # OCR (Ф2): HTTP к sidecar llama-server — только http://127.0.0.1, поэтому без TLS-стека
 ureq = { version = "2", default-features = false }
 ed25519-dalek = "2"
+# Самоподписанный HTTPS веб-панели (TLS-сервер + генерация сертификата)
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 
 [target.'cfg(unix)'.dependencies]
@@ -77,6 +80,7 @@ windows = { version = "0.58", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
     "Win32_Graphics_Gdi",
+    "Win32_Globalization",
 ] }
 wmi = "0.17"
 

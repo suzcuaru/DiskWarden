@@ -14,6 +14,8 @@ pub mod ocr_pack;
 mod ocr_index;
 pub mod pack;
 pub mod profiles;
+pub mod space_auto;
+pub mod llm;
 mod space;
 
 pub use archive::{archive_preview, archive_run, archive_run_with};

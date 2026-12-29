@@ -14,11 +14,15 @@ use serde::Serialize;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const GH_API: &str = "https://api.github.com/repos/suzcuaru/DiskWarden/releases/latest";
 const RUSTYRAR_EXE: &str = "rustyrar.exe";
 const ST_KEY: &str = "packInstallState"; // idle | downloading | installing | done | error
 const MSG_KEY: &str = "packInstallMsg";
+/// Установка идёт прямо сейчас в этом процессе (защита от вечного «downloading»
+/// после перезапуска службы/сбоя потока).
+static JOB_RUNNING: AtomicBool = AtomicBool::new(false);
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -105,6 +109,7 @@ pub fn unified_install(conn: &Connection, zip_path: &str) -> Result<PackInstallR
 /// Фоновое задание установки: None — сначала скачать из GitHub, Some(zip) —
 /// установить готовый zip. Статус пишется в AppSetting (install_status).
 fn spawn_install_job(zip: Option<PathBuf>) {
+    JOB_RUNNING.store(true, Ordering::SeqCst);
     std::thread::spawn(move || {
         let conn = db::open();
         let run = || -> Result<PackInstallReport, String> {
@@ -139,6 +144,7 @@ fn spawn_install_job(zip: Option<PathBuf>) {
             ),
             Err(e) => set_status(&conn, "error", &e),
         }
+        JOB_RUNNING.store(false, Ordering::SeqCst);
     });
 }
 
@@ -171,10 +177,17 @@ pub fn install_from_github(conn: &Connection) -> Result<(), String> {
 
 /// Статус фоновой установки пака: (state, message).
 pub fn install_status(conn: &Connection) -> (String, String) {
-    (
-        db::get_setting(conn, ST_KEY).unwrap_or_else(|| "idle".into()),
-        db::get_setting(conn, MSG_KEY).unwrap_or_default(),
-    )
+    let mut state = db::get_setting(conn, ST_KEY).unwrap_or_else(|| "idle".into());
+    let mut msg = db::get_setting(conn, MSG_KEY).unwrap_or_default();
+    // Если состояние «идёт установка», но фонового потока в процессе нет —
+    // задание оборвалось (перезапуск службы/аварийное завершение). Не даём
+    // интерфейсу опрашивать его бесконечно — переводим в ошибку.
+    if (state == "downloading" || state == "installing") && !JOB_RUNNING.load(Ordering::SeqCst) {
+        msg = "Загрузка прервана: служба была перезапущена. Повторите установку.".into();
+        state = "error".into();
+        set_status(conn, &state, &msg);
+    }
+    (state, msg)
 }
 
 fn set_status(conn: &Connection, state: &str, msg: &str) {
@@ -192,29 +205,70 @@ fn gh_download(out: &Path) -> Result<String, String> {
         "$ProgressPreference='SilentlyContinue'\n\
          $ErrorActionPreference='Stop'\n\
          $h = @{{ 'User-Agent' = 'DiskWarden' }}\n\
-         $r = Invoke-RestMethod -Uri '{}' -Headers $h\n\
+         $r = Invoke-RestMethod -Uri '{}' -Headers $h -TimeoutSec 60\n\
          $a = $r.assets | Where-Object {{ $_.name -match '(?i)pack.*\\.zip$' }} | Select-Object -First 1\n\
          if (-not $a) {{ throw 'v poslednem relize net zip paka' }}\n\
-         Invoke-WebRequest -Uri $a.browser_download_url -OutFile '{}' -Headers $h\n\
+         Invoke-WebRequest -Uri $a.browser_download_url -OutFile '{}' -Headers $h -TimeoutSec 600\n\
          Write-Output $a.name\n",
         GH_API, out_str
     );
     let dir = db::data_dir().unwrap_or_else(std::env::temp_dir);
     let ps = dir.join("pack-gh-download.ps1");
     fs::write(&ps, script).map_err(|e| format!("{}/pack-gh-download.ps1: {e}", dir.display()))?;
-    let res = Command::new("powershell")
+    // Вывод — в файлы, процесс — с жёстким лимитом времени: при недоступном
+    // GitHub загрузка не должна висеть вечно в состоянии «Скачивание…».
+    let out_file = dir.join("pack-gh.stdout");
+    let err_file = dir.join("pack-gh.stderr");
+    let _ = fs::remove_file(&out_file);
+    let _ = fs::remove_file(&err_file);
+    let stdout = fs::File::create(&out_file).map_err(|e| format!("{}: {e}", out_file.display()))?;
+    let stderr = fs::File::create(&err_file).map_err(|e| format!("{}: {e}", err_file.display()))?;
+    let spawn = Command::new("powershell")
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
         .arg(&ps)
-        .output()
-        .map_err(|e| format!("powershell: {e}"));
+        .stdout(stdout)
+        .stderr(stderr)
+        .spawn();
+    let mut child = match spawn {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = fs::remove_file(&ps);
+            return Err(format!("powershell: {e}"));
+        }
+    };
+    let started = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if started.elapsed() > std::time::Duration::from_secs(600) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = fs::remove_file(&ps);
+                    let _ = fs::remove_file(&out_file);
+                    let _ = fs::remove_file(&err_file);
+                    let _ = fs::remove_file(out);
+                    return Err("GitHub: превышено время ожидания загрузки (10 мин) — проверьте доступ к GitHub и попробуйте снова".into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&ps);
+                return Err(format!("powershell: {e}"));
+            }
+        }
+    };
     let _ = fs::remove_file(&ps);
-    let output = res?;
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr);
+    let stdout_text = fs::read_to_string(&out_file).unwrap_or_default();
+    let stderr_text = fs::read_to_string(&err_file).unwrap_or_default();
+    let _ = fs::remove_file(&out_file);
+    let _ = fs::remove_file(&err_file);
+    if !status.success() {
+        let _ = fs::remove_file(out);
         // человекочитаемая ошибка: последняя содержательная строка stderr;
         // текст внутри .ps1 — ASCII (PowerShell 5.1 читает без BOM как ANSI), русские
         // формулировки подставляем здесь
-        let raw = err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("сбой загрузки");
+        let raw = stderr_text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("сбой загрузки");
         let short = if raw.contains("net zip paka") {
             "в последнем релизе нет zip пака"
         } else {
@@ -222,7 +276,7 @@ fn gh_download(out: &Path) -> Result<String, String> {
         };
         return Err(format!("GitHub: {short}"));
     }
-    let name = String::from_utf8_lossy(&output.stdout)
+    let name = stdout_text
         .lines()
         .rev()
         .find(|l| !l.trim().is_empty())

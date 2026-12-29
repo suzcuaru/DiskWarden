@@ -55,6 +55,22 @@ mod windows_impl {
                 }
                 true
             }
+            // Отдельная веб-служба (HTTPS-фронтенд поверх IPC): процесс не
+            // содержит ядра и БД — падение веба не затрагивает backend.
+            Some("--web-service") => {
+                let console = args.iter().any(|a| a == "--console");
+                if console {
+                    crate::web_host::run_console();
+                } else if let Err(e) = crate::web_host::run_as_service() {
+                    eprintln!("Веб-служба запускается только через SCM. Для отладки: --web-service --console. Ошибка: {e}");
+                    std::process::exit(1);
+                }
+                true
+            }
+            Some("--web") => {
+                crate::web_host::run_console();
+                true
+            }
             _ => false,
         }
     }
@@ -82,6 +98,7 @@ mod windows_impl {
             started_at: crate::db::now_ms(),
             app: None,
             sessions: Default::default(),
+            login: Default::default(),
             pending: Default::default(),
             nonces: Default::default(),
             port: Default::default(),
@@ -93,24 +110,10 @@ mod windows_impl {
         // исходящая связь службы с сервером DWM (работает и при закрытом приложении)
         crate::dwm::spawn(state.clone());
 
-        // Сетевой слушатель:
-        //  • webEnabled — локальный веб/API на 127.0.0.1 (даже без доступа из LAN);
-        //  • lanAccess — открывает его в сети (0.0.0.0) и добавляет правило брандмауэра.
-        // По умолчанию служба не занимает портов: клиент ходит по пайпу.
-        let net_state = state.clone();
-        let rt_for_net = rt.handle().clone();
-        std::thread::spawn(move || {
-            let s = routes::settings_dto_pub(&net_state, true);
-            if !s.web_enabled {
-                return;
-            }
-            if let Ok(exe) = std::env::current_exe() {
-                let _ = crate::webaccess::set_firewall_rule(&exe, s.webPort as u16, s.lanAccess);
-            }
-            if let Err(e) = rt_for_net.block_on(routes::serve(net_state)) {
-                eprintln!("[service] сетевой слушатель: {e}");
-            }
-        });
+        // Сетевой слушатель в службе больше не поднимается: HTTPS/веб-интерфейс
+        // вынесен в отдельную службу DiskWardenWebService (web_host.rs), которая
+        // ходит в backend по пайпу IPC. Падение или перезагрузка веба не роняет
+        // ядро; при выключенном webEnabled веб-служба просто простаивает.
 
         // Пайп-сервер IPC: запрос клиента → routes::dispatch_api.
         // gate() не нужен — доступ ограничен дескриптором безопасности пайпа.
@@ -134,14 +137,71 @@ mod windows_impl {
                 };
             }
             let route = req.path.split('?').next().unwrap_or("");
+            // Веб-служба: текущая конфигурация веб/API (только IPC).
+            if req.method == "GET" && route == "/api/internal/web-config" {
+                let s = routes::settings_dto_pub(&ipc_state, true);
+                let actual = ipc_state.port.load(Ordering::SeqCst);
+                let json = serde_json::json!({
+                    "enabled": s.web_enabled,
+                    "port": s.webPort,
+                    "lanAccess": s.lanAccess,
+                    "portActual": actual,
+                });
+                return IpcResponse::new(200, Some("application/json".into()), json.to_string().as_bytes());
+            }
+            // Веб-служба сообщает фактический порт привязки (для URL в трее/клиенте).
+            if req.method == "POST" && route == "/api/internal/web-port" {
+                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) {
+                    if let Some(p) = v.get("port").and_then(|x| x.as_u64()) {
+                        ipc_state.port.store(p as u16, Ordering::SeqCst);
+                    }
+                }
+                return IpcResponse::new(204, None, b"");
+            }
+            // Веб-служба: один HTTP-запрос → полный роутер со шлюзом gate.
+            if req.method == "POST" && route == "/api/internal/web-request" {
+                let dto: routes::WebRequestDto = match serde_json::from_slice(&body) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        return IpcResponse::new(
+                            400,
+                            Some("application/json".into()),
+                            serde_json::json!({ "error": e.to_string() }).to_string().as_bytes(),
+                        );
+                    }
+                };
+                let req_body = ipc::frame::b64_decode(&dto.body_b64).unwrap_or_default();
+                let ip: std::net::IpAddr = dto
+                    .peer_ip
+                    .parse()
+                    .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+                let peer = std::net::SocketAddr::new(ip, dto.peer_port);
+                let st = ipc_state.clone();
+                let (status, headers, out) = handle.block_on(routes::dispatch_web(
+                    &st,
+                    &dto.method,
+                    &dto.path,
+                    dto.headers,
+                    req_body,
+                    peer,
+                ));
+                let resp = routes::WebResponseDto {
+                    status,
+                    headers,
+                    body_b64: ipc::frame::b64_encode(&out),
+                };
+                let bytes = serde_json::to_vec(&resp).unwrap_or_default();
+                return IpcResponse::new(200, Some("application/json".into()), &bytes);
+            }
             // Задачи для клиентской сессии (правила над сетевыми дисками/путями).
             if req.method == "GET" && route == "/api/internal/client-jobs" {
                 let conn = ipc_state.db.0.lock().unwrap_or_else(|p| p.into_inner());
                 let jobs: Vec<serde_json::Value> = conn
-                    .prepare("SELECT id,kind,targetId,reason FROM ClientJob ORDER BY createdAt LIMIT 50")
+                    .prepare("SELECT id,kind,targetId,reason,COALESCE(payload,'') FROM ClientJob ORDER BY createdAt LIMIT 50")
                     .and_then(|mut st| st.query_map([], |r| Ok(serde_json::json!({
                         "id": r.get::<_, String>(0)?, "kind": r.get::<_, String>(1)?,
                         "targetId": r.get::<_, String>(2)?, "reason": r.get::<_, Option<String>>(3)?,
+                        "payload": r.get::<_, Option<String>>(4)?,
                     }))).map(|rows| rows.flatten().collect()))
                     .unwrap_or_default();
                 return IpcResponse::new(200, Some("application/json".into()), serde_json::json!(jobs).to_string().as_bytes());
@@ -154,6 +214,24 @@ mod windows_impl {
                     }
                 }
                 return IpcResponse::new(204, None, b"");
+            }
+            // Результат анализа места, выполненного на клиенте (сетевой том)
+            if req.method == "POST" && route == "/api/internal/space-result" {
+                match serde_json::from_slice::<crate::ops::SpaceScan>(&body) {
+                    Ok(scan) => {
+                        crate::routes::space::client_result_store(scan);
+                        return IpcResponse::new(204, None, b"");
+                    }
+                    Err(e) => {
+                        return IpcResponse::new(
+                            400,
+                            Some("application/json".into()),
+                            serde_json::json!({ "error": format!("Некорректный результат анализа: {e}") })
+                                .to_string()
+                                .as_bytes(),
+                        );
+                    }
+                }
             }
             // heartbeat клиента: приложение открыто → проверки дисков с полным темпом
             if req.method == "POST" && route == "/api/internal/presence" {
@@ -300,35 +378,27 @@ mod windows_impl {
         }
     }
 
-    /// Установить или обновить службу и запустить её. 0 — успех, 1 — ошибка.
-    pub fn install_service() -> i32 {
+    /// Установить или обновить одну именованную службу (auto-start) и запустить её.
+    fn install_named_service(
+        scm: windows::Win32::System::Services::SC_HANDLE,
+        svc_name: &str,
+        display: &str,
+        desc: &str,
+        bin_path: &str,
+    ) -> windows::core::Result<()> {
         use windows::Win32::System::Services::{
             ChangeServiceConfigW, CreateServiceW, OpenServiceW, StartServiceW, SERVICE_ALL_ACCESS,
-            SERVICE_AUTO_START,
-            SERVICE_ERROR_NORMAL, SERVICE_NO_CHANGE,
+            SERVICE_AUTO_START, SERVICE_ERROR_NORMAL, SERVICE_NO_CHANGE,
         };
-        let exe = match std::env::current_exe() {
-            Ok(p) => p,
-            Err(e) => {
-                eprintln!("Не удалось определить путь exe: {e}");
-                return 1;
-            }
-        };
-        // Служба запускает этот же exe с ключом --service; кавычки — пути с пробелами
-        let bin_path = format!("\"{}\" --service", exe.display());
-        let r = with_scm(|scm| unsafe {
-            let name = to_wide(SVC_NAME);
-            // тип запуска: автоматический (служба работает с старта системы)
-            let start_type = SERVICE_AUTO_START;
-            // уже установлена (обновление/переустановка) — обновляем путь и перезапускаем
+        unsafe {
+            let name = to_wide(svc_name);
             if let Ok(svc) = OpenServiceW(scm, PCWSTR(name.as_ptr()), SERVICE_ALL_ACCESS) {
                 stop_and_wait(svc);
-                let bp = to_wide(&bin_path);
-                // SERVICE_NO_CHANGE — нетипизированная u32; функции нужны типы-обёртки
+                let bp = to_wide(bin_path);
                 ChangeServiceConfigW(
                     svc,
                     windows::Win32::System::Services::ENUM_SERVICE_TYPE(SERVICE_NO_CHANGE),
-                    start_type,
+                    SERVICE_AUTO_START,
                     windows::Win32::System::Services::SERVICE_ERROR(SERVICE_NO_CHANGE),
                     PCWSTR(bp.as_ptr()),
                     PCWSTR::null(),
@@ -338,21 +408,21 @@ mod windows_impl {
                     PCWSTR::null(),
                     PCWSTR::null(),
                 )?;
-                set_description(svc);
+                set_description_desc(svc, desc);
                 crate::svcctl::apply_recovery(svc);
                 crate::svcctl::apply_client_access(svc);
                 StartServiceW(svc, None).ok();
                 return Ok(());
             }
-            let disp = to_wide(SVC_DISPLAY);
-            let bp = to_wide(&bin_path);
+            let disp = to_wide(display);
+            let bp = to_wide(bin_path);
             let svc = CreateServiceW(
                 scm,
                 PCWSTR(name.as_ptr()),
                 PCWSTR(disp.as_ptr()),
                 SERVICE_ALL_ACCESS,
                 SERVICE_WIN32_OWN_PROCESS,
-                start_type,
+                SERVICE_AUTO_START,
                 SERVICE_ERROR_NORMAL,
                 PCWSTR(bp.as_ptr()),
                 None,
@@ -361,15 +431,41 @@ mod windows_impl {
                 None,
                 None,
             )?;
-            set_description(svc);
+            set_description_desc(svc, desc);
             crate::svcctl::apply_recovery(svc);
             crate::svcctl::apply_client_access(svc);
             StartServiceW(svc, None).ok();
             Ok(())
+        }
+    }
+
+    /// Установить или обновить обе службы (backend + веб-служба) и запустить их.
+    /// 0 — успех, 1 — ошибка.
+    pub fn install_service() -> i32 {
+        let exe = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("Не удалось определить путь exe: {e}");
+                return 1;
+            }
+        };
+        // Обе службы запускают этот же exe: одна с --service, другая с --web-service.
+        let backend_bin = format!("\"{}\" --service", exe.display());
+        let web_bin = format!("\"{}\" --web-service", exe.display());
+        let r = with_scm(|scm| {
+            install_named_service(scm, SVC_NAME, SVC_DISPLAY, SVC_DESC, &backend_bin)?;
+            install_named_service(
+                scm,
+                crate::web_host::WEB_SVC_NAME,
+                crate::web_host::WEB_SVC_DISPLAY,
+                crate::web_host::WEB_SVC_DESC,
+                &web_bin,
+            )?;
+            Ok(())
         });
         match r {
             Ok(()) => {
-                println!("Служба {SVC_NAME} установлена и запущена.");
+                println!("Службы {SVC_NAME} и {} установлены и запущены.", crate::web_host::WEB_SVC_NAME);
                 0
             }
             Err(e) => {
@@ -379,31 +475,33 @@ mod windows_impl {
         }
     }
 
-    unsafe fn set_description(svc: windows::Win32::System::Services::SC_HANDLE) {
+    unsafe fn set_description_desc(svc: windows::Win32::System::Services::SC_HANDLE, text: &str) {
         use windows::Win32::System::Services::{ChangeServiceConfig2W, SERVICE_CONFIG_DESCRIPTION, SERVICE_DESCRIPTIONW};
-        let wide: Vec<u16> = SVC_DESC.encode_utf16().chain(std::iter::once(0)).collect();
+        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
         // строка должна жить до вызова — копия в leaked-памяти (одноразовая операция установки)
         let desc = SERVICE_DESCRIPTIONW { lpDescription: windows::core::PWSTR(Box::leak(wide.into_boxed_slice()).as_mut_ptr()) };
         let _ = ChangeServiceConfig2W(svc, SERVICE_CONFIG_DESCRIPTION, Some(&desc as *const _ as *const core::ffi::c_void));
     }
 
-    /// Остановить и удалить службу. 0 — успех (в т.ч. если службы нет), 1 — ошибка.
+    /// Остановить и удалить обе службы. 0 — успех (в т.ч. если службы нет), 1 — ошибка.
     pub fn uninstall_service() -> i32 {
         use windows::Win32::System::Services::{DeleteService, OpenServiceW, SERVICE_ALL_ACCESS};
         let r = with_scm(|scm| unsafe {
-            let name = to_wide(SVC_NAME);
-            let svc = match OpenServiceW(scm, PCWSTR(name.as_ptr()), SERVICE_ALL_ACCESS) {
-                Ok(s) => s,
-                // службы нет — удалять нечего, это не ошибка (удаление программы)
-                Err(_) => return Ok(()),
-            };
-            stop_and_wait(svc);
-            DeleteService(svc)?;
+            for name in [SVC_NAME, crate::web_host::WEB_SVC_NAME] {
+                let wname = to_wide(name);
+                let svc = match OpenServiceW(scm, PCWSTR(wname.as_ptr()), SERVICE_ALL_ACCESS) {
+                    Ok(s) => s,
+                    // службы нет — удалять нечего, это не ошибка (удаление программы)
+                    Err(_) => continue,
+                };
+                stop_and_wait(svc);
+                DeleteService(svc)?;
+            }
             Ok(())
         });
         match r {
             Ok(()) => {
-                println!("Служба {SVC_NAME} удалена.");
+                println!("Службы {SVC_NAME} и {} удалены.", crate::web_host::WEB_SVC_NAME);
                 0
             }
             Err(e) => {

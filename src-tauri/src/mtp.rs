@@ -268,10 +268,12 @@ pub fn enumerate() -> Vec<RealDisk> {
             smart_source: "unavailable".into(),
             smart_unavailable_reason: Some("mtp".into()),
             virtual_disk: false,
+            hidden: false,
             health: "unknown".into(),
             health_cause: None,
             latency_ms: 0.0,
             drive_life: None,
+            fingerprint: String::new(),
         });
     }
     out

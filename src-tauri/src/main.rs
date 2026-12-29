@@ -26,6 +26,7 @@ mod client_disks;
 #[cfg(feature = "gui")]
 mod client_shell;
 mod db;
+mod dbkey;
 mod disks;
 mod dto;
 mod dwm;
@@ -35,6 +36,8 @@ mod headless;
 pub mod ipc;
 #[cfg(windows)]
 mod legacy_tray;
+#[cfg(windows)]
+mod server_tray;
 mod maintenance;
 mod mcp;
 /// Размер файлов базы (data.db + WAL) — для обслуживания и настроек.
@@ -46,6 +49,16 @@ mod monauth;
 mod mtp;
 #[cfg(feature = "gui")]
 mod notify;
+
+
+// Сборка без GUI: событие правила кладём в очередь службы (её заберёт клиент).
+#[cfg(not(feature = "gui"))]
+pub mod notify {
+    pub fn rule_run(title: &str, body: &str) {
+        crate::notify_bus::push_rule(title, body);
+    }
+}
+pub mod notify_bus;
 mod ops;
 mod os_support;
 mod presence;
@@ -60,6 +73,12 @@ mod svcctl;
 mod ui_assets;
 mod update;
 mod webaccess;
+mod space_cats;
+mod tls;
+mod netcreds;
+mod web_login;
+#[cfg(windows)]
+pub mod web_host;
 #[cfg(all(windows, feature = "gui"))]
 mod tray_panel;
 #[cfg(feature = "gui")]
@@ -137,10 +156,18 @@ fn install_panic_logger() {
 /// он не работает с базей напрямую, всё делает служба.
 pub fn init_core() {
     let conn = db::open();
+    // папка пользовательских словарей локализации (упоминается в настройках языка)
+    if let Some(base) = db::data_dir() {
+        let _ = std::fs::create_dir_all(base.join("locales"));
+    }
     // одноразовые настройки из установщика службы (install-settings.ini),
     // затем JSON-конфигурация (install-config.json) — она приоритетнее
     dwm::apply_install_settings(&conn);
     dwm::apply_install_config(&conn);
+    // Первичный доступ веб-панели: admin/admin, пока пользователь не сменит пароль.
+    if db::get_setting(&conn, "webPasswordHash").is_none() {
+        db::set_setting(&conn, "webPasswordHash", &crate::webaccess::hash_password("admin"));
+    }
     if db::get_setting(&conn, "engineStartedAt").is_none() {
         db::set_setting(&conn, "engineStartedAt", &db::now_ms().to_string());
         db::log_event(&conn, "system", "info", "DiskWarden 2.0 (Rust) запущен — диски определяются с системы", None);
@@ -170,21 +197,27 @@ fn main() {
     // Уровень ОС (os_support): на неподдерживаемой программе без окна —
     // предупреждение, с окном — сообщение и выход.
     let headless_run = headless_requested() || !cfg!(feature = "gui");
-    let service_run = args
-        .iter()
-        .any(|a| matches!(a.as_str(), "--service" | "--install-service" | "--uninstall-service"));
+    let service_run = args.iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "--service" | "--web-service" | "--web" | "--install-service" | "--uninstall-service"
+        )
+    });
     let tier = os_support::check(headless_run || service_run);
     // аргументы службы (--service / --install-service / --uninstall-service)
     #[cfg(windows)]
     if service_host::handle_args(&args) {
         return;
     }
-    // В GUI-ветке задачу синхронизирует setup (настройка из службы). В режиме
-    // без окна службы нет — читаем настройку из локальной БД сами.
+    // Упрощённый трей серверного режима (--tray): живёт рядом со службой,
+    // без движка и интерфейса. Меню: «Открыть веб», «Перезапустить», «Выключить».
     #[cfg(windows)]
-    if !cfg!(feature = "gui") || tier.no_window() || headless_requested() {
-        autostart::sync_task_from_db();
+    if args.iter().any(|a| a == "--tray") {
+        server_tray::run();
+        return;
     }
+    // Задачу автозапуска синхронизирует только GUI-клиент (настройка из службы
+    // по IPC). Служба, веб-служба и headless базу напрямую не читают.
     #[cfg(feature = "gui")]
     {
         if !headless_requested() && !tier.no_window() {
@@ -223,16 +256,36 @@ fn cli_lan(args: &[String]) -> bool {
         cli_say("Для управления доступом из сети нужны права администратора: меняется правило брандмауэра.", true);
         std::process::exit(1);
     }
-    let conn = db::open();
-    db::set_setting(&conn, "lanAccess", &on.to_string());
-    let port = db::get_settings(&conn).webPort as u16;
-    let firewall = std::env::current_exe().and_then(|exe| webaccess::set_firewall_rule(&exe, port, on));
+    // Если служба запущена — настройку меняем через IPC (она же применит
+    // правило брандмауэра для веб-службы); иначе пишем в БД напрямую.
+    #[cfg(windows)]
+    let via_service = crate::ipc::api_call("PUT", "/api/settings", Some(serde_json::json!({ "lanAccess": on }))).is_some();
+    #[cfg(not(windows))]
+    let via_service = false;
+    let port = if via_service {
+        #[cfg(windows)]
+        { crate::ipc::settings().map(|s| s.webPort as u16).unwrap_or(0) }
+        #[cfg(not(windows))]
+        { 0 }
+    } else {
+        let conn = db::open();
+        db::set_setting(&conn, "lanAccess", &on.to_string());
+        db::get_settings(&conn).webPort as u16
+    };
+    let firewall = if via_service {
+        Ok(())
+    } else {
+        std::env::current_exe().and_then(|exe| webaccess::set_firewall_rule(&exe, port, on))
+    };
     match firewall {
         Ok(()) if on => {
-            let mut urls = webaccess::lan_urls(port);
-            let local = format!("http://127.0.0.1:{port}/");
+            let mut urls: Vec<String> = webaccess::lan_urls(port)
+                .into_iter()
+                .map(|u| u.replacen("http://", "https://", 1))
+                .collect();
+            let local = format!("https://127.0.0.1:{port}/");
             if urls.is_empty() {
-                urls.push(format!("http://<адрес сервера>:{port}/"));
+                urls.push(format!("https://<адрес сервера>:{port}/"));
             }
             cli_say(&format!("Доступ из локальной сети включён.\nНа этом компьютере: {local}\nИз сети: {}", urls.join(", ")), false);
         }
@@ -348,10 +401,9 @@ fn main_gui() {
             }
 
             // ── окно: показывается сразу после загрузки UI ──
-            let start_minimized = std::env::args().any(|a| a == "--autostart") || {
-                let c = db::open();
-                db::get_settings(&c).startMinimized
-            };
+            // настройка берётся у службы по IPC — тонкий клиент не открывает БД
+            let start_minimized = std::env::args().any(|a| a == "--autostart")
+                || crate::ipc::settings().map(|s| s.startMinimized).unwrap_or(false);
             WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
                 .title("DiskWarden")
                 .decorations(false)
@@ -463,14 +515,7 @@ fn main_gui() {
         })
         .build(tauri::generate_context!())
         .expect("ошибка запуска DiskWarden")
-        .run(|_app, event| {
-            // выход из приложения — остановить OCR sidecar (llama-server)
-            // немедленно, не дожидаясь джанитора простоя (5 мин)
-            if matches!(
-                event,
-                tauri::RunEvent::Exit | tauri::RunEvent::ExitRequested { .. }
-            ) {
-                crate::ops::ocr_pack::sidecar_stop("выход из приложения");
-            }
-        });
+        // Тонкий клиент при выходе ничего не останавливает: OCR sidecar и
+        // остальные фоновые процессы принадлежат службе и продолжают работу.
+        .run(|_app, _event| {});
 }

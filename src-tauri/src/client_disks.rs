@@ -29,7 +29,6 @@ pub fn spawn_report() {
                 if crate::ipc::client::service_available() {
                     report_disks();
                     handle_arrivals();
-                    handle_jobs();
                 }
                 std::thread::sleep(Duration::from_secs(10));
             })
@@ -64,38 +63,6 @@ fn report_disks() {
     }
 }
 
-/// Задачи службы для сетевых путей: очистка/архивация выполняются в сессии
-/// пользователя (у LocalSystem нет доступа к его сетевым дискам).
-fn handle_jobs() {
-    let Some(v) = crate::ipc::api_get("/api/internal/client-jobs") else { return };
-    let Some(jobs) = v.as_array() else { return };
-    if jobs.is_empty() {
-        return;
-    }
-    let conn = crate::db::open();
-    for job in jobs {
-        let Some(id) = job.get("id").and_then(|x| x.as_str()) else { continue };
-        let kind = job.get("kind").and_then(|x| x.as_str()).unwrap_or("");
-        let target = job.get("targetId").and_then(|x| x.as_str()).unwrap_or("");
-        let reason = job.get("reason").and_then(|x| x.as_str()).unwrap_or("сетевой путь (клиент)");
-        match kind {
-            "cleanup" => {
-                if let Some((freed, files)) = crate::ops::run_cleanup_rule(&conn, target, reason) {
-                    let _ = conn.execute(
-                        "UPDATE CleanupRule SET lastRunResult=?1 WHERE id=?2",
-                        rusqlite::params![format!("клиент: освобождено {} Б, удалено {} файлов", freed, files), target],
-                    );
-                }
-            }
-            "archive" => {
-                let _ = crate::ops::archive_run(&conn, target);
-            }
-            _ => {}
-        }
-        let _ = crate::ipc::api_call("POST", "/api/internal/client-jobs/done", Some(serde_json::json!({ "id": id })));
-    }
-}
-
 /// Подключившиеся устройства: запустить правила с триггером «при подключении».
 fn handle_arrivals() {
     let disks = client_disks();
@@ -125,6 +92,13 @@ fn handle_arrivals() {
     });
 }
 
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 /// Одно правило для одного нового устройства.
 fn run_on_connect(disk: &crate::dto::RealDisk, rule: &Value) {
     let s = |k: &str| rule.get(k).and_then(|v| v.as_str()).unwrap_or("");
@@ -141,7 +115,7 @@ fn run_on_connect(disk: &crate::dto::RealDisk, rule: &Value) {
     }
     // защита от повторного запуска после перезапуска клиента
     if let Some(last) = rule.get("lastRunAt").and_then(|v| v.as_i64()) {
-        if crate::db::now_ms() - last < 120_000 {
+        if now_ms() - last < 120_000 {
             return;
         }
     }

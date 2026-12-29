@@ -34,11 +34,17 @@ pub(crate) async fn api_settings_export(State(st): State<SharedState>, Extension
         "webPort": s.webPort,
         "localApiEnabled": s.local_api_enabled,
         "mcpEnabled": s.mcp_enabled,
+            "mcpReadOnly": s.mcp_read_only,
         "apiEnabled": s.apiEnabled,
         "apiKey": s.apiKey,
         "dwmServer": s.dwm_server,
         "dwmPort": s.dwm_port,
         "webWhitelist": s.web_whitelist,
+        "webLogin": s.webLogin,
+        "autoAnalysisEnabled": s.auto_analysis_enabled,
+        "autoAnalysisMinChangeGb": s.auto_analysis_min_change_gb,
+        "autoAnalysisMaxLoadPercent": s.auto_analysis_max_load_percent,
+        "llmTagsEnabled": s.llm_tags_enabled,
     }))
     .into_response()
 }
@@ -60,6 +66,8 @@ pub(crate) async fn api_settings_put(State(st): State<SharedState>, body: Option
     if let Some(v) = b("rulesPaused") { db::set_setting(&conn, "rulesPaused", &v.to_string()); }
     if let Some(v) = b("watchNetworkChanges") { db::set_setting(&conn, "watchNetworkChanges", &v.to_string()); }
     if let Some(v) = b("notifyProblems") { db::set_setting(&conn, "notifyProblems", &v.to_string()); }
+    if let Some(v) = b("notifyRules") { db::set_setting(&conn, "notifyRules", &v.to_string()); }
+    if let Some(v) = b("notifyCritTemp") { db::set_setting(&conn, "notifyCritTemp", &v.to_string()); }
     if let Some(v) = b("notifyFreeSpace") { db::set_setting(&conn, "notifyFreeSpace", &v.to_string()); }
     if let Some(v) = n("logRetentionDays") { db::set_setting(&conn, "logRetentionDays", &v.round().clamp(1.0, 365.0).to_string()); }
     if let Some(v) = n("historyIntervalMin") { db::set_setting(&conn, "historyIntervalMin", &v.round().clamp(2.0, 60.0).to_string()); }
@@ -70,6 +78,18 @@ pub(crate) async fn api_settings_put(State(st): State<SharedState>, body: Option
         db::set_setting(&conn, "trayDisksMode", if v == "issues" { "issues" } else { "all" });
     }
     // обновления и обслуживание базы
+    if let Some(v) = b("autoAnalysisEnabled") {
+        db::set_setting(&conn, "autoAnalysisEnabled", &v.to_string());
+    }
+    if let Some(v) = n("autoAnalysisMinChangeGb") {
+        db::set_setting(&conn, "autoAnalysisMinChangeGb", &v.to_string());
+    }
+    if let Some(v) = b("llmTagsEnabled") {
+        db::set_setting(&conn, "llmTagsEnabled", &v.to_string());
+    }
+    if let Some(v) = n("autoAnalysisMaxLoadPercent") {
+        db::set_setting(&conn, "autoAnalysisMaxLoadPercent", &v.to_string());
+    }
     if let Some(v) = b("autoUpdateCheck") { db::set_setting(&conn, "autoUpdateCheck", &v.to_string()); }
     if let Some(v) = b("backupAuto") { db::set_setting(&conn, "backupAuto", &v.to_string()); }
     if let Some(v) = body.get("backupFreq").and_then(|x| x.as_str()) {
@@ -134,6 +154,9 @@ pub(crate) async fn api_settings_put(State(st): State<SharedState>, body: Option
     if let Some(v) = b("localApiEnabled") { db::set_setting(&conn, "localApiEnabled", &v.to_string()); }
     // MCP-сервер (п.3.3): отдельный ручной переключатель
     if let Some(v) = b("mcpEnabled") { db::set_setting(&conn, "mcpEnabled", &v.to_string()); }
+            if let Some(v) = b("mcpReadOnly") {
+                db::set_setting(&conn, "mcpReadOnly", &v.to_string());
+            }
     // веб-интерфейс целиком (п.4): false = headless «только DWM»
     if let Some(v) = b("webEnabled") { db::set_setting(&conn, "webEnabled", &v.to_string()); }
     // белый список IP веб-доступа (п.3.4): массив строк "IP" или "IP/маска";
@@ -448,4 +471,33 @@ pub(crate) async fn api_net_linked_set(State(st): State<SharedState>, body: Opti
         db::log_event(&conn, "system", "info", &format!("Политика EnableLinkedConnections: {}", if on { "включена" } else { "выключена" }), None);
     }
     Json(json!({ "ok": true, "enabled": on })).into_response()
+}
+
+
+/// Сохранённые учётные данные сетевых серверов (без паролей).
+pub(crate) async fn api_net_creds_get() -> Response {
+    Json(json!(crate::netcreds::list())).into_response()
+}
+
+/// Добавить/обновить учётные данные сервера (с проверкой подключения).
+pub(crate) async fn api_net_creds_set(body: Option<Json<Value>>) -> Response {
+    let Json(body) = body.unwrap_or(Json(json!({})));
+    let host = body.get("host").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+    let user = body.get("user").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+    let password = body.get("password").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+    let test = body.get("test").and_then(|v| v.as_bool()).unwrap_or(true);
+    match crate::netcreds::store(&host, &user, &password, test) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => bad(&e),
+    }
+}
+
+/// Удалить учётные данные сервера.
+pub(crate) async fn api_net_creds_del(body: Option<Json<Value>>) -> Response {
+    let Json(body) = body.unwrap_or(Json(json!({})));
+    let Some(host) = body.get("host").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) else {
+        return bad("Сервер не указан");
+    };
+    crate::netcreds::remove(host);
+    Json(json!({ "ok": true })).into_response()
 }

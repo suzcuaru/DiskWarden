@@ -16,15 +16,17 @@ mod index;
 mod logs;
 mod mon;
 mod maint;
+mod notifications;
 mod pack;
-mod space;
+pub mod space;
+mod space_queue;
 mod system;
 
 use archive::{api_archive_delete, api_archive_engine, api_archive_get, api_archive_post, api_archive_preview, api_archive_put, api_archive_run, api_archive_source_preview, api_archive_versions, api_archive_versions_restore, api_dup_delete, api_dup_ignore, api_dup_ignored, api_dup_scan, api_dup_unignore};
 use pack::{api_pack_install, api_pack_install_github, api_pack_install_status};
-use auth::{api_access, api_access_apikey, api_admin_reset, api_auth_login, api_auth_logout, is_authenticated, is_public_read};
+use auth::{api_access, api_access_apikey, api_admin_reset, api_auth_login, api_auth_logout, is_authenticated};
 use cleanup::{api_cleanup_progress, api_cleanup_quick, api_cleanup_run, api_cleanup_scan, api_junk_categories, api_rule_delete, api_rule_put, api_rule_run, api_rules_get, api_rules_post};
-use disks::{api_disk_activity, api_disk_analytics, api_disk_details, api_disk_temps, api_state};
+use disks::{api_disk_activity, api_disk_analytics, api_disk_details, api_disk_remembered_delete, api_disk_temps, api_state};
 use dto::settings_dto;
 pub use dto::settings_dto as settings_dto_pub;
 
@@ -38,8 +40,9 @@ use index::{
 use logs::{api_logs_delete, api_logs_export, api_logs_get};
 use maint::{api_maintenance_backup, api_maintenance_backup_delete, api_maintenance_backup_restore, api_maintenance_compact, api_maintenance_get, api_maintenance_summarize};
 use mon::{api_monitor_approve, api_monitor_delete, api_monitors, api_v1_disk, api_v1_disks, api_v1_logs, api_v1_overview, api_v1_pair, api_v1_ping};
-use space::{api_space_browse, api_space_cancel, api_space_compress, api_space_delete, api_space_exts, api_space_exts_dir, api_space_list, api_space_move, api_space_open, api_space_progress, api_space_scan};
-use system::{api_app_exit, api_service_restart, api_service_status, api_app_open, api_app_window, api_locales, api_locale_dict, api_net_linked, api_net_linked_set, api_open_url, api_pick_folder, api_pick_file, api_root, api_settings_get, api_settings_put, api_settings_export, api_tray_hide, api_update_check, api_update_install, api_update_status};
+use space::{api_space_browse, api_space_cancel, api_space_compress, api_space_exts, api_space_exts_dir, api_space_list, api_space_move, api_space_open, api_space_progress, api_space_result, api_space_scan};
+use space_queue::{api_space_delete, api_space_delete_cancel, api_space_delete_state};
+use system::{api_app_exit, api_service_restart, api_service_status, api_app_open, api_app_window, api_locales, api_locale_dict, api_net_linked, api_net_linked_set, api_open_url, api_pick_folder, api_pick_file, api_root, api_settings_get, api_settings_put, api_settings_export, api_tray_hide, api_update_check, api_update_install, api_update_status, api_net_creds_get, api_net_creds_set, api_net_creds_del};
 
 use crate::db::Db;
 use axum::extract::{ConnectInfo, State};
@@ -66,6 +69,8 @@ pub struct AppState {
     pub app: Option<GuiApp>,
     /// сеансы полного доступа из сети
     pub sessions: crate::webaccess::Sessions,
+    /// защита входа от подбора (блокировка на 5 часов, в памяти)
+    pub login: crate::webaccess::LoginGuard,
     /// заявки мониторов на сопряжение (ожидание подтверждения пользователем)
     pub pending: crate::monauth::PendingPairs,
     /// использованные nonce подписанных запросов (анти-replay)
@@ -101,7 +106,7 @@ fn with_cors(mut resp: Response) -> Response {
 ///  - из сети без пароля — только чтение.
 pub async fn gate(
     State(st): State<SharedState>,
-    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
+    ConnectInfo(peer): ConnectInfo<crate::tls::PeerAddr>,
     mut req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
@@ -186,24 +191,31 @@ pub async fn gate(
         )
             .into_response();
     }
-    // локальный API выключен: localhost отвечает по тем же правилам, что и сеть
-    // (нужен пароль для полного доступа)
-    let full = (is_loop && s.local_api_enabled) || is_authenticated(&st, req.headers());
+    // MCP-сервер остаётся доступен с localhost без входа в веб-панель
+    if path == "/api/mcp" && is_loop && s.mcp_enabled {
+        req.extensions_mut().insert(Access::Full);
+        return next.run(req).await;
+    }
+    let is_login = path == "/api/auth/login" && method == axum::http::Method::POST;
+    let is_logout = path == "/api/auth/logout" && method == axum::http::Method::POST;
+    let authed = is_authenticated(&st, req.headers());
+    if !authed && !is_login && !is_logout {
+        if path.starts_with("/api/") {
+            return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "требуется авторизация" }))).into_response();
+        }
+        // До входа не отдаём ни интерфейс, ни статику — только страницу входа.
+        return crate::web_login::page();
+    }
     // интерфейс открыт и опрашивает API — служба работает в полном темпе,
     // а не в щадящем режиме «приложение закрыто»
-    if full && path.starts_with("/api/") {
+    if authed && path.starts_with("/api/") {
         crate::presence::touch();
     }
-    req.extensions_mut().insert(if full { Access::Full } else { Access::ReadOnly });
-    if !full && path.starts_with("/api/") && path != "/api/auth/login" && !is_public_read(&method, &path) {
-        return (StatusCode::FORBIDDEN, Json(json!({ "error": "только просмотр: введите пароль для полного доступа" }))).into_response();
-    }
+    req.extensions_mut().insert(Access::Full);
     let mut resp = next.run(req).await;
-    resp.headers_mut()
-        .insert("x-diskwarden-access", header::HeaderValue::from_static(if full { "full" } else { "readonly" }));
+    resp.headers_mut().insert("x-diskwarden-access", header::HeaderValue::from_static("full"));
     resp
 }
-
 pub type SharedState = Arc<AppState>;
 
 pub(crate) fn err(msg: &str, status: StatusCode) -> Response {
@@ -308,6 +320,7 @@ pub async fn dispatch_api(state: &SharedState, method: &str, path_with_query: &s
     // локальный клиент — полный доступ (эквивалент loopback в gate)
     let mut req = req;
     req.extensions_mut().insert(Access::Full);
+    req.extensions_mut().insert(axum::extract::ConnectInfo(crate::tls::PeerAddr(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))));
     match app.oneshot(req).await {
         Ok(resp) => {
             let status = resp.status().as_u16();
@@ -318,10 +331,89 @@ pub async fn dispatch_api(state: &SharedState, method: &str, path_with_query: &s
     }
 }
 
+/// Запрос веб-службы к backend по пайпу IPC.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebRequestDto {
+    pub method: String,
+    pub path: String,
+    #[serde(default)]
+    pub headers: Vec<(String, String)>,
+    #[serde(default)]
+    pub body_b64: String,
+    #[serde(default)]
+    pub peer_ip: String,
+    #[serde(default)]
+    pub peer_port: u16,
+}
+
+/// Ответ backend веб-службе по пайпу IPC.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebResponseDto {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body_b64: String,
+}
+
+/// Выполнить один веб-запрос (веб-служба → пайп IPC → сюда).
+/// В отличие от dispatch_api проходит полный router со шлюзом gate:
+/// проверка webEnabled, белый список IP, авторизация, статика и страница входа.
+/// Возвращает (статус, заголовки ответа, тело).
+pub async fn dispatch_web(
+    state: &SharedState,
+    method: &str,
+    path_with_query: &str,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    peer: std::net::SocketAddr,
+) -> (u16, Vec<(String, String)>, Vec<u8>) {
+    use tower::ServiceExt;
+    let app = router(state.clone());
+    let uri: axum::http::Uri = match format!("http://localhost{path_with_query}").parse() {
+        Ok(u) => u,
+        Err(_) => return (400, Vec::new(), serde_json::json!({ "error": "неверный путь" }).to_string().into_bytes()),
+    };
+    let method: axum::http::Method = match method.parse() {
+        Ok(m) => m,
+        Err(_) => return (400, Vec::new(), serde_json::json!({ "error": "неверный метод" }).to_string().into_bytes()),
+    };
+    let mut builder = axum::extract::Request::builder().method(method).uri(uri);
+    if let Some(hs) = builder.headers_mut() {
+        for (k, v) in headers {
+            if let (Ok(name), Ok(val)) = (
+                axum::http::HeaderName::try_from(k.as_str()),
+                axum::http::HeaderValue::from_str(&v),
+            ) {
+                hs.append(name, val);
+            }
+        }
+    }
+    let mut req = match builder.body(axum::body::Body::from(body)) {
+        Ok(r) => r,
+        Err(_) => return (400, Vec::new(), serde_json::json!({ "error": "неверный запрос" }).to_string().into_bytes()),
+    };
+    req.extensions_mut().insert(axum::extract::ConnectInfo(crate::tls::PeerAddr(peer)));
+    match app.oneshot(req).await {
+        Ok(resp) => {
+            let status = resp.status().as_u16();
+            let hdrs = resp
+                .headers()
+                .iter()
+                .filter_map(|(k, v)| v.to_str().ok().map(|s| (k.as_str().to_string(), s.to_string())))
+                .collect::<Vec<_>>();
+            let bytes = axum::body::to_bytes(resp.into_body(), 256 * 1024 * 1024).await.unwrap_or_default();
+            (status, hdrs, bytes.to_vec())
+        }
+        Err(_) => (500, Vec::new(), serde_json::json!({ "error": "внутренняя ошибка службы" }).to_string().into_bytes()),
+    }
+}
+
 fn api_routes() -> Router<SharedState> {
     let api = Router::new()
         .route("/", get(api_root))
         .route("/state", get(api_state))
+        .route("/disks/remembered", delete(api_disk_remembered_delete))
         .route("/disks/{id}", get(api_disk_details))
         .route("/disks/{id}/activity", get(api_disk_activity))
         .route("/disks/{id}/temps", get(api_disk_temps))
@@ -374,6 +466,7 @@ fn api_routes() -> Router<SharedState> {
         .route("/pick-folder", post(api_pick_folder))
         .route("/pick-file", post(api_pick_file))
         .route("/net/linked", get(api_net_linked).post(api_net_linked_set))
+                .route("/net/creds", get(api_net_creds_get).post(api_net_creds_set).delete(api_net_creds_del))
         .route("/open-url", post(api_open_url))
         .route("/update/check", get(api_update_check))
         .route("/update/install", post(api_update_install))
@@ -381,6 +474,9 @@ fn api_routes() -> Router<SharedState> {
         .route("/space/browse", post(api_space_browse))
         .route("/space/scan", post(api_space_scan))
         .route("/space/progress", get(api_space_progress))
+        .route("/space/result", get(api_space_result))
+        .route("/space/delete-state", get(api_space_delete_state))
+        .route("/space/delete-cancel", post(api_space_delete_cancel))
         .route("/space/cancel", post(api_space_cancel))
         .route("/space/list", get(api_space_list))
         .route("/space/exts", get(api_space_exts))
@@ -397,6 +493,7 @@ fn api_routes() -> Router<SharedState> {
         .route("/maintenance/summarize", post(api_maintenance_summarize))
         .route("/index/{disk_id}", put(api_index_put))
         .route("/index/{disk_id}/scan", post(api_index_scan))
+        .route("/notifications/poll", get(notifications::api_notifications_poll))
         .route("/logs", get(api_logs_get).delete(api_logs_delete))
         .route("/logs/export", get(api_logs_export))
         .route("/admin/reset", post(api_admin_reset))
@@ -441,9 +538,18 @@ pub async fn serve(state: SharedState) -> std::io::Result<u16> {
     };
     let port = listener.local_addr()?.port();
     state.port.store(port, std::sync::atomic::Ordering::SeqCst);
+    let acceptor = crate::tls::acceptor().map_err(|e| {
+        eprintln!("DiskWarden: не удалось подготовить HTTPS-сертификат: {e}");
+        std::io::Error::new(std::io::ErrorKind::Other, e)
+    })?;
+    let tls_listener = crate::tls::TlsListener::new(listener, acceptor);
     let app = router(state);
     let handle = tokio::spawn(async move {
-        let _ = axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await;
+        let _ = axum::serve(tls_listener, app.into_make_service_with_connect_info::<crate::tls::PeerAddr>()).await;
+    });
+    // доверие собственному сертификату на этом ПК (в фоне, чтобы не тормозить старт)
+    std::thread::spawn(|| {
+        let _ = crate::tls::install_trust();
     });
     tokio::spawn(async move {
         let _ = handle.await;
@@ -468,6 +574,7 @@ mod tests {
             started_at: crate::db::now_ms(),
             app: None,
             sessions: Sessions::default(),
+            login: Default::default(),
             pending: PendingPairs::default(),
             nonces: NonceCache::default(),
             port: Arc::new(AtomicU16::new(0)),

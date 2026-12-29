@@ -157,7 +157,7 @@ fn task_is_current(exe: &str) -> bool {
 /// Привести задачу в соответствие с настройкой. Вызывается при старте клиента.
 /// Пересоздаёт задачу только если она устарела — без «переписывания при каждом
 /// запуске» (такое поведение антивирусы считают подозрительным).
-#[cfg(windows)]
+#[cfg(all(windows, feature = "gui"))]
 fn sync_task_impl(want: bool) {
     let Ok(exe) = std::env::current_exe() else { return };
     let exe = exe.display().to_string();
@@ -177,20 +177,6 @@ pub fn sync_task() {
     if let Some(s) = ipc::settings() {
         sync_task_impl(s.autostart);
     }
-}
-
-/// Привести задачу к настройке из локальной БД — режим без окна (Server 2012/2012 R2,
-/// `/HEADLESS`, сборка без GUI): своей службы там нет, IPC недоступен.
-#[cfg(windows)]
-pub fn sync_task_from_db() {
-    // отладочная принудительная ветка (DW_FORCE_TIER) не трогает задачу пользователя
-    if std::env::var("DW_FORCE_TIER").is_ok() {
-        return;
-    }
-    let conn = crate::db::open();
-    let want = crate::db::get_settings(&conn).autostart;
-    drop(conn);
-    sync_task_impl(want);
 }
 
 #[cfg(all(windows, feature = "gui"))]

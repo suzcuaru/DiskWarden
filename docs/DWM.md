@@ -89,24 +89,30 @@ Content-Type: application/json
 
 ## Установка службы и первичные настройки
 
-Установщик службы (`installer/DiskWardenService.nsi`, сборка
-`scripts/build-service-installer.ps1`) на странице «Настройки службы» спрашивает:
+Единый установщик (`installer/DiskWarden.nsi`) на странице «Параметры службы»
+спрашивает:
 
 - доступ к веб-интерфейсу из локальной сети (`lanAccess`);
+- порт веб-службы (`webPort`, по умолчанию `8477`);
 - пароль веб-интерфейса (`webPassword`, хранится только как хэш);
 - включить API для DWM (`apiEnabled`);
-- сервер DWM (`dwmServer`).
+- включить MCP-сервер (`mcpEnabled`);
+- сервер DWM (`dwmServer`);
+- белый список IP (`webWhitelist`).
 
-Параметры пишутся в `%ProgramData%\DiskWarden\install-settings.ini`
-(`ключ=значение`, по строке, `#`/`;` — комментарии). При первом старте службы
-`dwm::apply_install_settings` применяет их к БД, при необходимости сразу создаёт
-правило брандмауэра (`webaccess::set_firewall_rule`) и **удаляет** ini-файл.
-Пароль преобразуется в `webPasswordHash` функцией `webaccess::hash_password`.
+Параметры при свежей установке пишутся в
+`%ProgramData%\DiskWarden\install-settings.ini` (`ключ=значение`, по строке,
+`#`/`;` — комментарии; при обновлении файл не создаётся — настройки пользователя
+сохраняются). При первом старте службы `dwm::apply_install_settings` применяет их
+к БД, при необходимости сразу создаёт правило брандмауэра
+(`webaccess::set_firewall_rule`) и **удаляет** ini-файл. Пароль преобразуется в
+`webPasswordHash` функцией `webaccess::hash_password`.
 
-Приложение на Windows 10/11 при установке поднимает службу
-(`DiskWarden.exe --install-service`). На Windows 8/8.1 и Server 2012/2012 R2
-используется отдельный установщик службы (окно там невозможно, см.
-`WINDOWS-COMPAT.md`).
+Установщик ставит две службы: ядро `DiskWardenService` (`--service`) и веб
+`DiskWardenWebService` (`--web-service`) — обе из `DiskWardenService.exe`
+(сборка без GUI). На Windows 8/8.1 и Server 2012/2012 R2 окно не ставится, режим
+только веб-интерфейс (см. `WINDOWS-COMPAT.md`). На Server Core — службы без окна,
+трея и WebView2.
 
 ## Проверка
 

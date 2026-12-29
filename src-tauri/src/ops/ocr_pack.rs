@@ -878,12 +878,20 @@ mod tests {
         let _lock = testkit::ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let base = env_setup("ocr-pack-miss");
         let zip_path = base.join("pack.zip");
-        make_pack_zip(&zip_path, false, false); // нет mmproj и PACK.json
+        // вес-файл llama-server.exe отсутствует — установка должна падать
+        {
+            let f = std::fs::File::create(&zip_path).unwrap();
+            let mut w = zip::ZipWriter::new(f);
+            let opts = zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            w.start_file(MODEL_GGUF, opts.clone()).unwrap();
+            w.write_all(b"GGUF-fake-model").unwrap();
+            w.finish().unwrap();
+        }
         testkit::with_env("ProgramData", &base.to_string_lossy(), || {
             testkit::with_env("APPDATA", &base.join("appdata-none").to_string_lossy(), || {
                 let conn = db::open();
                 let err = pack_install(&conn, &zip_path.to_string_lossy(), None).unwrap_err();
-                assert!(err.contains(MMPROJ_GGUF), "ожидали список недостающего: {err}");
+                assert!(err.contains(SERVER_EXE), "ожидали список недостающего: {err}");
                 assert!(!pack_dir().exists(), "каталог пака при неудаче не остаётся");
                 assert_eq!(status_dto(&conn).status, "not-installed");
             });
@@ -972,7 +980,7 @@ mod tests {
         let req = build_ocr_request("image/png", "QUJD");
         assert!(req.contains("\"temperature\":0") || req.contains("\"temperature\": 0"));
         assert!(req.contains("data:image/png;base64,QUJD"));
-        let ok = parse_ocr_response(r#"{"choices":[{"message":{"content":"текст со скана"}}"]}"#).unwrap();
+        let ok = parse_ocr_response(r#"{"choices":[{"message":{"content":"текст со скана"}}]}"#).unwrap();
         assert_eq!(ok, "текст со скана");
         let arr = parse_ocr_response(r#"{"choices":[{"message":{"content":[{"type":"text","text":"а"},{"type":"text","text":"б"}]}}]}"#).unwrap();
         assert_eq!(arr, "а\nб");

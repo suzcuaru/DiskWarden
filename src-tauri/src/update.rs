@@ -82,11 +82,20 @@ fn fetch_release() -> Result<Release, String> {
     let v: serde_json::Value = serde_json::from_slice(&meta).map_err(|e| format!("ответ GitHub не JSON: {e}"))?;
     let tag = v["tag_name"].as_str().ok_or("в ответе GitHub нет тега релиза")?.trim().trim_start_matches('v').to_string();
     let html_url = v["html_url"].as_str().unwrap_or("https://github.com/suzcuaru/DiskWarden/releases").to_string();
-    let name = format!("DiskWarden-Setup-{tag}.exe");
-    let asset = v["assets"]
-        .as_array()
-        .and_then(|a| a.iter().find(|a| a["name"].as_str() == Some(name.as_str())))
-        .ok_or_else(|| format!("в релизе нет файла {name}"))?;
+    // Единый установщик сам определяет редакцию и режим ОС. Старые имена
+    // (Desktop/Server) оставлены как запасной вариант для прежних релизов.
+    let names = [
+        format!("DiskWarden-Setup-{tag}.exe"),
+        format!("DiskWarden-Desktop-Setup-{tag}.exe"),
+        format!("DiskWarden-Server-Setup-{tag}.exe"),
+    ];
+    let assets = v["assets"].as_array();
+    let found = names.iter().find_map(|name| {
+        assets
+            .and_then(|a| a.iter().find(|a| a["name"].as_str() == Some(name.as_str())))
+            .map(|a| (name.clone(), a))
+    });
+    let (name, asset) = found.ok_or_else(|| format!("в релизе нет файла {}", names[0]))?;
     let url = asset["browser_download_url"].as_str().ok_or("у файла релиза нет ссылки")?.to_string();
     let size = asset["size"].as_i64().unwrap_or(0);
     Ok(Release { tag, html_url, setup_name: name, setup_url: url, size })

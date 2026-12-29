@@ -15,27 +15,10 @@
   },
   "bundle": {
     "active": true,
-    "targets": [
-      "nsis"
-    ],
+    "targets": ["deb", "appimage"],
     "icon": [
       "icons/icon.ico"
     ],
-    "windows": {
-      "webviewInstallMode": {
-        "type": "embedBootstrapper"
-      },
-      "nsis": {
-        "installMode": "perMachine",
-        "installerHooks": "./installer.nsh",
-        "displayLanguageSelector": true,
-        "languages": ["Russian", "English"],
-        "customLanguageFiles": {
-          "Russian": "nsis-languages/Russian.nsh",
-          "English": "nsis-languages/English.nsh"
-        }
-      }
-    },
     "publisher": "SuzucaRU",
     "copyright": "© 2026 SuzucaRU",
     "longDescription": "DiskWarden — менеджер дисков: реальные тома, SMART, очистка, индексация",

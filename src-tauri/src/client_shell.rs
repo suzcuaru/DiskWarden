@@ -243,11 +243,11 @@ pub fn background_color(dark: bool) -> tauri::window::Color {
 /// (`POST /api/app/theme`).
 /// dark / light — как задано; «Как в системе» — по реестру Windows.
 pub fn theme_is_dark() -> bool {
-    let conn = crate::db::open();
-    let theme = crate::db::get_settings(&conn).theme;
-    match theme.as_str() {
-        "light" => false,
-        "dark" => true,
+    // Тонкий клиент не открывает БД: настройку темы отдаёт служба по IPC.
+    let theme = crate::ipc::settings().map(|s| s.theme);
+    match theme.as_deref() {
+        Some("light") => false,
+        Some("dark") => true,
         _ => !system_uses_light_theme(),
     }
 }

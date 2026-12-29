@@ -32,6 +32,40 @@ pub enum Tier {
     Unsupported,
 }
 
+/// Профиль установки/работы ОС (для единого установщика и режимов запуска):
+///  DesktopFull    — Windows 10/11, Windows Server 2016+ с рабочим столом:
+///                   служба + веб-служба + окно (GUI) + трей + WebView2;
+///  ServerCore     — Windows Server 2016+ без оболочки (Server Core):
+///                   служба + веб-служба, без окна/трея/WebView2;
+///  LegacyWebOnly  — Windows 8/8.1, Server 2012/2012 R2: только веб-режим;
+///  Unsupported    — Windows 7 / Server 2008 R2 и старше (не запускается).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Profile {
+    DesktopFull,
+    ServerCore,
+    LegacyWebOnly,
+    Unsupported,
+}
+
+impl Profile {
+    /// Нужно ли ставить/запускать оконный клиент (GUI, трей, WebView2).
+    pub fn has_gui(self) -> bool {
+        self == Profile::DesktopFull
+    }
+    /// Нужен ли веб-режим (веб-служба): есть везде, кроме Unsupported.
+    pub fn has_web(self) -> bool {
+        self != Profile::Unsupported
+    }
+    pub fn key(self) -> &'static str {
+        match self {
+            Profile::DesktopFull => "desktop",
+            Profile::ServerCore => "server-core",
+            Profile::LegacyWebOnly => "legacy-web",
+            Profile::Unsupported => "unsupported",
+        }
+    }
+}
+
 impl Tier {
     /// Окно программы на этой ОС невозможно — работаем без окна.
     #[cfg_attr(not(feature = "gui"), allow(dead_code))]
@@ -158,30 +192,149 @@ fn reg_string(value: windows::core::PCWSTR) -> Option<String> {
     if s.is_empty() { None } else { Some(s) }
 }
 
-/// Человекочитаемое имя ОС для телеметрии DWM: «Windows 11 24H2», «Windows 10 22H2» и т.п.
+/// Windows Server? ProductType из GetVersionExW (1 = рабочая станция) или
+/// ProductName в реестре («Windows Server ...»). На современных Windows
+/// ProductName у клиентских ОС не содержит «Server»; у серверных — содержит.
+#[cfg(windows)]
+pub fn is_server() -> bool {
+    let name = reg_string(w!("ProductName")).unwrap_or_default();
+    if name.to_ascii_lowercase().starts_with("windows server") {
+        return true;
+    }
+    product_type() != 1
+}
+
+/// ProductType из `ProductOptions\ProductType`: 1 — рабочая станция (WinNT),
+/// 2 — сервер (ServerNT / LanmanNT). GetVersionExW здесь не используем: без
+/// манифеста он врёт, а поле wProductType есть только у OSVERSIONINFOEXW.
+#[cfg(windows)]
+fn product_type() -> u32 {
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
+
+    let mut buf = [0u16; 32];
+    let mut size = (buf.len() as u32) * 2;
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            w!("SYSTEM\\CurrentControlSet\\Control\\ProductOptions"),
+            w!("ProductType"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+            Some(&mut size),
+        )
+    };
+    if rc != ERROR_SUCCESS {
+        return 1;
+    }
+    let len = (size as usize / 2).min(buf.len());
+    let s = String::from_utf16_lossy(&buf[..len]);
+    let s = s.trim_end_matches('\0').trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("WinNT") { 1 } else { 2 }
+}
+
+/// Server Core (без графической оболочки): InstallationType = "Server Core"
+/// в HKLM\...\CurrentVersion (есть с Server 2012).
+#[cfg(windows)]
+pub fn is_server_core() -> bool {
+    if !is_server() {
+        return false;
+    }
+    reg_string(w!("InstallationType"))
+        .map(|s| s.eq_ignore_ascii_case("Server Core"))
+        .unwrap_or(false)
+}
+
+/// Профиль текущей ОС.
+pub fn profile() -> Profile {
+    #[cfg(windows)]
+    {
+        match tier() {
+            Tier::Unsupported => Profile::Unsupported,
+            Tier::Legacy => Profile::LegacyWebOnly,
+            Tier::Modern => {
+                if is_server() && is_server_core() {
+                    Profile::ServerCore
+                } else {
+                    Profile::DesktopFull
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        Profile::DesktopFull
+    }
+}
+
+/// Имя серверной ОС по номеру сборки (Windows Server 2016+).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn server_name_for_build(build: u32) -> Option<&'static str> {
+    match build {
+        26100.. => Some("Windows Server 2025"),
+        20348..=26099 => Some("Windows Server 2022"),
+        17763..=20347 => Some("Windows Server 2019"),
+        14393..=17762 => Some("Windows Server 2016"),
+        _ => None,
+    }
+}
+
+/// Чистое вычисление человекочитаемого имени ОС (тестируется без реестра).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn friendly_name_for(server: bool, server_core: bool, build: u32, ver: (u32, u32), display: &str) -> String {
+    let name: String = if server {
+        let base = match server_name_for_build(build) {
+            Some(s) => s.to_string(),
+            None => match ver {
+                (6, 3) => "Windows Server 2012 R2".into(),
+                (6, 2) => "Windows Server 2012".into(),
+                (6, 1) => "Windows Server 2008 R2".into(),
+                (6, 0) => "Windows Server 2008".into(),
+                _ => "Windows Server".into(),
+            },
+        };
+        if server_core {
+            format!("{base} Core")
+        } else {
+            base
+        }
+    } else if build >= 22000 {
+        "Windows 11".into()
+    } else if build >= 10240 {
+        "Windows 10".into()
+    } else {
+        match ver {
+            (6, 3) => "Windows 8.1".into(),
+            (6, 2) => "Windows 8".into(),
+            (6, 1) => "Windows 7".into(),
+            _ => "Windows".into(),
+        }
+    };
+    if display.is_empty() {
+        name
+    } else {
+        format!("{name} {display}")
+    }
+}
+
+#[cfg(windows)]
+fn registry_build() -> u32 {
+    reg_string(w!("CurrentBuildNumber"))
+        .and_then(|s| s.parse::<u32>().ok())
+        .or_else(|| reg_dword(w!("CurrentBuildNumber")))
+        .unwrap_or(0)
+}
+
+/// Человекочитаемое имя ОС для телеметрии DWM: «Windows 11 24H2»,
+/// «Windows Server 2022 21H2», «Windows Server 2016 Core» и т.п.
 /// На прочих платформах — «os arch».
 pub fn friendly_name() -> String {
     #[cfg(windows)]
     {
-        let build = reg_dword(w!("CurrentBuildNumber")).unwrap_or(0);
+        let build = registry_build();
         let display = reg_string(w!("DisplayVersion")).unwrap_or_default();
-        let name = if build >= 22000 {
-            "Windows 11"
-        } else if build >= 10240 {
-            "Windows 10"
-        } else {
-            match get_version() {
-                (6, 3) => "Windows 8.1",
-                (6, 2) => "Windows 8",
-                (6, 1) => "Windows 7",
-                _ => "Windows",
-            }
-        };
-        if display.is_empty() {
-            name.to_string()
-        } else {
-            format!("{name} {display}")
-        }
+        friendly_name_for(is_server(), is_server_core(), build, get_version(), &display)
     }
     #[cfg(not(windows))]
     {
@@ -229,7 +382,7 @@ pub fn legacy_notice(url: &str) {
 Браузеры этой системы (Internet Explorer, Edge 109) отображают интерфейс неправильно. \
 Чтобы работать с другого компьютера:\n\
 1. Запустите от имени администратора:  DiskWarden.exe --lan on\n\
-2. Откройте в современном браузере  http://<адрес сервера>:<порт>/\n\n\
+2. Откройте в современном браузере  https://<адрес сервера>:<порт>/\n\n\
 DiskWarden runs without a window on this Windows version. Open {url} in a modern \
 browser (from another computer: run \"DiskWarden.exe --lan on\" as administrator)."
     );
@@ -287,5 +440,31 @@ mod tests {
         assert_eq!(tier_of((6, 2)), Tier::Legacy);
         assert_eq!(tier_of((6, 1)), Tier::Unsupported);
         assert_eq!(tier_of((6, 0)), Tier::Unsupported);
+    }
+
+    #[test]
+    fn friendly_names_server_and_desktop() {
+        // серверные сборки не должны называться Windows 10/11
+        assert_eq!(friendly_name_for(true, false, 14393, (10, 0), "1607"), "Windows Server 2016 1607");
+        assert_eq!(friendly_name_for(true, false, 17763, (10, 0), "1809"), "Windows Server 2019 1809");
+        assert_eq!(friendly_name_for(true, false, 20348, (10, 0), "21H2"), "Windows Server 2022 21H2");
+        assert_eq!(friendly_name_for(true, false, 26100, (10, 0), "24H2"), "Windows Server 2025 24H2");
+        assert_eq!(friendly_name_for(true, true, 14393, (10, 0), ""), "Windows Server 2016 Core");
+        assert_eq!(friendly_name_for(true, false, 9600, (6, 3), ""), "Windows Server 2012 R2");
+        assert_eq!(friendly_name_for(true, false, 9200, (6, 2), ""), "Windows Server 2012");
+        assert_eq!(friendly_name_for(false, false, 22631, (10, 0), "23H2"), "Windows 11 23H2");
+        assert_eq!(friendly_name_for(false, false, 19045, (10, 0), "22H2"), "Windows 10 22H2");
+        assert_eq!(friendly_name_for(false, false, 9600, (6, 3), ""), "Windows 8.1");
+        assert_eq!(friendly_name_for(false, false, 9200, (6, 2), ""), "Windows 8");
+    }
+
+    #[test]
+    fn profiles_map_to_capabilities() {
+        assert!(Profile::DesktopFull.has_gui() && Profile::DesktopFull.has_web());
+        assert!(!Profile::ServerCore.has_gui() && Profile::ServerCore.has_web());
+        assert!(!Profile::LegacyWebOnly.has_gui() && Profile::LegacyWebOnly.has_web());
+        assert!(!Profile::Unsupported.has_gui() && !Profile::Unsupported.has_web());
+        assert_eq!(Profile::DesktopFull.key(), "desktop");
+        assert_eq!(Profile::LegacyWebOnly.key(), "legacy-web");
     }
 }

@@ -50,6 +50,8 @@ pub struct VolumeMeta {
     pub serial: String,
     pub media_type: String, // SSD | HDD | SCM | ""
     pub bus_type: Option<u16>, // шина из MSFT_PhysicalDisk (17 = NVMe)
+    /// Скрытый раздел (MSFT_Partition.IsHidden или GPT-атрибут Hidden)
+    pub hidden: bool,
 }
 
 static WMI_CACHE: Mutex<Option<(Instant, HashMap<String, VolumeMeta>)>> = Mutex::new(None);
@@ -117,6 +119,14 @@ fn query_wmi_meta() -> Option<HashMap<String, VolumeMeta>> {
         BusType: Option<u16>,
         Model: Option<String>,
     }
+    #[derive(Deserialize)]
+    #[allow(non_snake_case)]
+    struct MsftPartition {
+        AccessPaths: Option<Vec<String>>,
+        DriveLetter: Option<String>,
+        IsHidden: Option<bool>,
+        GptAttributes: Option<u64>,
+    }
 
     let com = COMLibrary::new().ok()?;
     let wmi = WMIConnection::new(com).ok()?;
@@ -153,7 +163,30 @@ fn query_wmi_meta() -> Option<HashMap<String, VolumeMeta>> {
         };
         let serial = d.SerialNumber.clone().unwrap_or_default();
         let bus_type = m.and_then(|x| x.BusType);
-        drive_meta.insert(idx, VolumeMeta { model, serial: serial.trim().to_string(), media_type: media, bus_type });
+        drive_meta.insert(idx, VolumeMeta { model, serial: serial.trim().to_string(), media_type: media, bus_type, hidden: false });
+    }
+    // Скрытые разделы (например, служебный/чужой раздел без буквы или с буквой):
+    // IsHidden либо GPT-атрибут Hidden (бит 62 = 0x4000_0000_0000_0000).
+    let parts: Vec<MsftPartition> = storage
+        .raw_query("SELECT AccessPaths, DriveLetter, IsHidden, GptAttributes FROM MSFT_Partition")
+        .unwrap_or_default();
+    let mut hidden_letters: std::collections::HashSet<char> = std::collections::HashSet::new();
+    for p in &parts {
+        let gpt_hidden = p.GptAttributes.map(|a| a & 0x4000_0000_0000_0000 != 0).unwrap_or(false);
+        if !(p.IsHidden.unwrap_or(false) || gpt_hidden) {
+            continue;
+        }
+        for ap in p.AccessPaths.iter().flatten() {
+            let b = ap.as_bytes();
+            if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+                hidden_letters.insert(b[0].to_ascii_uppercase() as char);
+            }
+        }
+        if let Some(dl) = &p.DriveLetter {
+            if let Some(c) = dl.chars().next().filter(|c| c.is_ascii_alphabetic()) {
+                hidden_letters.insert(c.to_ascii_uppercase());
+            }
+        }
     }
 
     // том → раздел → физический диск
@@ -190,7 +223,10 @@ fn query_wmi_meta() -> Option<HashMap<String, VolumeMeta>> {
                 let part = a.Antecedent[eq2 + 9..].trim_matches('"').to_string();
                 if let Some(&idx) = part_to_idx.get(&part) {
                     if let Some(m) = drive_meta.get(&idx) {
-                        out.insert(letter.to_uppercase(), m.clone());
+                        let mut mm = m.clone();
+                        let lc = letter.chars().next().map(|c| c.to_ascii_uppercase()).unwrap_or(' ');
+                        mm.hidden = hidden_letters.contains(&lc);
+                        out.insert(letter.to_uppercase(), mm);
                     }
                 }
             }
@@ -310,6 +346,52 @@ pub fn is_network_path(path: &str) -> bool {
 }
 
 #[cfg(windows)]
+/// Файл-маркер в корне носителя: уникальный ID переживает смену буквы,
+/// имени тома и переустановку; скрытый + системный, чтобы не мешал.
+pub const MARKER_FILE: &str = "DiskWarden.diskid";
+
+fn ensure_marker(root: &str) -> Option<String> {
+    if root.is_empty() || root.starts_with("\\\\") { return None; }
+    let path = std::path::Path::new(root).join(MARKER_FILE);
+    if let Ok(s) = std::fs::read_to_string(&path) {
+        let t = s.trim();
+        if (16..=64).contains(&t.len()) && t.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Some(t.to_string());
+        }
+    }
+    let id = crate::webaccess::random_hex(16);
+    if std::fs::write(&path, &id).is_ok() {
+        #[cfg(windows)]
+        {
+            use windows::core::PCWSTR;
+            use windows::Win32::Storage::FileSystem::{
+                SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM,
+            };
+            let mut w: Vec<u16> = path.as_os_str().to_string_lossy().encode_utf16().collect();
+            w.push(0);
+            unsafe {
+                let _ = SetFileAttributesW(PCWSTR::from_raw(w.as_ptr()), FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
+            }
+        }
+        return Some(id);
+    }
+    None
+}
+
+/// Стабильный отпечаток носителя: маркер > серийник > модель+ФС+объём > имя+объём.
+/// Смена буквы или имени тома не создаёт «новое устройство».
+pub fn disk_fingerprint(d: &crate::dto::RealDisk) -> String {
+    if d.kind == "network" || d.kind == "portable" { return String::new(); }
+    if let Some(m) = ensure_marker(&d.target) { return format!("M:{}", m); }
+    let serial: String = d.serial.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_uppercase();
+    if serial.len() >= 4 { return format!("S:{}", serial); }
+    let gb = d.total_bytes / (1024 * 1024 * 1024);
+    if !d.model.is_empty() {
+        return format!("F:{}-{}-{}", d.model.to_ascii_uppercase(), d.file_system.to_ascii_uppercase(), gb);
+    }
+    format!("N:{}-{}", d.name.to_ascii_uppercase(), gb)
+}
+
 pub fn enumerate() -> Vec<RealDisk> {
     let mut out = Vec::new();
     let meta = wmi_volume_meta();
@@ -387,6 +469,11 @@ pub fn enumerate() -> Vec<RealDisk> {
 
         let letter_upper = format!("{letter}:");
         let vm = meta.get(&letter_upper);
+        // Скрытые разделы (служебные/чужой ОС) не показываем в программе, кроме системного диска.
+        let hidden = vm.map(|m| m.hidden).unwrap_or(false);
+        if hidden && !letter.eq_ignore_ascii_case(&sys_letter) {
+            continue;
+        }
         let smart = crate::smart::smart_for(&letter_upper);
 
         let (target, protocol, code) = if is_net {
@@ -519,13 +606,19 @@ pub fn enumerate() -> Vec<RealDisk> {
             smart_source,
             smart_unavailable_reason,
             virtual_disk,
+            hidden,
             health,
             health_cause,
             latency_ms: (latency * 10.0).round() / 10.0,
             drive_life: if is_net { None } else { smart.drive_life },
+            fingerprint: String::new(),
         });
     }
 
+    // идентификация носителей (маркер/серийник) — до мержа клиентских
+    for d in out.iter_mut() {
+        d.fingerprint = disk_fingerprint(d);
+    }
     // Служба не видит пользовательские `net use`: добавляем сетевые тома,
     // которые передал клиент из своей сессии (по IPC).
     let client = CLIENT_DISKS.lock().unwrap_or_else(|p| p.into_inner()).clone();
@@ -593,11 +686,16 @@ pub fn enumerate() -> Vec<RealDisk> {
             smart_source: "unavailable".into(),
             smart_unavailable_reason: Some("unsupported_os".into()),
             virtual_disk: false,
+            hidden: false,
             health: "unknown".into(),
             health_cause: None,
             latency_ms: 0.0,
             drive_life: None,
+            fingerprint: String::new(),
         });
+    }
+    for d in out.iter_mut() {
+        d.fingerprint = disk_fingerprint(d);
     }
     out
 }

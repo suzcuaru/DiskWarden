@@ -13,6 +13,9 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_WEB_PORT: i64 = 8477;
+pub const DEFAULT_WEB_LOGIN: &str = "admin";
+pub const MAX_LOGIN_ATTEMPTS: u32 = 5;
+pub const LOGIN_BLOCK_SECS: u64 = 5 * 60 * 60;
 const SESSION_TTL: Duration = Duration::from_secs(60 * 60 * 24 * 30);
 pub const SESSION_COOKIE: &str = "dw_session";
 
@@ -57,6 +60,57 @@ impl Sessions {
     }
 }
 
+/// Защита входа от подбора: счётчик неудач и блокировка на 5 часов.
+/// Хранится только в памяти — перезапуск приложения/службы сбрасывает блокировку.
+#[derive(Default)]
+pub struct LoginGuard {
+    inner: Mutex<HashMap<String, LoginState>>,
+}
+#[derive(Clone, Default)]
+struct LoginState {
+    fails: u32,
+    blocked_until: Option<Instant>,
+}
+pub enum LoginAttempt {
+    /// Вход разрешён (блокировки нет).
+    Allowed,
+    /// Заблокировано; seconds — сколько ещё ждать.
+    Blocked(u64),
+}
+impl LoginGuard {
+    fn key(ip: &str) -> String { ip.to_string() }
+    pub fn check(&self, ip: &str) -> LoginAttempt {
+        let Ok(mut m) = self.inner.lock() else { return LoginAttempt::Allowed };
+        let key = Self::key(ip);
+        if let Some(state) = m.get_mut(&key) {
+            if let Some(until) = state.blocked_until {
+                let now = Instant::now();
+                if until > now {
+                    return LoginAttempt::Blocked((until - now).as_secs().max(1));
+                }
+                m.remove(&key);
+            }
+        }
+        LoginAttempt::Allowed
+    }
+    /// Зафиксировать неудачную попытку. Возвращает (осталось попыток, блокировка в секундах).
+    pub fn fail(&self, ip: &str) -> (u32, Option<u64>) {
+        let Ok(mut m) = self.inner.lock() else { return (0, None) };
+        let key = Self::key(ip);
+        let state = m.entry(key.clone()).or_default();
+        state.fails = state.fails.saturating_add(1);
+        if state.fails >= MAX_LOGIN_ATTEMPTS {
+            state.blocked_until = Some(Instant::now() + Duration::from_secs(LOGIN_BLOCK_SECS));
+            return (0, Some(LOGIN_BLOCK_SECS));
+        }
+        (MAX_LOGIN_ATTEMPTS - state.fails, None)
+    }
+    pub fn success(&self, ip: &str) {
+        if let Ok(mut m) = self.inner.lock() {
+            m.remove(&Self::key(ip));
+        }
+    }
+}
 pub fn random_hex(bytes: usize) -> String {
     // два UUID v4 дают 244 случайных бита — достаточно для ключа и токена сеанса
     let a = uuid::Uuid::new_v4().simple().to_string();
@@ -224,14 +278,14 @@ mod whitelist_tests {
     }
 }
 
-/// Адреса вида http://192.168.1.10:8477, по которым интерфейс доступен в сети.
+/// Адреса вида https://192.168.1.10:8477, по которым интерфейс доступен в сети.
 pub fn lan_urls(port: u16) -> Vec<String> {
     let mut out = Vec::new();
     if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
         // «подключение» к внешнему адресу заставляет систему выбрать интерфейс по умолчанию
         if sock.connect("8.8.8.8:80").is_ok() {
             if let Ok(a) = sock.local_addr() {
-                out.push(format!("http://{}:{}", a.ip(), port));
+                out.push(format!("https://{}:{}", a.ip(), port));
             }
         }
     }

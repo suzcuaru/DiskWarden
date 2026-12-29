@@ -544,8 +544,9 @@ pub(crate) async fn api_rule_run(State(st): State<SharedState>, Path(id): Path<S
     let disks = crate::disks::enumerate();
     let net_disk = disk_id.as_deref().map(|d| disks.iter().any(|x| x.id == d && x.kind == "network")).unwrap_or(false);
     if net_disk || crate::disks::is_network_path(&path) {
-        db::enqueue_client_job(&conn, "cleanup", &id, "вручную из панели");
-        return Json(json!({ "ok": true, "freedBytes": 0, "filesDeleted": 0, "queued": true })).into_response();
+        // Вся логика — в службе: к сетевому пути подключаемся сохранёнными
+        // учётными данными (netcreds), клиент больше не выполняет задания.
+        let _ = crate::netcreds::ensure_connection(&path);
     }
     match ops::run_cleanup_rule(&conn, &id, "вручную из панели") {
         Some((freed, files)) => Json(json!({ "ok": true, "freedBytes": freed, "filesDeleted": files })).into_response(),

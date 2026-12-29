@@ -131,7 +131,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
 }
 
 /// HICON из встроенного ICO (16×16, 32 bpp) — без внешних файлов.
-fn tray_icon() -> Option<windows::Win32::UI::WindowsAndMessaging::HICON> {
+/// Используется и упрощённым треем сервера (server_tray.rs).
+pub(crate) fn tray_icon() -> Option<windows::Win32::UI::WindowsAndMessaging::HICON> {
     const ICO: &[u8] = include_bytes!("../icons/icon.ico");
     let count = u16::from_le_bytes(ICO.get(4..6)?.try_into().ok()?) as usize;
     for i in 0..count {

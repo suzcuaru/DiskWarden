@@ -46,7 +46,7 @@ pub(crate) fn is_public_read(method: &axum::http::Method, path: &str) -> bool {
 pub(crate) async fn api_access(
     State(st): State<SharedState>,
     Extension(access): Extension<Access>,
-    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
+    ConnectInfo(peer): ConnectInfo<crate::tls::PeerAddr>,
 ) -> Response {
     let s = settings_dto(&st, access == Access::Full);
     Json(json!({
@@ -71,39 +71,75 @@ pub(crate) async fn api_access_apikey(State(st): State<SharedState>, Extension(a
     }
     Json(json!({ "apiKey": key })).into_response()
 }
-/// Вход по паролю: сеанс сохраняется в cookie.
-pub(crate) async fn api_auth_login(State(st): State<SharedState>, body: Option<Json<Value>>) -> Response {
+/// Вход по логину и паролю: сеанс сохраняется в cookie.
+/// После MAX_LOGIN_ATTEMPTS неудач IP блокируется на LOGIN_BLOCK_SECS (в памяти,
+/// сбрасывается перезапуском приложения/службы).
+pub(crate) async fn api_auth_login(
+    State(st): State<SharedState>,
+    ConnectInfo(peer): ConnectInfo<crate::tls::PeerAddr>,
+    body: Option<Json<Value>>,
+) -> Response {
+    let ip = peer.ip().to_string();
+    if let crate::webaccess::LoginAttempt::Blocked(secs) = st.login.check(&ip) {
+        return (StatusCode::TOO_MANY_REQUESTS, Json(json!({
+            "error": "Слишком много попыток входа. Вход заблокирован",
+            "retryAfterSec": secs,
+        }))).into_response();
+    }
     let Json(body) = body.unwrap_or(Json(json!({})));
+    let login = body.get("login").and_then(|v| v.as_str()).unwrap_or("").trim();
     let password = body.get("password").and_then(|v| v.as_str()).unwrap_or("");
-    let stored = {
+    let (stored_login, stored_hash) = {
         let conn = st.db.0.lock().unwrap_or_else(|p| p.into_inner());
-        db::get_setting(&conn, "webPasswordHash").unwrap_or_default()
+        (
+            db::get_setting(&conn, "webLogin")
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or_else(|| crate::webaccess::DEFAULT_WEB_LOGIN.to_string()),
+            db::get_setting(&conn, "webPasswordHash").unwrap_or_default(),
+        )
     };
-    if stored.is_empty() {
-        return err("Пароль не задан — задайте его в настройках", StatusCode::FORBIDDEN);
+    if stored_hash.is_empty() {
+        return err("Пароль не задан — задайте логин и пароль в настройках", StatusCode::FORBIDDEN);
     }
-    if !crate::webaccess::verify_password(&stored, password) {
-        // пауза против подбора
+    let login_ok = ring::constant_time::verify_slices_are_equal(login.as_bytes(), stored_login.as_bytes()).is_ok();
+    let pass_ok = crate::webaccess::verify_password(&stored_hash, password);
+    if !(login_ok && pass_ok) {
+        let (left, blocked) = st.login.fail(&ip);
         tokio::time::sleep(std::time::Duration::from_millis(600)).await;
-        return err("Неверный пароль", StatusCode::UNAUTHORIZED);
+        if let Some(secs) = blocked {
+            return (StatusCode::TOO_MANY_REQUESTS, Json(json!({
+                "error": "Слишком много попыток входа. Вход заблокирован на 5 часов",
+                "retryAfterSec": secs,
+            }))).into_response();
+        }
+        return (StatusCode::UNAUTHORIZED, Json(json!({
+            "error": "Неверный логин или пароль",
+            "attemptsLeft": left,
+        }))).into_response();
     }
+    st.login.success(&ip);
     let token = crate::webaccess::random_hex(32);
     st.sessions.insert(token.clone());
-    let cookie = format!("{}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000", crate::webaccess::SESSION_COOKIE);
+    let cookie = format!(
+        "{}={token}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=2592000",
+        crate::webaccess::SESSION_COOKIE
+    );
     let mut resp = StatusCode::NO_CONTENT.into_response();
     if let Ok(v) = header::HeaderValue::from_str(&cookie) {
         resp.headers_mut().insert(header::SET_COOKIE, v);
     }
     resp
 }
-
-/// Завершить сеанс полного доступа.
+/// Завершить сеанс.
 pub(crate) async fn api_auth_logout(State(st): State<SharedState>, headers: HeaderMap) -> Response {
     if let Some(t) = session_token(&headers) {
         st.sessions.remove(&t);
     }
     let mut resp = StatusCode::NO_CONTENT.into_response();
-    if let Ok(v) = header::HeaderValue::from_str(&format!("{}=; Path=/; Max-Age=0", crate::webaccess::SESSION_COOKIE)) {
+    if let Ok(v) = header::HeaderValue::from_str(&format!(
+        "{}=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0",
+        crate::webaccess::SESSION_COOKIE
+    )) {
         resp.headers_mut().insert(header::SET_COOKIE, v);
     }
     resp

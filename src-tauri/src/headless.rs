@@ -75,6 +75,7 @@ pub(crate) fn main_headless() {
             started_at: db::now_ms(),
             app: None,
             sessions: Default::default(),
+            login: Default::default(),
             pending: Default::default(),
             nonces: Default::default(),
             port: Default::default(),
@@ -82,7 +83,7 @@ pub(crate) fn main_headless() {
         crate::dwm::spawn(state.clone());
         match routes::serve(state).await {
             Ok(port) => {
-                let url = format!("http://127.0.0.1:{port}/");
+                let url = format!("https://127.0.0.1:{port}/");
                 db::log_event(&db::open(), "system", "info", &format!("Веб-интерфейс доступен на {url}"), None);
                 println!("DiskWarden headless: {url}");
                 if open_browser {

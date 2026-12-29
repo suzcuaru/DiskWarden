@@ -26,6 +26,22 @@ pub fn spawn(db: std::sync::Arc<Db>) {
         }
         std::thread::sleep(std::time::Duration::from_secs(600));
     });
+    // авто-анализ места (настройка autoAnalysisEnabled): раз в 10 минут
+    // сравниваем свободное место дисков с последним сохранённым анализом;
+    // при изменении ≥ autoAnalysisMinChangeGb — диск в очередь фонового
+    // анализа (один воркер, duty-cycle по autoAnalysisMaxLoadPercent)
+    let db_clone3 = Arc::clone(&db);
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_secs(600));
+        let on = db_clone3
+            .0
+            .lock()
+            .map(|c| crate::db::get_settings(&c).auto_analysis_enabled)
+            .unwrap_or(false);
+        if on {
+            crate::ops::space_auto::auto_analysis_check();
+        }
+    });
 }
 
 /// Структура правила очистки (вместо 13-элементного кортежа)
@@ -199,13 +215,16 @@ fn execute_cleanup_rule(conn: &mut rusqlite::Connection, rule: &CleanupRule, now
         };
         if fire {
             if network || path_network {
-                crate::db::enqueue_client_job(conn, "cleanup", &rule.id, "автоматически по правилу (сетевой путь)");
+                // Вся логика в службе: к сетевому пути подключаемся сохранёнными данными
+                let _ = crate::netcreds::ensure_connection(&rule_path);
+                let _ = crate::ops::run_cleanup_rule(conn, &rule.id, "автоматически по правилу (сетевой путь)");
                 let _ = conn.execute("UPDATE CleanupRule SET lastRunAt=?1 WHERE id=?2", rusqlite::params![now, rule.id]);
                 return;
             }
             // Запись в журнал делает сам run_cleanup_rule (одна подробная запись);
             // раньше здесь дублировали второй короткой — убрали (п.2 задачи).
             let _ = crate::ops::run_cleanup_rule(conn, &rule.id, "автоматически по правилу");
+                    crate::notify::rule_run(&format!("DiskWarden: правило «{}» выполнено", rule.name), "автоматически по правилу");
         }
         return;
     }
@@ -229,12 +248,14 @@ fn execute_cleanup_rule(conn: &mut rusqlite::Connection, rule: &CleanupRule, now
 
     if fire {
         if t.kind == "network" || path_network {
-            crate::db::enqueue_client_job(conn, "cleanup", &rule.id, "автоматически по правилу (сетевой путь)");
+            let _ = crate::netcreds::ensure_connection(&rule_path);
+            let _ = crate::ops::run_cleanup_rule(conn, &rule.id, "автоматически по правилу (сетевой путь)");
             let _ = conn.execute("UPDATE CleanupRule SET lastRunAt=?1 WHERE id=?2", rusqlite::params![now, rule.id]);
             return;
         }
         // Одна запись в журнал — внутри run_cleanup_rule (см. первый вариант выше).
         let _ = crate::ops::run_cleanup_rule(conn, &rule.id, "автоматически по правилу");
+                    crate::notify::rule_run(&format!("DiskWarden: правило «{}» выполнено", rule.name), "автоматически по правилу");
     }
 }
 
@@ -279,16 +300,17 @@ fn tick_archive_rules(conn: &mut rusqlite::Connection, now: i64) {
         };
         if due {
             let scan_path = if versioning_mode { version_source.clone() } else { String::new() };
-            let net = crate::disks::is_network_path(&if scan_path.is_empty() { source_path.unwrap_or_default() } else { scan_path.clone() })
+            let net_path = if scan_path.is_empty() { source_path.unwrap_or_default() } else { scan_path.clone() };
+            let net = crate::disks::is_network_path(&net_path)
                 || (!versioning_mode && crate::disks::is_network_path(&target_path.unwrap_or_default()));
             if net {
-                crate::db::enqueue_client_job(conn, "archive", &id, "автоматически по правилу (сетевой путь)");
-                let _ = conn.execute(
-                    "UPDATE ArchiveRule SET lastRunAt=?1, lastRunResult=?2, runState='queued', runProgress=0 WHERE id=?3",
-                    rusqlite::params![now, "передано клиенту (сетевой путь)", id],
-                );
+                // Вся логика в службе: подключаемся к сетевому пути сохранёнными данными
+                let _ = crate::netcreds::ensure_connection(&net_path);
+                let _ = crate::ops::archive_run(conn, &id);
+                crate::notify::rule_run(&format!("DiskWarden: правило архивации «{}» выполнено", id), "автоматически по правилу");
             } else {
                 let _ = crate::ops::archive_run(conn, &id);
+                crate::notify::rule_run(&format!("DiskWarden: правило архивации «{}» выполнено", id), "автоматически по правилу");
             }
         }
     }
@@ -573,7 +595,7 @@ mod tests {
         conn.execute_batch(
             "CREATE TABLE DiskHistory (id TEXT PRIMARY KEY, diskId TEXT, usedBytes INTEGER, tempC INTEGER, lifeP INTEGER, powerOnH INTEGER, realloc INTEGER, pending INTEGER, uncorrect INTEGER, tbw INTEGER, recordedAt INTEGER);
              CREATE TABLE CleanupRule (id TEXT PRIMARY KEY, name TEXT NOT NULL, diskId TEXT, path TEXT NOT NULL, fileTypes TEXT NOT NULL DEFAULT '*', olderThanDays INTEGER, triggerType TEXT NOT NULL DEFAULT 'schedule', intervalHours INTEGER, usagePercent INTEGER, freeSpaceMb INTEGER, includeSubfolders INTEGER NOT NULL DEFAULT 1, deleteEmptyFolders INTEGER NOT NULL DEFAULT 0, enabled INTEGER NOT NULL DEFAULT 1, lastRunAt INTEGER, lastRunResult TEXT, createdAt INTEGER NOT NULL, scheduleDays TEXT NOT NULL DEFAULT '[]', scheduleTime TEXT, kind TEXT NOT NULL DEFAULT 'files', diskIds TEXT NOT NULL DEFAULT '[]', junkCategories TEXT NOT NULL DEFAULT '[]');
-             CREATE TABLE ArchiveRule (id TEXT PRIMARY KEY, name TEXT NOT NULL, sourcePath TEXT, targetPath TEXT, fileTypes TEXT, dateSource TEXT, intervalHours INTEGER, lastRunAt INTEGER, lastRunResult TEXT, scheduleDays TEXT, scheduleTime TEXT, triggerType TEXT, originalAction TEXT, enabled INTEGER NOT NULL DEFAULT 1, createdAt INTEGER NOT NULL);
+             CREATE TABLE ArchiveRule (id TEXT PRIMARY KEY, name TEXT NOT NULL, sourcePath TEXT, targetPath TEXT, fileTypes TEXT, dateSource TEXT, intervalHours INTEGER, lastRunAt INTEGER, lastRunResult TEXT, scheduleDays TEXT, scheduleTime TEXT, triggerType TEXT, originalAction TEXT, enabled INTEGER NOT NULL DEFAULT 1, createdAt INTEGER NOT NULL, structure TEXT NOT NULL DEFAULT 'ymd', archiveName TEXT NOT NULL DEFAULT '', zipLevel INTEGER NOT NULL DEFAULT 6, retentionMode TEXT NOT NULL DEFAULT 'none', retentionValue INTEGER NOT NULL DEFAULT 0, compressFormat TEXT NOT NULL DEFAULT 'zip', quietStart TEXT NOT NULL DEFAULT '', quietEnd TEXT NOT NULL DEFAULT '', minFreeMB INTEGER NOT NULL DEFAULT 0, versioning INTEGER NOT NULL DEFAULT 0, versionKeepMode TEXT NOT NULL DEFAULT 'count', versionKeepValue INTEGER NOT NULL DEFAULT 10, versionSource TEXT NOT NULL DEFAULT '', versionTrigger TEXT NOT NULL DEFAULT 'schedule');
              CREATE TABLE EventLog (id TEXT PRIMARY KEY, category TEXT NOT NULL, severity TEXT NOT NULL, message TEXT NOT NULL, details TEXT, createdAt INTEGER NOT NULL);
              CREATE TABLE AppSetting (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
         )

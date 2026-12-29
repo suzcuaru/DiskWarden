@@ -288,9 +288,7 @@ pub(crate) async fn api_archive_run(State(st): State<SharedState>, Path(id): Pat
     if is_versioning != 0 && !vsrc.trim().is_empty() {
         let net_v = crate::disks::is_network_path(&vsrc);
         if net_v {
-            db::enqueue_client_job(&conn, "archive", &id, "вручную из панели");
-            let _ = conn.execute("UPDATE ArchiveRule SET runState='queued', runProgress=0 WHERE id=?1", [&id]);
-            return Json(json!({ "ok": true, "movedCount": 0, "movedBytes": 0, "durationMs": 0, "files": [], "retentionRemoved": 0, "queued": true })).into_response();
+            let _ = crate::netcreds::ensure_connection(&vsrc);
         }
         return match ops::archive::version_pass(&conn, &id) {
             Some((saved, bytes, ms, files, retention)) => Json(json!({
@@ -304,10 +302,9 @@ pub(crate) async fn api_archive_run(State(st): State<SharedState>, Path(id): Pat
     let net = src_override.is_none()
         && (crate::disks::is_network_path(&rule_src) || crate::disks::is_network_path(&rule_dst));
     if net {
-        db::enqueue_client_job(&conn, "archive", &id, "вручную из панели");
-        // живой прогресс: задание ушло клиенту — правило в очереди
-        let _ = conn.execute("UPDATE ArchiveRule SET runState='queued', runProgress=0 WHERE id=?1", [&id]);
-        return Json(json!({ "ok": true, "movedCount": 0, "movedBytes": 0, "durationMs": 0, "files": [], "retentionRemoved": 0, "queued": true })).into_response();
+        // Вся логика — в службе: к сетевому пути подключаемся сохранёнными
+        // учётными данными (netcreds), клиент больше не выполняет задания.
+        let _ = crate::netcreds::ensure_connection(&rule_src);
     }
     match ops::archive_run_with(&conn, &id, src_override, action_override) {
         Some((count, bytes, ms, files, retention)) => Json(json!({

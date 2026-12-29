@@ -101,12 +101,10 @@ impl IpcResponse {
 
 /// Вызвать API службы из клиентского Rust-кода (трей, уведомления, автозапуск):
 /// GET/POST/PUT/DELETE по пути, тело — JSON. None — служба недоступна.
-#[cfg(feature = "gui")]
 pub fn api_get(path: &str) -> Option<serde_json::Value> {
     api_call("GET", path, None)
 }
 
-#[cfg(feature = "gui")]
 pub fn api_call(method: &str, path: &str, body: Option<serde_json::Value>) -> Option<serde_json::Value> {
     let body = body.map(|v| v.to_string().into_bytes()).unwrap_or_default();
     let req = IpcRequest::new(method, path, &body);
@@ -119,7 +117,6 @@ pub fn api_call(method: &str, path: &str, body: Option<serde_json::Value>) -> Op
 }
 
 /// Настройки службы (для трея). None — служба не отвечает.
-#[cfg(feature = "gui")]
 pub fn settings() -> Option<crate::dto::SettingsDTO> {
     api_get("/api/settings").and_then(|v| serde_json::from_value(v).ok())
 }

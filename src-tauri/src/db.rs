@@ -75,7 +75,12 @@ pub fn db_path() -> PathBuf {
 }
 
 pub fn open() -> Connection {
-    let conn = Connection::open(db_path()).expect("не удалось открыть SQLite");
+    let path = db_path();
+    // Миграция старой незашифрованной базы на SQLCipher (один раз при обновлении)
+    crate::dbkey::migrate_if_plain(&path);
+    let conn = Connection::open(&path).expect("не удалось открыть SQLite");
+    // Ключ шифрования (серийный номер системного диска / id системы) — первым оператором
+    crate::dbkey::apply_key(&conn);
     // WAL + таймаут: параллельные соединения (движок, индексация, API) не конфликтуют
     let _ = conn.busy_timeout(std::time::Duration::from_secs(10));
     let _ = conn.pragma_update(None, "journal_mode", "WAL");
@@ -138,6 +143,8 @@ pub fn open() -> Connection {
             path TEXT PRIMARY KEY, createdAt INTEGER NOT NULL
         );
         CREATE TABLE IF NOT EXISTS AppSetting (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+
+        CREATE TABLE IF NOT EXISTS SpaceCache(diskId TEXT PRIMARY KEY, scannedAt INTEGER NOT NULL, json TEXT NOT NULL);
         -- суммаризация: старые замеры сворачиваются в одну строку «диск × день»,
         -- чтобы база не росла бесконечно, а аналитика за месяц/квартал/год осталась
         CREATE TABLE IF NOT EXISTS DiskHistoryDaily (
@@ -176,6 +183,10 @@ pub fn open() -> Connection {
     )
     .expect("миграция SQLite");
     let _ = conn.execute_batch(crate::monauth::MONITOR_TABLE_SQL);
+    // журнал: база была переведена на шифрование при этом запуске
+    if crate::dbkey::MIGRATED.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        log_event(&conn, "system", "info", "База данных переведена на шифрование (ключ — серийный номер системного диска / id системы)", None);
+    }
     // новые колонки правил (добавляются, если их ещё нет)
     for stmt in [
         "ALTER TABLE CleanupRule ADD COLUMN kind TEXT NOT NULL DEFAULT 'files'",
@@ -187,6 +198,9 @@ pub fn open() -> Connection {
         // SMART-счётчики для графиков вкладки «История» (2.6.0)
         "ALTER TABLE DiskHistory ADD COLUMN powerOnH INTEGER",
         "ALTER TABLE DiskHistory ADD COLUMN realloc INTEGER",
+        "ALTER TABLE SpaceCache ADD COLUMN freeBytes INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE ClientJob ADD COLUMN payload TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE RememberedDisk ADD COLUMN fingerprint TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE DiskHistory ADD COLUMN pending INTEGER",
         "ALTER TABLE DiskHistory ADD COLUMN uncorrect INTEGER",
         "ALTER TABLE DiskHistory ADD COLUMN tbw INTEGER",
@@ -245,6 +259,10 @@ pub fn new_id() -> String {
 
 /// Поставить задачу для клиента (правило над сетевым путём выполняется в сессии пользователя).
 pub fn enqueue_client_job(conn: &rusqlite::Connection, kind: &str, target_id: &str, reason: &str) {
+    enqueue_client_job_payload(conn, kind, target_id, reason, "");
+}
+/// То же с произвольной нагрузкой (JSON) — например, сериализованный диск для анализа на клиенте.
+pub fn enqueue_client_job_payload(conn: &rusqlite::Connection, kind: &str, target_id: &str, reason: &str, payload: &str) {
     let exists: bool = conn
         .query_row(
             "SELECT 1 FROM ClientJob WHERE kind=?1 AND targetId=?2 LIMIT 1",
@@ -254,8 +272,8 @@ pub fn enqueue_client_job(conn: &rusqlite::Connection, kind: &str, target_id: &s
         .unwrap_or(false);
     if !exists {
         let _ = conn.execute(
-            "INSERT INTO ClientJob(id,kind,targetId,reason,createdAt) VALUES(?1,?2,?3,?4,?5)",
-            rusqlite::params![new_id(), kind, target_id, reason, now_ms()],
+            "INSERT INTO ClientJob(id,kind,targetId,reason,createdAt,payload) VALUES(?1,?2,?3,?4,?5,?6)",
+            rusqlite::params![new_id(), kind, target_id, reason, now_ms(), payload],
         );
     }
 }
@@ -307,6 +325,8 @@ pub fn get_settings(conn: &Connection) -> SettingsDTO {
         detectRemovable: bool_setting(conn, "detectRemovable", true),
         watchNetworkChanges: bool_setting(conn, "watchNetworkChanges", false),
         notifyProblems: bool_setting(conn, "notifyProblems", true),
+        notifyRules: bool_setting(conn, "notifyRules", false),
+        notifyCritTemp: bool_setting(conn, "notifyCritTemp", false),
         notifyFreeSpace: bool_setting(conn, "notifyFreeSpace", true),
         theme: get_setting(conn, "theme").unwrap_or_else(|| "dark".into()),
         textSizeDelta: num("textSizeDelta", 0).clamp(-5, 5),
@@ -327,13 +347,22 @@ pub fn get_settings(conn: &Connection) -> SettingsDTO {
         lanAccess: bool_setting(conn, "lanAccess", false),
         webPort: num("webPort", crate::webaccess::DEFAULT_WEB_PORT).clamp(1024, 65535),
         webPortActual: 0,
+        webLogin: {
+            let v = get_setting(conn, "webLogin").unwrap_or_default();
+            if v.trim().is_empty() { crate::webaccess::DEFAULT_WEB_LOGIN.to_string() } else { v }
+        },
         webPasswordSet: get_setting(conn, "webPasswordHash").is_some_and(|h| !h.is_empty()),
         lanUrls: vec![],
         local_api_enabled: bool_setting(conn, "localApiEnabled", true),
-        web_enabled: bool_setting(conn, "webEnabled", true),
+        // Веб-панель всегда включена (тумблер убран из настроек):
+        // мониторы DWM подключаются по dwmServer независимо, а веб закрыт авторизацией.
+        web_enabled: true,
         web_whitelist: serde_json::from_str(&get_setting(conn, "webWhitelist").unwrap_or_default()).unwrap_or_default(),
         mcp_enabled: bool_setting(conn, "mcpEnabled", false),
-        apiEnabled: bool_setting(conn, "apiEnabled", false),
+        mcp_read_only: bool_setting(conn, "mcpReadOnly", true),
+        // API для мониторов DWM включается автоматически, как только задан адрес сервера (tумблер убран).
+        apiEnabled: bool_setting(conn, "apiEnabled", false)
+            || get_setting(conn, "dwmServer").map(|v| !v.trim().is_empty()).unwrap_or(false),
         apiKey: get_setting(conn, "apiKey").unwrap_or_default(),
         dwm_server: get_setting(conn, "dwmServer").unwrap_or_default(),
         dwm_port: num("dwmPort", crate::webaccess::DEFAULT_WEB_PORT).clamp(1, 65535),
@@ -346,6 +375,10 @@ pub fn get_settings(conn: &Connection) -> SettingsDTO {
             }
         },
         auto_update_check: bool_setting(conn, "autoUpdateCheck", true),
+        auto_analysis_enabled: bool_setting(conn, "autoAnalysisEnabled", false),
+        llm_tags_enabled: bool_setting(conn, "llmTagsEnabled", true),
+        auto_analysis_min_change_gb: num("autoAnalysisMinChangeGb", 5).clamp(1, 1000),
+        auto_analysis_max_load_percent: num("autoAnalysisMaxLoadPercent", 10).clamp(2, 50),
         run_as_admin: bool_setting(conn, "run_as_admin", true),
         backup_auto: bool_setting(conn, "backupAuto", true),
         backup_freq: {
@@ -357,7 +390,7 @@ pub fn get_settings(conn: &Connection) -> SettingsDTO {
         backup_keep: num("backupKeep", 7).clamp(1, 60),
         history_days: num("historyDays", 35).clamp(7, 365),
         db_compact_auto: bool_setting(conn, "dbCompactAuto", true),
-        db_compact_mb: num("dbCompactMb", 200).clamp(10, 1_000_000),
+        db_compact_mb: num("dbCompactMb", 1_000_000).clamp(10, 1_000_000),
     }
 }
 
@@ -473,10 +506,12 @@ pub(crate) mod testkit {
             smart_source: "unavailable".into(),
             smart_unavailable_reason: Some("no_data".into()),
             virtual_disk: false,
+            hidden: false,
             health: "good".to_string(),
             health_cause: None,
             latency_ms: 0.0,
             drive_life: None,
+            fingerprint: String::new(),
         }
     }
 }

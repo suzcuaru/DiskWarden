@@ -14,6 +14,15 @@ use serde_json::{json, Value};
 use crate::routes::SharedState;
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
+// инструменты, доступные в режиме «только чтение»
+const READ_TOOLS: [&str; 6] = [
+    "get_status",
+    "list_disks",
+    "get_settings",
+    "list_journal",
+    "list_cleanup_rules",
+    "ocr_pack_status",
+];
 
 /// Инструменты: только чтение. Описание схемы параметров — JSON Schema.
 fn tool_defs() -> Value {
@@ -115,7 +124,10 @@ fn handle_rpc(st: &SharedState, body: &Value) -> Option<Value> {
                 .unwrap_or("")
                 .to_string();
             let args = body.pointer("/params/arguments").cloned().unwrap_or_else(|| json!({}));
-            let out = run_tool(st, &name, &args);
+            let mut out = run_tool(st, &name, &args);
+            if let Ok(v) = out.as_mut() {
+                sanitize_secrets(v);
+            }
             reply(match out {
                 Ok(v) => Ok(json!({
                     "content": [{ "type": "text", "text": serde_json::to_string_pretty(&v).unwrap_or_default() }],
@@ -133,8 +145,37 @@ fn handle_rpc(st: &SharedState, body: &Value) -> Option<Value> {
     }
 }
 
+/// Рекурсивно глушит секреты в ответе: MCP-агентам пароли/ключи не отдаются даже с полными правами.
+fn sanitize_secrets(v: &mut Value) {
+    const BAD: [&str; 9] = [
+        "password", "passwd", "secret", "apikey", "api_key", "token", "credential", "weblogin", "netcreds",
+    ];
+    match v {
+        Value::Object(map) => {
+            for (k, val) in map.iter_mut() {
+                let kl = k.to_lowercase();
+                if BAD.iter().any(|b| kl.contains(b)) {
+                    *val = Value::String("\u{2026}".into());
+                } else {
+                    sanitize_secrets(val);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for it in items.iter_mut() {
+                sanitize_secrets(it);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn run_tool(st: &SharedState, name: &str, args: &Value) -> Result<Value, String> {
     let conn = st.db.0.lock().unwrap_or_else(|p| p.into_inner());
+    let ro = crate::db::get_settings(&conn).mcp_read_only;
+    if ro && !READ_TOOLS.contains(&name) {
+        return Err("MCP в режиме только чтения: изменение данных запрещено".into());
+    }
     match name {
         "get_status" => {
             let s = crate::db::get_settings(&conn);

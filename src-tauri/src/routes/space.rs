@@ -15,6 +15,108 @@ use super::{bad, not_found, SharedState};
 
 /// Кэш последних анализов по дискам (живёт до пересканирования или удаления файлов).
 static SPACE_CACHE: std::sync::Mutex<Option<std::collections::HashMap<String, ops::SpaceScan>>> = std::sync::Mutex::new(None);
+/// Диски, для которых сейчас идёт фоновое уточняющий скан (после выдачи кэша).
+static REFRESHING: std::sync::Mutex<Option<std::collections::HashSet<String>>> = std::sync::Mutex::new(None);
+/// Публичная проверка «по этому диску уже идёт уточняющий фоновый пересчёт».
+pub fn refresh_running_pub(disk_id: &str) -> bool {
+    refresh_running(disk_id)
+}
+fn refresh_running(disk_id: &str) -> bool {
+    REFRESHING.lock().unwrap_or_else(|p| p.into_inner()).as_ref().map(|s| s.contains(disk_id)).unwrap_or(false)
+}
+/// Запустить фоновый перескан тома: кэш уже отдан клиенту мгновенно, этот скан
+/// уточнит данные (новые/удалённые файлы) и молча обновит кэш.
+fn start_background_refresh(disk: crate::dto::RealDisk) {
+    if refresh_running(&disk.id) {
+        return; // уточнение уже идёт
+    }
+    space_targets_remember(&disk);
+    REFRESHING.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert_with(std::collections::HashSet::new).insert(disk.id.clone());
+    std::thread::spawn(move || {
+        let scan = ops::scan_space(&disk);
+        space_cache_store(&scan);
+        if let Some(s) = REFRESHING.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+            s.remove(&disk.id);
+        }
+    });
+}
+/// Диски, отправленные на анализ клиенту (ожидание результата, TTL 15 мин).
+static CLIENT_SPACE_PENDING: std::sync::Mutex<Option<std::collections::HashMap<String, i64>>> = std::sync::Mutex::new(None);
+
+fn client_space_pending(disk_id: &str) -> bool {
+    let now = crate::db::now_ms();
+    let mut guard = CLIENT_SPACE_PENDING.lock().unwrap_or_else(|p| p.into_inner());
+    let map = guard.get_or_insert_with(std::collections::HashMap::new);
+    map.retain(|_, ts| now - *ts < 15 * 60 * 1000);
+    map.contains_key(disk_id)
+}
+
+/// Отправить анализ сетевого тома клиенту (у него есть доступ к сети от имени пользователя).
+/// true — задание поставлено в очередь клиенту (или уже ждёт результата).
+pub fn enqueue_client_space(disk: &crate::dto::RealDisk) -> bool {
+    if client_space_pending(&disk.id) {
+        return true;
+    }
+    let payload = serde_json::json!({ "disk": disk }).to_string();
+    crate::db::enqueue_client_job_payload(&crate::db::open(), "space", &disk.id, "анализ места сетевого тома", &payload);
+    if let Some(m) = CLIENT_SPACE_PENDING.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+        m.insert(disk.id.clone(), crate::db::now_ms());
+    }
+    true
+}
+
+/// Результат анализа, выполненного на клиенте: сохранить в кэш и снять флаги ожидания.
+pub fn client_result_store(scan: ops::SpaceScan) {
+    space_cache_store(&scan);
+    if let Some(s) = REFRESHING.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+        s.remove(&scan.disk_id.clone());
+    }
+    if let Some(m) = CLIENT_SPACE_PENDING.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+        m.remove(&scan.disk_id);
+    }
+    crate::db::log_event(
+        &crate::db::open(),
+        "space",
+        "info",
+        &format!("Анализ сетевого тома {} выполнен клиентом", scan.target),
+        None,
+    );
+}
+
+// ── персистентность кэша анализа: переживает перезапуск приложения/службы ──
+fn cache_db_save(scan: &ops::SpaceScan) {
+    let Ok(json) = serde_json::to_string(scan) else { return };
+    if let Ok(conn) = crate::db::open().execute(
+        "INSERT INTO SpaceCache(diskId,scannedAt,json,freeBytes) VALUES(?1,?2,?3,?4) ON CONFLICT(diskId) DO UPDATE SET scannedAt=?2, json=?3, freeBytes=?4",
+        rusqlite::params![scan.disk_id, scan.scanned_at, json, scan.free_bytes],
+    ) {
+        let _ = conn;
+    }
+}
+fn cache_db_load(disk_id: &str) -> Option<ops::SpaceScan> {
+    let conn = crate::db::open();
+    let raw: String = conn
+        .query_row("SELECT json FROM SpaceCache WHERE diskId=?1", rusqlite::params![disk_id], |r| r.get(0))
+        .ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+/// Публичная точка записи кэша (для фонового авто-анализа).
+pub fn cache_store(scan: &ops::SpaceScan) {
+    space_cache_store(scan);
+}
+/// Дёшево получить (scannedAt, freeBytes) последнего сохранённого анализа
+/// без парсинга JSON — для триггера «объём изменился на N ГБ».
+pub fn cache_meta_get(disk_id: &str) -> Option<(i64, i64)> {
+    let conn = crate::db::open();
+    conn.query_row(
+        "SELECT scannedAt, freeBytes FROM SpaceCache WHERE diskId=?1",
+        rusqlite::params![disk_id],
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+    )
+    .ok()
+}
+
 
 /// Дешёвый справочник «id/код диска → путь тома» для прогресса и отмены.
 /// Раньше КАЖДЫЙ опрос прогресса (раз в 300 мс) делал полный `disks::enumerate()`
@@ -49,16 +151,26 @@ async fn space_target_of(disk_key: &str) -> Option<String> {
         .flatten()
 }
 
+pub(crate) fn cache_get(disk_id: &str) -> Option<ops::SpaceScan> {
+    space_cache_get(disk_id)
+}
 fn space_cache_get(disk_id: &str) -> Option<ops::SpaceScan> {
-    SPACE_CACHE
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .as_ref()
-        .and_then(|m| m.get(disk_id))
-        .cloned()
+    {
+        let mem = SPACE_CACHE.lock().unwrap_or_else(|p| p.into_inner()).as_ref().and_then(|m| m.get(disk_id)).cloned();
+        if mem.is_some() {
+            return mem;
+        }
+    }
+    // памяти нет (перезапуск программы) — поднимаем из SQLite
+    let loaded = cache_db_load(disk_id);
+    if let Some(scan) = loaded.as_ref() {
+        space_cache_put(scan.clone());
+    }
+    loaded
 }
 
 fn space_cache_put(scan: ops::SpaceScan) {
+    cache_db_save(&scan);
     SPACE_CACHE
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -70,6 +182,8 @@ fn space_cache_drop(disk_id: &str) {
     if let Some(m) = SPACE_CACHE.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
         m.remove(disk_id);
     }
+    // отмена скана сбрасывает и сохранённый кэш (иначе после рестарта вернётся старый)
+    let _ = crate::db::open().execute("DELETE FROM SpaceCache WHERE diskId=?1", rusqlite::params![disk_id]);
 }
 
 /// После удаления правим кэш анализа на месте: сами объекты и их потомки
@@ -77,6 +191,9 @@ fn space_cache_drop(disk_id: &str) {
 /// Полный перескан тома не нужен. `items` — (путь, освобождено байт): для папки
 /// точный рекурсивный размер берётся из кэша, для файла — из `items`
 /// (файлы в кэше не лежат).
+pub(crate) fn cache_apply_deletions(disk_id: &str, items: &[(String, i64)]) {
+    space_cache_apply_deletions(disk_id, items)
+}
 fn space_cache_apply_deletions(disk_id: &str, items: &[(String, i64)]) {
     let mut guard = SPACE_CACHE.lock().unwrap_or_else(|p| p.into_inner());
     let Some(scan) = guard.as_mut().and_then(|m| m.get_mut(disk_id)) else {
@@ -135,8 +252,23 @@ pub(crate) async fn api_space_scan(State(_st): State<SharedState>, body: Option<
     let refresh = body.get("refresh").and_then(|v| v.as_bool()).unwrap_or(false);
     if !refresh {
         if let Some(cached) = space_cache_get(&disk.id) {
-            return Json(serde_json::to_value(&cached).unwrap_or(json!({}))).into_response();
+            // кэш отдаём мгновенно; параллельно уточняем данные фоновым сканом
+            let mut v = serde_json::to_value(&cached).unwrap_or(json!({}));
+            if let Some(o) = v.as_object_mut() {
+                o.insert("fromCache".into(), json!(true));
+                if disk.kind == "network" {
+                    let _ = crate::netcreds::ensure_connection(&disk.target);
+                }
+                start_background_refresh(disk.clone());
+                let refreshing = refresh_running(&disk.id);
+                o.insert("refreshing".into(), json!(refreshing));
+            }
+            return Json(v).into_response();
         }
+    }
+    if disk.kind == "network" {
+        // вся логика в службе: к сетевому тому подключаемся сохранёнными данными
+        let _ = crate::netcreds::ensure_connection(&disk.target);
     }
     // прогресс и отмена больше не будут перечислять диски — том уже известен
     space_targets_remember(&disk);
@@ -263,6 +395,19 @@ pub(crate) async fn api_space_progress(Query(q): Query<HashMap<String, String>>)
     }
 }
 
+/// Сохранённый анализ диска (кэш памяти/БД). Фронтенд поллит его после мгновенной
+/// выдачи кэша — когда фоновое уточнение завершится, scannedAt изменится.
+pub(crate) async fn api_space_result(Query(q): Query<HashMap<String, String>>) -> Response {
+    let disk_id = q.get("diskId").cloned().unwrap_or_default();
+    let Some(scan) = space_cache_get(&disk_id) else {
+        return not_found("Нет сохранённого анализа этого диска");
+    };
+    let mut v = serde_json::to_value(&scan).unwrap_or(json!({}));
+    if let Some(o) = v.as_object_mut() {
+        o.insert("refreshing".into(), json!(refresh_running(&disk_id)));
+    }
+    Json(v).into_response()
+}
 /// Отменить идущий анализ тома: обход останавливается, вернётся частичный результат.
 pub(crate) async fn api_space_cancel(body: Option<Json<Value>>) -> Response {
     let Json(body) = body.unwrap_or(Json(json!({})));
@@ -311,6 +456,9 @@ pub(crate) async fn api_space_list(Query(q): Query<HashMap<String, String>>) -> 
     Json(json!({ "entries": entries })).into_response()
 }
 
+pub(crate) fn is_system_path_pub(p: &str) -> bool {
+    is_system_path(p)
+}
 /// Системные каталоги можно показывать в дереве, но никогда не удалять —
 /// ни через «в корзину», ни навсегда. Проверка и в UI, и здесь.
 fn is_system_path(p: &str) -> bool {
@@ -641,10 +789,10 @@ mod tests {
             disk_id: disk_id.to_string(),
             target: "T:\\".to_string(),
             dirs: vec![
-                ops::DirStat { p: "T:\\".into(), s: 1000, f: 10 },
-                ops::DirStat { p: "T:\\a".into(), s: 600, f: 6 },
-                ops::DirStat { p: "T:\\a\\b".into(), s: 400, f: 4 },
-                ops::DirStat { p: "T:\\c".into(), s: 400, f: 4 },
+                ops::DirStat { p: "T:\\".into(), s: 1000, f: 10, cats: Vec::new(), tag: None, tag_cat: None },
+                ops::DirStat { p: "T:\\a".into(), s: 600, f: 6, cats: Vec::new(), tag: None, tag_cat: None },
+                ops::DirStat { p: "T:\\a\\b".into(), s: 400, f: 4, cats: Vec::new(), tag: None, tag_cat: None },
+                ops::DirStat { p: "T:\\c".into(), s: 400, f: 4, cats: Vec::new(), tag: None, tag_cat: None },
             ],
             files: 10,
             total_bytes: 2000,

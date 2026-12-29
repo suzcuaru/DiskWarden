@@ -11,7 +11,7 @@ use serde_json::json;
 use std::collections::HashMap;
 
 use super::dto::{db_size_bytes, disk_dto, find_disk, hist_row, letter_of, sparkline_for};
-use super::{not_found, SharedState, VERSION};
+use super::{bad, not_found, SharedState, VERSION};
 
 pub(crate) async fn api_state(State(st): State<SharedState>) -> Response {
     let conn = st.db.0.lock().unwrap_or_else(|p| p.into_inner());
@@ -106,6 +106,7 @@ pub(crate) async fn api_disk_details(State(st): State<SharedState>, Path(id): Pa
         "hour" => 3_600_000,
         "week" => 7 * 24 * 3_600_000,
         "month" => 30 * 24 * 3_600_000,
+        "year" => 365 * 24 * 3_600_000,
         _ => 24 * 3_600_000,
     };
     let max_points: usize = if range == "day" { 288 } else if range == "hour" { 120 } else { 400 };
@@ -132,6 +133,25 @@ pub(crate) async fn api_disk_details(State(st): State<SharedState>, Path(id): Pa
         }
     } else {
         history = hist;
+    }
+    // Год: отдаём суточные агрегаты (сырых точек за год может не быть — сжатие
+    // базы сворачивает их в DiskHistoryDaily) — карта года наполняется данными.
+    if range == "year" {
+        let disk_id_str = found.as_ref().map(|d| d.id.clone()).unwrap_or_else(|| id.clone());
+        history = crate::maintenance::daily_history(&conn, &disk_id_str, now - range_ms)
+            .into_values()
+            .map(|d| HistoryPoint {
+                t: d.day,
+                used: d.used_max,
+                tempC: d.temp_max,
+                lifeP: d.life_p,
+                powerOnH: d.power_on_h,
+                realloc: d.realloc,
+                pending: d.pending,
+                uncorrect: d.uncorrect,
+                tbw: d.tbw,
+            })
+            .collect();
     }
 
     let details = match found {
@@ -217,4 +237,22 @@ pub(crate) async fn api_disk_analytics(State(st): State<SharedState>, Path(id): 
         out.push(serde_json::to_value(row).unwrap_or(serde_json::Value::Null));
     }
     Json(json!({ "period": q.get("period").cloned().unwrap_or_else(|| "month".into()), "days": out })).into_response()
+}
+
+/// Удалить запомненное (скрытое/отключённое) устройство и его историю.
+pub async fn api_disk_remembered_delete(body: Option<Json<serde_json::Value>>) -> Response {
+    let Some(Json(v)) = body else { return bad("нет данных"); };
+    let Some(id) = v.get("id").and_then(|x| x.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
+        return bad("укажите id устройства");
+    };
+    let conn = db::open();
+    for sql in [
+        "DELETE FROM RememberedDisk WHERE diskId=?1",
+        "DELETE FROM DiskHistory WHERE diskId=?1",
+        "DELETE FROM DiskHistoryDaily WHERE diskId=?1",
+        "DELETE FROM SpaceCache WHERE diskId=?1",
+    ] {
+        let _ = conn.execute(sql, params![id.as_str()]);
+    }
+    Json(json!({"ok": true})).into_response()
 }

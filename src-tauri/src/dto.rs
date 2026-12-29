@@ -50,6 +50,8 @@ pub struct DiskDTO {
     pub smartUnavailableReason: Option<String>,
     /// Виртуальный диск (гипервизор не пробрасывает SMART)
     pub virtualDisk: bool,
+    #[serde(default)]
+    pub hidden: bool,
     pub health: String,
     pub healthCause: Option<String>,
     pub isSystem: bool,
@@ -108,6 +110,10 @@ pub struct SettingsDTO {
     pub detectRemovable: bool,
     pub watchNetworkChanges: bool,
     pub notifyProblems: bool,
+    /// тост при отработке правила очистки/архивации
+    pub notifyRules: bool,
+    /// отдельный тост перегрева (независимо от notifyProblems)
+    pub notifyCritTemp: bool,
     pub notifyFreeSpace: bool,
     pub theme: String,
     pub textSizeDelta: i64,
@@ -131,6 +137,8 @@ pub struct SettingsDTO {
     /// порт из настроек и фактический (если настроенный занят — другой)
     pub webPort: i64,
     pub webPortActual: i64,
+    /// логин для входа в веб-панель (по умолчанию admin)
+    pub webLogin: String,
     pub webPasswordSet: bool,
     /// адреса вида http://192.168.1.10:8477
     pub lanUrls: Vec<String>,
@@ -142,6 +150,7 @@ pub struct SettingsDTO {
     pub web_whitelist: Vec<String>,
     /// MCP-сервер включён вручную (endpoint /api/mcp, только localhost)
     pub mcp_enabled: bool,
+    pub mcp_read_only: bool,
     /// API для внешних программ
     pub apiEnabled: bool,
     /// ключ API (пустой, если у запроса нет полного доступа)
@@ -154,6 +163,12 @@ pub struct SettingsDTO {
     pub dwm_status: String,
     /// проверять обновления автоматически (раз в час)
     pub auto_update_check: bool,
+    /// фоновый авто-анализ места: включён, порог изменения объёма (ГБ) и потолок нагрузки (%)
+    pub auto_analysis_enabled: bool,
+    pub auto_analysis_min_change_gb: i64,
+    pub auto_analysis_max_load_percent: i64,
+    /// ИИ-подписи папок в анализе места (модель из пака)
+    pub llm_tags_enabled: bool,
     /// запускать клиент с правами администратора (для SMART на всех дисках)
     pub run_as_admin: bool,
     /// резервные копии базы по расписанию
@@ -577,6 +592,9 @@ pub struct RealDisk {
     /// Виртуальный диск (гипервизор не пробрасывает SMART)
     #[serde(default)]
     pub virtual_disk: bool,
+    /// Скрытый раздел (служебный/другой ОС)
+    #[serde(default)]
+    pub hidden: bool,
     pub health: String,
     /// Из-за чего статус «Внимание/Критично»: имя SMART-атрибута, «Температура», «Занятость».
     /// serde(default): старый клиент может прислать JSON без поля по IPC.
@@ -584,4 +602,7 @@ pub struct RealDisk {
     pub health_cause: Option<String>,
     pub latency_ms: f64,
     pub drive_life: Option<DriveLifeDTO>,
+    /// Идентификатор носителя: M:<маркер из корня> | S:<серийник> | F:<модель-ФС-объём> | N:<имя-объём>
+    #[serde(default)]
+    pub fingerprint: String,
 }

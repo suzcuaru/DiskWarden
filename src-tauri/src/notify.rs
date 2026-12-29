@@ -1,16 +1,11 @@
-// ─────────────────── Windows-уведомления о проблемах дисков ───────────────────
-// Раз в минуту проверяем пороги: мало места (≥90 % занято), внимание/критично по
-// SMART, перегрев (≥60 °C). Тост приходит один на «фронт» проблемы — пока состояние
-// не вернётся к норме, повторов нет. В тексте всегда модель и серийный номер диска.
+// ─────────────────── Windows-уведомления (тонкий клиент) ───────────────────
+// Клиент не вычисляет пороги и не читает диски/БД: раз в минуту он забирает
+// готовые тосты у службы (GET /api/notifications/poll по IPC) и показывает их.
+// Дедупликация «фронтов» проблем и очередь событий правил живут в службе
+// (notify_bus.rs).
 
-use std::collections::HashSet;
-use std::sync::Mutex;
 use tauri_plugin_notification::NotificationExt;
 
-static STATE: Mutex<Option<HashSet<(String, &'static str)>>> = Mutex::new(None);
-
-const USAGE_LOW: f64 = 90.0;
-const TEMP_HOT: i64 = 60;
 const CHECK_EVERY_SEC: u64 = 60;
 
 pub fn spawn(app: tauri::AppHandle) {
@@ -24,93 +19,22 @@ pub fn spawn(app: tauri::AppHandle) {
     });
 }
 
-fn health_text(health: &str) -> &'static str {
-    match health {
-        "critical" => "критично — диск может скоро выйти из строя",
-        "warning" => "требует внимания",
-        _ => "в норме",
+fn tick(app: &tauri::AppHandle) {
+    let Some(v) = crate::ipc::api_get("/api/notifications/poll") else { return };
+    let Some(list) = v.get("toasts").and_then(|x| x.as_array()) else { return };
+    for t in list {
+        let title = t.get("title").and_then(|x| x.as_str()).unwrap_or("DiskWarden");
+        let body = t.get("body").and_then(|x| x.as_str()).unwrap_or("");
+        let _ = app
+            .notification()
+            .builder()
+            .title(title.to_string())
+            .body(body.to_string())
+            .show();
     }
 }
 
-fn tick(app: &tauri::AppHandle) {
-    let conn = crate::db::open();
-    let s = crate::db::get_settings(&conn);
-    drop(conn);
-    if !s.notifyProblems && !s.notifyFreeSpace {
-        return;
-    }
-    let prev = STATE
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .take()
-        .unwrap_or_default();
-    let mut now: HashSet<(String, &'static str)> = HashSet::new();
-
-    for d in crate::disks::enumerate() {
-        if d.kind != "local" {
-            continue; // сетевые тома не дёргаем тостами: состояние по сети приблизительное
-        }
-        let sn = d.serial.trim();
-        let sn_part = if sn.is_empty() {
-            String::new()
-        } else {
-            format!(" · S/N {}", sn)
-        };
-        let ident = format!("{}{}{}", d.model, sn_part, if d.model.is_empty() && sn.is_empty() { d.name.clone() } else { String::new() });
-
-        // мало места
-        let total = d.total_bytes.max(1);
-        let used = (total.saturating_sub(d.free_bytes.max(0))) as f64;
-        let usage = used * 100.0 / total as f64;
-        let key_space = (d.id.clone(), "space");
-        if s.notifyFreeSpace && usage >= USAGE_LOW {
-            now.insert(key_space.clone());
-            if !prev.contains(&key_space) {
-                let _ = app
-                    .notification()
-                    .builder()
-                    .title(format!("DiskWarden: мало места на {}", d.code.to_uppercase()))
-                    .body(format!(
-                        "Занято {:.0} % — свободно {}. Диск: {}",
-                        usage,
-                        crate::ops::gb_label(d.free_bytes),
-                        ident
-                    ))
-                    .show();
-            }
-        }
-
-        // SMART и температура
-        if s.notifyProblems {
-            let key_health = (d.id.clone(), "health");
-            if d.health == "warning" || d.health == "critical" {
-                now.insert(key_health.clone());
-                if !prev.contains(&key_health) {
-                    let _ = app
-                        .notification()
-                        .builder()
-                        .title(format!("DiskWarden: проблема с диском {}", d.code.to_uppercase()))
-                        .body(format!("SMART: {}. Диск: {}", health_text(&d.health), ident))
-                        .show();
-                }
-            }
-            let key_temp = (d.id.clone(), "temp");
-            if d.temperature_c.unwrap_or(0) >= TEMP_HOT {
-                now.insert(key_temp.clone());
-                if !prev.contains(&key_temp) {
-                    let _ = app
-                        .notification()
-                        .builder()
-                        .title(format!("DiskWarden: перегрев диска {}", d.code.to_uppercase()))
-                        .body(format!(
-                            "Температура {} °C — проверьте охлаждение. Диск: {}",
-                            d.temperature_c.unwrap_or(0),
-                            ident
-                        ))
-                        .show();
-                }
-            }
-        }
-    }
-    *STATE.lock().unwrap_or_else(|p| p.into_inner()) = Some(now);
+/// Событие правила из движка (в GUI-процессе движок не работает — только служба).
+pub fn rule_run(title: &str, body: &str) {
+    crate::notify_bus::push_rule(title, body);
 }

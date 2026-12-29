@@ -1,0 +1,288 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>DiskWarden — вход</title>
+<style>
+  /* Токены дизайн-системы DiskWarden (src/app/globals.css):
+     тёмная — максимально чёрный графит, карточка на ступень выше;
+     светлая — мягкий off-white; акцент — изумрудный. */
+  :root {
+    color-scheme: light;
+    --radius: 0.75rem;
+    --bg: oklch(0.972 0.003 160);
+    --fg: oklch(0.2 0.01 170);
+    --card: oklch(0.995 0.002 160);
+    --muted: oklch(0.955 0.004 160);
+    --muted-fg: oklch(0.51 0.012 170);
+    --border: oklch(0.9 0.005 160);
+    --input-bg: oklch(0.955 0.004 160);
+    --primary: oklch(0.596 0.145 163.2);
+    --primary-hi: oklch(0.66 0.14 163.2);
+    --primary-fg: oklch(0.985 0 0);
+    --destructive: oklch(0.577 0.245 27.325);
+    --warning: oklch(0.68 0.155 55);
+    --glow: oklch(0.596 0.145 163.2 / 9%);
+    --glow2: oklch(0.6 0.118 184.7 / 7%);
+    --btn-shadow: 0 8px 22px -6px oklch(0.596 0.145 163.2 / 45%);
+    --logo-shadow: 0 2px 10px oklch(0 0 0 / 8%), 0 12px 34px -12px oklch(0.596 0.145 163.2 / 30%);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      color-scheme: dark;
+      --bg: oklch(0.065 0.005 250);
+      --fg: oklch(0.93 0.004 250);
+      --card: oklch(0.105 0.006 250);
+      --muted: oklch(0.165 0.006 250);
+      --muted-fg: oklch(0.7 0.006 250);
+      --border: oklch(1 0 0 / 8.5%);
+      --input-bg: oklch(0.14 0.006 250);
+      --primary: oklch(0.696 0.17 162.48);
+      --primary-hi: oklch(0.76 0.15 162.48);
+      --primary-fg: oklch(0.985 0 0);
+      --destructive: oklch(0.704 0.191 22.216);
+      --warning: oklch(0.8 0.16 85);
+      --glow: oklch(0.696 0.17 162.48 / 11%);
+      --glow2: oklch(0.6 0.118 184.7 / 8%);
+      --btn-shadow: 0 10px 26px -8px oklch(0.696 0.17 162.48 / 55%);
+      --logo-shadow: 0 2px 10px oklch(0 0 0 / 45%), 0 14px 38px -12px oklch(0.696 0.17 162.48 / 40%);
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    display: grid; place-items: center; padding: 28px 20px;
+    font: 14px/1.5 "Geist", "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+    color: var(--fg);
+    background:
+      radial-gradient(720px 420px at 50% -8%, var(--glow), transparent 68%),
+      radial-gradient(560px 380px at 50% 108%, var(--glow2), transparent 70%),
+      var(--bg);
+    position: relative;
+  }
+  /* едва заметная точечная сетка, как в панели приложения */
+  body::before {
+    content: ""; position: fixed; inset: 0; pointer-events: none;
+    background-image: radial-gradient(color-mix(in oklab, var(--fg) 7%, transparent) 1px, transparent 1px);
+    background-size: 26px 26px;
+    mask-image: radial-gradient(640px 460px at 50% 42%, #000 0%, transparent 72%);
+  }
+  .col { position: relative; width: min(368px, 100%); display: grid; justify-items: center; }
+
+  .logo-chip {
+    width: 60px; height: 60px; padding: 12px;
+    border-radius: calc(var(--radius) + 2px);
+    background: var(--card);
+    border: 1px solid var(--border);
+    box-shadow: var(--logo-shadow);
+    margin-bottom: 18px;
+  }
+  .logo-chip img { width: 100%; height: 100%; display: block; }
+
+  h1 { margin: 0; font-size: 23px; font-weight: 680; letter-spacing: -0.02em; text-align: center; }
+  .sub { margin: 7px 0 26px; color: var(--muted-fg); font-size: 13.5px; text-align: center; max-width: 30ch; }
+
+  .card {
+    width: 100%;
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: calc(var(--radius) + 4px);
+    padding: 22px;
+    box-shadow: 0 1px 2px oklch(0 0 0 / 6%), 0 20px 50px -20px oklch(0 0 0 / 25%);
+  }
+  label { display: block; font-size: 12.5px; font-weight: 500; color: var(--muted-fg); margin: 0 0 6px; }
+  .field { margin-bottom: 14px; }
+  .control { position: relative; }
+  input {
+    width: 100%; height: 42px; padding: 0 12px;
+    border-radius: calc(var(--radius) - 2px);
+    border: 1px solid var(--border);
+    background: var(--input-bg); color: var(--fg);
+    font: inherit; outline: none;
+    transition: border-color .15s, box-shadow .15s, background .15s;
+  }
+  input::placeholder { color: color-mix(in oklab, var(--muted-fg) 70%, transparent); }
+  input:focus {
+    border-color: var(--primary);
+    box-shadow: 0 0 0 3px color-mix(in oklab, var(--primary) 22%, transparent);
+  }
+  .has-eye input { padding-right: 42px; }
+  .eye {
+    position: absolute; right: 5px; top: 5px;
+    width: 32px; height: 32px; border: 0; border-radius: calc(var(--radius) - 4px);
+    display: grid; place-items: center; cursor: pointer;
+    background: transparent; color: var(--muted-fg);
+    transition: background .15s, color .15s;
+  }
+  .eye:hover { background: color-mix(in oklab, var(--fg) 6%, transparent); color: var(--fg); }
+  .eye svg { width: 16px; height: 16px; }
+
+  button.submit {
+    width: 100%; height: 42px; margin-top: 6px;
+    border: 0; border-radius: calc(var(--radius) - 2px); cursor: pointer;
+    font: 600 14px/1 inherit; font-family: inherit;
+    letter-spacing: .01em;
+    color: var(--primary-fg);
+    background: linear-gradient(180deg, var(--primary-hi), var(--primary));
+    box-shadow: var(--btn-shadow), inset 0 1px 0 oklch(1 0 0 / 14%);
+    transition: filter .15s, transform .06s, opacity .15s;
+    position: relative;
+  }
+  button.submit:hover:not(:disabled) { filter: brightness(1.06); }
+  button.submit:active:not(:disabled) { transform: translateY(0.5px); }
+  button.submit:disabled { opacity: .6; cursor: default; }
+  button.submit.busy { color: transparent; }
+  button.submit.busy::after {
+    content: ""; position: absolute; left: 50%; top: 50%;
+    width: 17px; height: 17px; margin: -8.5px 0 0 -8.5px;
+    border-radius: 50%;
+    border: 2px solid color-mix(in oklab, var(--primary-fg) 35%, transparent);
+    border-top-color: var(--primary-fg);
+    animation: spin .7s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  .msg {
+    display: none; margin-top: 14px; padding: 10px 12px;
+    border-radius: calc(var(--radius) - 2px); font-size: 12.5px; line-height: 1.5;
+  }
+  .msg.err {
+    display: flex; gap: 8px; align-items: flex-start;
+    color: var(--destructive);
+    background: color-mix(in oklab, var(--destructive) 11%, transparent);
+    border: 1px solid color-mix(in oklab, var(--destructive) 32%, transparent);
+  }
+  .msg.lock {
+    display: flex; gap: 8px; align-items: flex-start;
+    color: var(--warning);
+    background: color-mix(in oklab, var(--warning) 11%, transparent);
+    border: 1px solid color-mix(in oklab, var(--warning) 32%, transparent);
+  }
+  .msg svg { flex: 0 0 auto; width: 14px; height: 14px; margin-top: 2px; }
+
+  .foot { margin-top: 22px; color: var(--muted-fg); font-size: 11.5px; opacity: .8; text-align: center; }
+
+  @media (prefers-reduced-motion: reduce) {
+    * { animation: none !important; transition: none !important; }
+  }
+</style>
+</head>
+<body>
+<div class="col">
+  <div class="logo-chip"><img src="data:image/png;base64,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" alt="DiskWarden"></div>
+  <h1>Вход в веб-панель</h1>
+  <p class="sub">Интерфейс и данные откроются только после авторизации.</p>
+  <main class="card">
+    <form id="auth-form" autocomplete="on" novalidate>
+      <div class="field">
+        <label for="login">Логин</label>
+        <div class="control">
+          <input id="login" name="login" type="text" placeholder="admin" autocomplete="username" spellcheck="false" autocapitalize="off" required autofocus>
+        </div>
+      </div>
+      <div class="field">
+        <label for="password">Пароль</label>
+        <div class="control has-eye">
+          <input id="password" name="password" type="password" placeholder="••••••••" autocomplete="current-password" required>
+          <button type="button" class="eye" id="toggle-eye" aria-label="Показать пароль">
+            <svg id="eye-on" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/></svg>
+            <svg id="eye-off" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="display:none"><path d="M17.94 17.94A10.07 10.07 0 0112 20c-7 0-11-8-11-8a18.45 18.45 0 015.06-5.94M9.9 4.24A9.12 9.12 0 0112 4c7 0 11 8 11 8a18.5 18.5 0 01-2.16 3.19m-6.72-1.07a3 3 0 11-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>
+          </button>
+        </div>
+      </div>
+      <button id="submit" class="submit" type="submit">Войти</button>
+    </form>
+    <div id="msg" class="msg" role="alert" aria-live="polite"></div>
+  </main>
+  <div class="foot">© 2026 DiskWarden</div>
+</div>
+<script>
+(function () {
+  var form = document.getElementById("auth-form");
+  var login = document.getElementById("login");
+  var pass = document.getElementById("password");
+  var btn = document.getElementById("submit");
+  var msg = document.getElementById("msg");
+  var eyeBtn = document.getElementById("toggle-eye");
+  var eyeOn = document.getElementById("eye-on");
+  var eyeOff = document.getElementById("eye-off");
+  var blockedUntil = 0, timer = 0;
+
+  eyeBtn.addEventListener("click", function () {
+    var show = pass.type === "password";
+    pass.type = show ? "text" : "password";
+    eyeOn.style.display = show ? "none" : "";
+    eyeOff.style.display = show ? "" : "none";
+    eyeBtn.setAttribute("aria-label", show ? "Скрыть пароль" : "Показать пароль");
+    pass.focus();
+  });
+
+  function setMsg(text, cls) {
+    if (!text) { msg.className = "msg"; msg.innerHTML = ""; return; }
+    var ico = cls === "lock"
+      ? '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>'
+      : '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>';
+    msg.className = "msg " + (cls || "err");
+    msg.innerHTML = ico + "<span></span>";
+    msg.lastChild.textContent = text;
+  }
+  function fmtLeft(ms) {
+    var s = Math.max(0, Math.ceil(ms / 1000));
+    var h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+    if (h > 0) return h + " ч " + m + " мин";
+    if (m > 0) return m + " мин " + sec + " с";
+    return sec + " с";
+  }
+  function setBusy(b) { btn.classList.toggle("busy", b); btn.disabled = b || blockedUntil > Date.now(); }
+  function setBlocked(seconds, text) {
+    blockedUntil = Date.now() + seconds * 1000;
+    btn.disabled = true;
+    clearInterval(timer);
+    function tick() {
+      var left = blockedUntil - Date.now();
+      if (left <= 0) {
+        clearInterval(timer); blockedUntil = 0; btn.disabled = false;
+        setMsg("Блокировка снята — можно снова попробовать войти.", "lock");
+        return;
+      }
+      setMsg((text || "Слишком много попыток входа. Вход заблокирован.") + " Повторите попытку через " + fmtLeft(left) + ".", "lock");
+    }
+    tick();
+    timer = setInterval(tick, 1000);
+  }
+  form.addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    if (blockedUntil > Date.now()) return;
+    var l = login.value.trim();
+    if (!l) { setMsg("Введите логин.", "err"); login.focus(); return; }
+    if (!pass.value) { setMsg("Введите пароль.", "err"); pass.focus(); return; }
+    setBusy(true);
+    setMsg("", "");
+    fetch("/api/auth/login", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ login: l, password: pass.value })
+    }).then(function (res) {
+      if (res.status === 204) { window.location.replace("/"); return null; }
+      return res.json().catch(function () { return {}; }).then(function (data) {
+        if (res.status === 429 && data && data.retryAfterSec) {
+          setBlocked(Number(data.retryAfterSec), data.error || "Слишком много попыток входа. Вход заблокирован.");
+        } else {
+          setMsg((data && data.error) || "Не удалось войти. Проверьте логин и пароль.", "err");
+          btn.disabled = false;
+          pass.select();
+        }
+      });
+    }).catch(function () {
+      setMsg("Нет связи с сервером DiskWarden. Проверьте, что служба запущена.", "err");
+      btn.disabled = false;
+    }).finally(function () { setBusy(false); });
+  });
+  try { login.focus(); } catch (e) {}
+})();
+</script>
+</body>
+</html>

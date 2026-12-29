@@ -45,6 +45,7 @@ pub(crate) fn disk_dto(_conn: &rusqlite::Connection, d: &RealDisk, sparkline: Ve
         smartSource: if d.smart_source.is_empty() { "unavailable".into() } else { d.smart_source.clone() },
         smartUnavailableReason: d.smart_unavailable_reason.clone(),
         virtualDisk: d.virtual_disk,
+        hidden: d.hidden,
         health: d.health.clone(),
         healthCause: d.health_cause.clone(),
         isSystem: d.is_system,
@@ -61,17 +62,34 @@ pub(crate) fn disk_dto(_conn: &rusqlite::Connection, d: &RealDisk, sparkline: Ve
 /// Запомнить подключённые диски (флешки, сетевые, локальные) в таблице RememberedDisk.
 pub(crate) fn remember_disks(conn: &rusqlite::Connection, disks: &[RealDisk], now: i64) {
     for d in disks {
+        if d.hidden { continue; } // скрытые разделы не запоминаем
         let used = (d.total_bytes - d.free_bytes).max(0);
         let pct = if d.total_bytes > 0 { used as f64 * 100.0 / d.total_bytes as f64 } else { 0.0 };
         let life_json = d.drive_life.as_ref().and_then(|v| serde_json::to_string(v).ok());
+        // дедуп по отпечатку: тот же носитель под другой буквой — переносим историю
+        let fp = if d.fingerprint.is_empty() { crate::disks::disk_fingerprint(d) } else { d.fingerprint.clone() };
+        if !fp.is_empty() {
+            if let Ok(mut stmt) = conn.prepare("SELECT diskId FROM RememberedDisk WHERE fingerprint=?1 AND diskId<>?2 LIMIT 1") {
+                match stmt.query_row(rusqlite::params![fp, d.id], |r| r.get::<_, String>(0)) {
+                    Ok(old) => {
+                        let _ = conn.execute("UPDATE DiskHistory SET diskId=?1 WHERE diskId=?2", rusqlite::params![d.id, old]);
+                        let _ = conn.execute("UPDATE DiskHistoryDaily SET diskId=?1 WHERE diskId=?2", rusqlite::params![d.id, old]);
+                        let _ = conn.execute("UPDATE SpaceCache SET diskId=?1 WHERE diskId=?2", rusqlite::params![d.id, old]);
+                        let _ = conn.execute("DELETE FROM RememberedDisk WHERE diskId=?1", rusqlite::params![old]);
+                    }
+                    Err(rusqlite::Error::QueryReturnedNoRows) => {}
+                    Err(_) => {}
+                }
+            }
+        }
         let _ = conn.execute(
-            "INSERT INTO RememberedDisk(diskId,code,name,target,kind,protocol,driveType,model,serialNumber,fileSystem,totalBytes,usedBytes,freeBytes,usagePercent,smartSupported,health,healthCause,isSystem,temperatureC,latencyMs,driveLife,firstSeenAt,lastSeenAt)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?22)
-             ON CONFLICT(diskId) DO UPDATE SET code=excluded.code,name=excluded.name,target=excluded.target,kind=excluded.kind,protocol=excluded.protocol,driveType=excluded.driveType,model=excluded.model,serialNumber=excluded.serialNumber,fileSystem=excluded.fileSystem,totalBytes=excluded.totalBytes,usedBytes=excluded.usedBytes,freeBytes=excluded.freeBytes,usagePercent=excluded.usagePercent,smartSupported=excluded.smartSupported,health=excluded.health,healthCause=excluded.healthCause,isSystem=excluded.isSystem,temperatureC=excluded.temperatureC,latencyMs=excluded.latencyMs,driveLife=excluded.driveLife,lastSeenAt=excluded.lastSeenAt",
+            "INSERT INTO RememberedDisk(diskId,code,name,target,kind,protocol,driveType,model,serialNumber,fileSystem,totalBytes,usedBytes,freeBytes,usagePercent,smartSupported,health,healthCause,isSystem,temperatureC,latencyMs,driveLife,fingerprint,firstSeenAt,lastSeenAt)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?23)
+             ON CONFLICT(diskId) DO UPDATE SET code=excluded.code,name=excluded.name,target=excluded.target,kind=excluded.kind,protocol=excluded.protocol,driveType=excluded.driveType,model=excluded.model,serialNumber=excluded.serialNumber,fileSystem=excluded.fileSystem,totalBytes=excluded.totalBytes,usedBytes=excluded.usedBytes,freeBytes=excluded.freeBytes,usagePercent=excluded.usagePercent,smartSupported=excluded.smartSupported,health=excluded.health,healthCause=excluded.healthCause,isSystem=excluded.isSystem,temperatureC=excluded.temperatureC,latencyMs=excluded.latencyMs,driveLife=excluded.driveLife,fingerprint=excluded.fingerprint,lastSeenAt=excluded.lastSeenAt",
             params![
                 d.id, d.code, d.name, d.target, d.kind, d.protocol, d.drive_type, d.model, d.serial, d.file_system,
                 d.total_bytes, used, d.free_bytes.max(0), pct, d.smart_supported as i64, d.health, d.health_cause,
-                d.is_system as i64, d.temperature_c, d.latency_ms, life_json, now
+                d.is_system as i64, d.temperature_c, d.latency_ms, life_json, fp, now
             ],
         );
     }
@@ -87,6 +105,7 @@ pub(crate) fn remembered_disks(conn: &rusqlite::Connection, present: &[String]) 
             let life_json: Option<String> = r.get(20)?;
             let drive_life = life_json.and_then(|j| serde_json::from_str::<DriveLifeDTO>(&j).ok());
             Ok(DiskDTO {
+                hidden: false,
                 id: r.get(0)?,
                 code: r.get(1)?,
                 name: r.get(2)?,
