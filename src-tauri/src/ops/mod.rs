@@ -78,6 +78,11 @@ pub const CATEGORIES: &[CategoryDef] = &[
     CategoryDef { id: "store-cache", label: "Кэш Microsoft Store", network_only: false, path_label: r"%LOCALAPPDATA%\Packages\WinStore" },
     CategoryDef { id: "dump-logs", label: "Дампы памяти и отчёты", network_only: false, path_label: r"C:\Windows\Minidump · WER" },
     CategoryDef { id: "downloads", label: "Старые загрузки (30+ дней)", network_only: false, path_label: "%USERPROFILE%\\Downloads (старше 30 дней)" },
+    CategoryDef { id: "shader-cache", label: "Кэш шейдеров и графики", network_only: false, path_label: r"D3DSCache · NVIDIA · AMD" },
+    CategoryDef { id: "app-cache", label: "Кэш приложений", network_only: false, path_label: "Discord · Slack · Teams · Spotify" },
+    CategoryDef { id: "inet-cache", label: "Кэш Интернета Windows", network_only: false, path_label: r"%LOCALAPPDATA%\Microsoft\Windows\INetCache" },
+    CategoryDef { id: "dev-caches", label: "Кэш пакетных менеджеров", network_only: false, path_label: "npm · yarn · pip" },
+    CategoryDef { id: "windows-logs", label: "Логи и отчёты Windows", network_only: false, path_label: r"C:\Windows\Logs · LiveKernelReports" },
     CategoryDef { id: "net-temp", label: "Временные папки ресурса", network_only: true, path_label: r"{target}\@tmp · {target}\.tmp" },
     CategoryDef { id: "net-cache", label: "Кэш превью NAS", network_only: true, path_label: r"{target}\@eaDir" },
 ];

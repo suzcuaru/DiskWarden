@@ -1,4 +1,6 @@
 // DTO-типы API — 1:1 с src/lib/types.ts фронтенда.
+// camelCase-поля — сознательный контракт API (1:1 с src/lib/types.ts), имена не менять.
+#![allow(non_snake_case)]
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Serialize)]
@@ -62,6 +64,12 @@ pub struct DiskDTO {
     pub driveLife: Option<DriveLifeDTO>,
     pub connected: bool,
     pub lastSeenAt: Option<i64>,
+    /// Учётная запись, закреплённая за сетевым диском (netCreds), если известна
+    #[serde(default)]
+    pub credUser: Option<String>,
+    /// Сетевой диск без учётной записи — доступ только в режиме просмотра
+    #[serde(default)]
+    pub accessLimited: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -163,6 +171,8 @@ pub struct SettingsDTO {
     pub dwm_status: String,
     /// проверять обновления автоматически (раз в час)
     pub auto_update_check: bool,
+    /// папка локальных обновлений: установщики DiskWarden-Setup-*.exe
+    pub update_folder: String,
     /// фоновый авто-анализ места: включён, порог изменения объёма (ГБ) и потолок нагрузки (%)
     pub auto_analysis_enabled: bool,
     pub auto_analysis_min_change_gb: i64,
@@ -183,6 +193,8 @@ pub struct SettingsDTO {
     pub backup_keep: i64,
     /// сколько дней хранить детальную историю (старше — по дню в DiskHistoryDaily)
     pub history_days: i64,
+    /// хранить дневную историю и журнал за прошлый календарный год (иначе только текущий год)
+    pub keep_previous_year: bool,
     /// сжимать базу автоматически при достижении размера
     pub db_compact_auto: bool,
     /// порог автоматического сжатия, МБ
@@ -268,6 +280,7 @@ pub struct CleanupRuleDTO {
     pub archiveKeep: i64,
 }
 
+#[allow(dead_code)] // вызывается serde при Deserialize (rule.kind)
 fn default_rule_kind() -> String {
     "files".into()
 }
@@ -341,6 +354,7 @@ pub struct JunkCategoryResult {
     pub note: Option<String>,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Serialize)]
 pub struct DuplicateFile {
     pub path: String,
@@ -348,6 +362,7 @@ pub struct DuplicateFile {
     pub modifiedAt: i64,
 }
 
+#[allow(dead_code)] // зеркало типов фронтенда (types.ts): дубликаты
 #[derive(Clone, Serialize)]
 pub struct DuplicateGroup {
     pub id: String,

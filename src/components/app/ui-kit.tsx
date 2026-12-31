@@ -271,12 +271,13 @@ interface StatTileProps {
  */
 export function StatTile({ id, label, value, sub, icon, tone = "default", barPercent, barClassName, sparkline, className, testId }: StatTileProps) {
   return (
-    <div id={id} data-testid={testId} className={cn("min-w-0 rounded-xl border border-border bg-muted/25 px-3.5 py-3", className)}>
+    <div id={id} data-testid={testId} className={cn("flex h-full min-w-0 flex-col rounded-xl border border-border bg-muted/25 px-3.5 py-3", className)}>
       <div className="flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
         {icon}
         <span className="truncate">{label}</span>
       </div>
-      <div className={cn("mt-1 truncate text-xl font-bold tracking-tight tabular-nums", TONE_VALUE[tone])}>{value}</div>
+      {/* flex-1: значение растягивается, подписи и спарклайн прижаты к низу — плитка заполняется целиком */}
+      <div className={cn("mt-1.5 flex-1 truncate text-2xl font-bold leading-tight tracking-tight tabular-nums", TONE_VALUE[tone])}>{value}</div>
       {barPercent !== undefined && (
         <ProgressBar className="mt-2" value={barPercent} fillClassName={barClassName ?? TONE_BAR[tone]} ariaLabel={label} />
       )}

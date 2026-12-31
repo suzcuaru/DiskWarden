@@ -1275,6 +1275,7 @@ impl FloorBoundary for str {
 /// Результат: обновлённый job-рекорд и правка БД. Вызывается из фонового потока.
 ///
 /// Возвращает (jobs_done, total_files_updated).
+#[allow(dead_code)]
 pub fn watch_incremental(stop: &AtomicBool) -> (usize, usize) {
     let mut conn = crate::db::open();
     // (sourceId, target) источников с включённым слежением. RealDisk тут не нужен —
@@ -1379,6 +1380,7 @@ pub fn watch_incremental(stop: &AtomicBool) -> (usize, usize) {
 /// Точка входа для фонового watcher'а. Запускает один проход проверки всех
 /// дисков с watchChanges и возвращает статус. Вызывается из отдельного потока
 /// с интервалом pollIndexSec (настройка из настроек).
+#[allow(dead_code)] // точка входа фонового watcher (пока не подключён)
 pub fn watch_worker(stop: &AtomicBool) {
     let (_updated, _skipped) = watch_incremental(stop);
     // TODO: можно здесь.emit событие в журнал или обновить состояние через IPC

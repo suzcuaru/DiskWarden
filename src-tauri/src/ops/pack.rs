@@ -1,12 +1,15 @@
-// Единый пак компонентов (OCR-модель + llama-server + RustyRAR одним zip).
+// Паки компонентов: каждый пак — отдельный самостоятельный zip со своим
+// PACK.json {"id","name","packVersion","files","sha256"} (OCR и RustyRAR —
+// разные паки, новые добавляются без изменения программы).
 //
-// - установка из zip: POST /api/pack/install {zipPath} — OCR-часть ставится
-//   штатным ocr_pack::pack_install (валидация имён/магий/SHA-256 по PACK.json),
-//   rustyrar.exe кладётся рядом с программой (где его ищет ops::archive::rustyrar_exe);
-// - установка из GitHub: POST /api/pack/install-github — фоновый поток скачивает
-//   zip пака из последнего релиза (PowerShell, HTTPS из руста недоступен) и
-//   устанавливает его; статус — GET /api/pack/install-status (AppSetting);
-// - сборка: build-release.bat упаковывает build\pack\ в dst\DiskWarden-Pack-<версия>.zip.
+// - установка из zip: POST /api/pack/install {zipPath} — всё files[] манифеста
+//   распаковывается в data_dir\packs\<id>\ с проверкой SHA-256; rustyrar.exe
+//   дополнительно кладётся рядом с программой (его ищет ops::archive::rustyrar_exe).
+//   Старый единый пак (PACK.json без «id») ставится по легаси-пути
+//   ocr_pack::pack_install — обратная совместимость;
+// - статус фоновой установки — GET /api/pack/install-status (AppSetting);
+// - сборка: build-release.bat собирает dst\DiskWarden-Pack-OCR-<v>.zip и
+//   dst\DiskWarden-Pack-RustyRAR-<v>.zip из build\packs\<имя>\.
 
 use crate::db;
 use rusqlite::Connection;
@@ -16,8 +19,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-const GH_API: &str = "https://api.github.com/repos/suzcuaru/DiskWarden/releases/latest";
-const RUSTYRAR_EXE: &str = "rustyrar.exe";
+pub const RUSTYRAR_EXE: &str = "rustyrar.exe";
 const ST_KEY: &str = "packInstallState"; // idle | downloading | installing | done | error
 const MSG_KEY: &str = "packInstallMsg";
 /// Установка идёт прямо сейчас в этом процессе (защита от вечного «downloading»
@@ -73,6 +75,148 @@ fn extract_zip_entry(zip_path: &str, entry: &str, out: &Path) -> Result<(), Stri
     fs::write(out, &buf).map_err(|err| format!("{}: {err}", out.display()))
 }
 
+/// Путь к rustyrar.exe рядом с программой (None — не определить).
+pub fn rustyrar_path() -> Option<PathBuf> {
+    exe_dir().map(|d| d.join(RUSTYRAR_EXE))
+}
+
+/// Проверить SHA-256 распакованного файла по манифесту PACK.json из того же zip.
+/// Нет записи в манифесте (старый пак) — пропускаем; расхождение — ошибка.
+fn verify_zip_hash(zip_path: &str, base: &str, out: &Path) -> Result<(), String> {
+    let Some(entry) = find_zip_entry(zip_path, "PACK.json")? else { return Ok(()) };
+    let f = fs::File::open(zip_path).map_err(|e| format!("zip не открылся: {e}"))?;
+    let mut ar = zip::ZipArchive::new(f).map_err(|e| format!("zip: {e}"))?;
+    let mut e = ar.by_name(&entry).map_err(|err| format!("zip: {err}"))?;
+    let mut s = String::new();
+    e.read_to_string(&mut s).map_err(|err| format!("PACK.json: {err}"))?;
+    let v: serde_json::Value = serde_json::from_str(&s).map_err(|err| format!("PACK.json: {err}"))?;
+    let (Some(files), Some(hashes)) = (
+        v.get("files").and_then(|x| x.as_array()),
+        v.get("sha256").and_then(|x| x.as_array()),
+    ) else {
+        return Ok(());
+    };
+    let mut want: Option<String> = None;
+    for (fname, fhash) in files.iter().zip(hashes.iter()) {
+        let (Some(fname), Some(fhash)) = (fname.as_str(), fhash.as_str()) else { continue };
+        let lower = fname.to_ascii_lowercase();
+        let b = lower.rsplit('/').next().unwrap_or(&lower);
+        if b == base.to_ascii_lowercase() && !fhash.is_empty() {
+            want = Some(fhash.to_string());
+        }
+    }
+    let Some(want) = want else { return Ok(()) };
+    let real = crate::ops::ocr_pack::sha256_file(out)?;
+    if !real.eq_ignore_ascii_case(&want) {
+        let _ = std::fs::remove_file(out);
+        return Err(format!("PACK.json: SHA-256 {base} не сошёлся (файл повреждён)"));
+    }
+    Ok(())
+}
+
+struct PackMeta {
+    id: String,
+    name: String,
+    version: Option<String>,
+    files: Vec<String>,
+    hashes: Vec<String>,
+}
+
+/// Прочитать PACK.json из zip (по basename). Err — манифеста нет или JSON битый.
+fn manifest_meta(zip_path: &str) -> Result<PackMeta, String> {
+    let Some(entry) = find_zip_entry(zip_path, "PACK.json")? else {
+        return Err("В zip нет PACK.json — это не пак DiskWarden".into());
+    };
+    let f = fs::File::open(zip_path).map_err(|e| format!("zip не открылся: {e}"))?;
+    let mut ar = zip::ZipArchive::new(f).map_err(|e| format!("zip: {e}"))?;
+    let mut e = ar.by_name(&entry).map_err(|err| format!("zip: {err}"))?;
+    let mut s = String::new();
+    e.read_to_string(&mut s).map_err(|err| format!("PACK.json: {err}"))?;
+    let v: serde_json::Value = serde_json::from_str(&s).map_err(|err| format!("PACK.json: {err}"))?;
+    let id = v.get("id").and_then(|x| x.as_str()).unwrap_or_default().trim().to_string();
+    let name = v.get("name").and_then(|x| x.as_str()).unwrap_or(&id).to_string();
+    let version = v
+        .get("packVersion")
+        .or_else(|| v.get("version"))
+        .and_then(|x| x.as_str())
+        .map(|s| s.to_string());
+    let files = v
+        .get("files")
+        .and_then(|x| x.as_array())
+        .map(|a| a.iter().filter_map(|f| f.as_str().map(|s| s.to_string())).collect())
+        .unwrap_or_default();
+    let hashes = v
+        .get("sha256")
+        .and_then(|x| x.as_array())
+        .map(|a| a.iter().filter_map(|f| f.as_str().map(|s| s.to_string())).collect())
+        .unwrap_or_default();
+    Ok(PackMeta { id, name, version, files, hashes })
+}
+
+/// Установка самостоятельного пака: всё files[] манифеста →
+/// data_dir\packs\<id>\ с проверкой SHA-256; rustyrar.exe дополнительно
+/// кладётся рядом с программой (его ищет ops::archive::rustyrar_exe).
+fn install_pack_zip(conn: &Connection, zip_path: &str, meta: &PackMeta) -> Result<PackInstallReport, String> {
+    if meta.id.is_empty() {
+        return Err("В PACK.json нет «id» пака".into());
+    }
+    if meta.files.is_empty() {
+        return Err("В PACK.json пустой список files".into());
+    }
+    let dir = crate::ops::ocr_pack::packs_root().join(&meta.id);
+    if dir.exists() {
+        fs::remove_dir_all(&dir).map_err(|e| format!("не очистить {}: {e}", dir.display()))?;
+    }
+    fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    for fname in &meta.files {
+        let lower = fname.to_ascii_lowercase();
+        let base = lower.rsplit('/').next().unwrap_or(&lower).to_string();
+        let Some(entry) = find_zip_entry(zip_path, &base)? else {
+            let _ = fs::remove_dir_all(&dir);
+            return Err(format!("В zip нет файла «{base}» из PACK.json"));
+        };
+        let out = dir.join(&base);
+        if let Err(e) = extract_zip_entry(zip_path, &entry, &out) {
+            let _ = fs::remove_dir_all(&dir);
+            return Err(e);
+        }
+        if let Err(e) = verify_zip_hash(zip_path, &base, &out) {
+            let _ = fs::remove_dir_all(&dir);
+            return Err(e);
+        }
+    }
+    // сам манифест — рядом с файлами (описание установленного пака)
+    if let Ok(Some(entry)) = find_zip_entry(zip_path, "PACK.json") {
+        let _ = extract_zip_entry(zip_path, &entry, &dir.join("PACK.json"));
+    }
+    let mut rep = PackInstallReport { ocr_version: meta.version.clone(), rustyrar: false, rustyrar_path: None };
+    if meta.id == "rustyrar" {
+        if let Some(edir) = exe_dir() {
+            let out = edir.join(RUSTYRAR_EXE);
+            let src = dir.join(RUSTYRAR_EXE);
+            if src.is_file() {
+                fs::copy(&src, &out).map_err(|e| format!("{}: {e}", out.display()))?;
+                rep.rustyrar = true;
+                rep.rustyrar_path = Some(out.to_string_lossy().to_string());
+            }
+        }
+    }
+    db::log_event(
+        conn,
+        "system",
+        "info",
+        &format!(
+            "Установлен пак «{}»{} ({} {})",
+            meta.name,
+            meta.version.as_deref().map(|v| format!(" {v}")).unwrap_or_default(),
+            meta.files.len(),
+            if meta.files.len() == 1 { "файл" } else { "файлов" }
+        ),
+        None,
+    );
+    Ok(rep)
+}
+
 /// Установка единого пака из zip: OCR-часть обязательна, RustyRAR — кладётся
 /// рядом с программой (без него сжатие 7z/tar работает через builtin ZIP).
 pub fn unified_install(conn: &Connection, zip_path: &str) -> Result<PackInstallReport, String> {
@@ -80,7 +224,12 @@ pub fn unified_install(conn: &Connection, zip_path: &str) -> Result<PackInstallR
     if z.is_empty() {
         return Err("Укажите zipPath".into());
     }
-    // 1) OCR-часть (валидация + SHA-256 внутри pack_install)
+    // Самостоятельный пак нового образца (PACK.json с «id»)
+    let meta = manifest_meta(&z)?;
+    if !meta.id.is_empty() {
+        return install_pack_zip(conn, &z, &meta);
+    }
+    // Легаси: единый пак — OCR-часть обязательна (валидация + SHA внутри pack_install)
     let ocr_version = crate::ops::ocr_pack::pack_install(conn, &z, None)?;
     // 2) RustyRAR: если в zip есть — ставим; нет — пак старого образца, не ошибка
     let mut rep = PackInstallReport { ocr_version, rustyrar: false, rustyrar_path: None };
@@ -88,6 +237,7 @@ pub fn unified_install(conn: &Connection, zip_path: &str) -> Result<PackInstallR
         if let Some(dir) = exe_dir() {
             let out = dir.join(RUSTYRAR_EXE);
             extract_zip_entry(&z, &entry, &out)?;
+            verify_zip_hash(&z, RUSTYRAR_EXE, &out)?;
             rep.rustyrar = true;
             rep.rustyrar_path = Some(out.to_string_lossy().to_string());
         }
@@ -106,31 +256,14 @@ pub fn unified_install(conn: &Connection, zip_path: &str) -> Result<PackInstallR
     Ok(rep)
 }
 
-/// Фоновое задание установки: None — сначала скачать из GitHub, Some(zip) —
-/// установить готовый zip. Статус пишется в AppSetting (install_status).
-fn spawn_install_job(zip: Option<PathBuf>) {
+/// Фоновое задание установки готового zip. Статус пишется в AppSetting.
+fn spawn_install_job(zip: PathBuf) {
     JOB_RUNNING.store(true, Ordering::SeqCst);
     std::thread::spawn(move || {
         let conn = db::open();
         let run = || -> Result<PackInstallReport, String> {
-            match zip {
-                Some(z) => {
-                    set_status(&conn, "installing", &z.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default());
-                    unified_install(&conn, &z.to_string_lossy())
-                }
-                None => {
-                    set_status(&conn, "downloading", "");
-                    let tmp = db::data_dir()
-                        .unwrap_or_else(std::env::temp_dir)
-                        .join("pack-download.zip");
-                    let _ = fs::remove_file(&tmp);
-                    let asset = gh_download(&tmp)?;
-                    set_status(&conn, "installing", &asset);
-                    let rep = unified_install(&conn, &tmp.to_string_lossy())?;
-                    let _ = fs::remove_file(&tmp);
-                    Ok(rep)
-                }
-            }
+            set_status(&conn, "installing", &zip.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default());
+            unified_install(&conn, &zip.to_string_lossy())
         };
         match run() {
             Ok(rep) => set_status(
@@ -139,7 +272,7 @@ fn spawn_install_job(zip: Option<PathBuf>) {
                 &format!(
                     "OCR {}{}",
                     rep.ocr_version.as_deref().unwrap_or("?"),
-                    if rep.rustyrar { " · RustyRAR установлен" } else { " · RustyRAR не найден в паке" }
+                    if rep.rustyrar { " · RustyRAR установлен" } else { "" }
                 ),
             ),
             Err(e) => set_status(&conn, "error", &e),
@@ -161,17 +294,7 @@ pub fn install_from_zip(conn: &Connection, zip_path: &str) -> Result<(), String>
     if st == "downloading" || st == "installing" {
         return Err("Установка пака уже идёт".into());
     }
-    spawn_install_job(Some(PathBuf::from(&z)));
-    Ok(())
-}
-
-/// Запустить установку пака из последнего релиза GitHub (фоновый поток).
-pub fn install_from_github(conn: &Connection) -> Result<(), String> {
-    let (st, _) = install_status(conn);
-    if st == "downloading" || st == "installing" {
-        return Err("Установка пака уже идёт".into());
-    }
-    spawn_install_job(None);
+    spawn_install_job(PathBuf::from(&z));
     Ok(())
 }
 
@@ -193,100 +316,4 @@ pub fn install_status(conn: &Connection) -> (String, String) {
 fn set_status(conn: &Connection, state: &str, msg: &str) {
     db::set_setting(conn, ST_KEY, state);
     db::set_setting(conn, MSG_KEY, msg);
-}
-
-/// Скачать zip пака из последнего релиза через PowerShell (HTTPS из руста
-/// недоступен: ureq собран без TLS). Возвращает имя скачанного файла.
-#[cfg(windows)]
-fn gh_download(out: &Path) -> Result<String, String> {
-    use std::process::Command;
-    let out_str = out.to_string_lossy().replace('\'', "");
-    let script = format!(
-        "$ProgressPreference='SilentlyContinue'\n\
-         $ErrorActionPreference='Stop'\n\
-         $h = @{{ 'User-Agent' = 'DiskWarden' }}\n\
-         $r = Invoke-RestMethod -Uri '{}' -Headers $h -TimeoutSec 60\n\
-         $a = $r.assets | Where-Object {{ $_.name -match '(?i)pack.*\\.zip$' }} | Select-Object -First 1\n\
-         if (-not $a) {{ throw 'v poslednem relize net zip paka' }}\n\
-         Invoke-WebRequest -Uri $a.browser_download_url -OutFile '{}' -Headers $h -TimeoutSec 600\n\
-         Write-Output $a.name\n",
-        GH_API, out_str
-    );
-    let dir = db::data_dir().unwrap_or_else(std::env::temp_dir);
-    let ps = dir.join("pack-gh-download.ps1");
-    fs::write(&ps, script).map_err(|e| format!("{}/pack-gh-download.ps1: {e}", dir.display()))?;
-    // Вывод — в файлы, процесс — с жёстким лимитом времени: при недоступном
-    // GitHub загрузка не должна висеть вечно в состоянии «Скачивание…».
-    let out_file = dir.join("pack-gh.stdout");
-    let err_file = dir.join("pack-gh.stderr");
-    let _ = fs::remove_file(&out_file);
-    let _ = fs::remove_file(&err_file);
-    let stdout = fs::File::create(&out_file).map_err(|e| format!("{}: {e}", out_file.display()))?;
-    let stderr = fs::File::create(&err_file).map_err(|e| format!("{}: {e}", err_file.display()))?;
-    let spawn = Command::new("powershell")
-        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
-        .arg(&ps)
-        .stdout(stdout)
-        .stderr(stderr)
-        .spawn();
-    let mut child = match spawn {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = fs::remove_file(&ps);
-            return Err(format!("powershell: {e}"));
-        }
-    };
-    let started = std::time::Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) => {
-                if started.elapsed() > std::time::Duration::from_secs(600) {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = fs::remove_file(&ps);
-                    let _ = fs::remove_file(&out_file);
-                    let _ = fs::remove_file(&err_file);
-                    let _ = fs::remove_file(out);
-                    return Err("GitHub: превышено время ожидания загрузки (10 мин) — проверьте доступ к GitHub и попробуйте снова".into());
-                }
-                std::thread::sleep(std::time::Duration::from_millis(250));
-            }
-            Err(e) => {
-                let _ = fs::remove_file(&ps);
-                return Err(format!("powershell: {e}"));
-            }
-        }
-    };
-    let _ = fs::remove_file(&ps);
-    let stdout_text = fs::read_to_string(&out_file).unwrap_or_default();
-    let stderr_text = fs::read_to_string(&err_file).unwrap_or_default();
-    let _ = fs::remove_file(&out_file);
-    let _ = fs::remove_file(&err_file);
-    if !status.success() {
-        let _ = fs::remove_file(out);
-        // человекочитаемая ошибка: последняя содержательная строка stderr;
-        // текст внутри .ps1 — ASCII (PowerShell 5.1 читает без BOM как ANSI), русские
-        // формулировки подставляем здесь
-        let raw = stderr_text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("сбой загрузки");
-        let short = if raw.contains("net zip paka") {
-            "в последнем релизе нет zip пака"
-        } else {
-            raw
-        };
-        return Err(format!("GitHub: {short}"));
-    }
-    let name = stdout_text
-        .lines()
-        .rev()
-        .find(|l| !l.trim().is_empty())
-        .unwrap_or("pack.zip")
-        .trim()
-        .to_string();
-    Ok(name)
-}
-
-#[cfg(not(windows))]
-fn gh_download(_out: &Path) -> Result<String, String> {
-    Err("Установка из GitHub поддерживается только в Windows".into())
 }

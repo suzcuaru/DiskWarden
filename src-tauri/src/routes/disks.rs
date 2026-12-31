@@ -102,6 +102,7 @@ pub(crate) async fn api_disk_details(State(st): State<SharedState>, Path(id): Pa
     let disks = crate::disks::enumerate();
     let found = find_disk(&disks, &id).cloned();
     let range = q.get("range").map(|s| s.as_str()).unwrap_or("day");
+    let req_year = q.get("year").and_then(|s| s.parse::<i32>().ok()).filter(|y| (2000..=2100).contains(y));
     let range_ms: i64 = match range {
         "hour" => 3_600_000,
         "week" => 7 * 24 * 3_600_000,
@@ -138,9 +139,16 @@ pub(crate) async fn api_disk_details(State(st): State<SharedState>, Path(id): Pa
     // базы сворачивает их в DiskHistoryDaily) — карта года наполняется данными.
     if range == "year" {
         let disk_id_str = found.as_ref().map(|d| d.id.clone()).unwrap_or_else(|| id.clone());
-        history = crate::maintenance::daily_history(&conn, &disk_id_str, now - range_ms)
-            .into_values()
-            .map(|d| HistoryPoint {
+        let year = req_year.unwrap_or_else(|| {
+            use chrono::Datelike;
+            chrono::Local::now().year()
+        });
+        let (start_ms, _) = crate::maintenance::local_year_bounds(year);
+        let (start_key, end_key) = crate::maintenance::local_year_day_bounds(year);
+        history = crate::maintenance::daily_history(&conn, &disk_id_str, start_ms)
+            .into_iter()
+            .filter(|(day, _)| *day >= start_key && *day < end_key)
+            .map(|(_, d)| HistoryPoint {
                 t: d.day,
                 used: d.used_max,
                 tempC: d.temp_max,

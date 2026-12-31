@@ -45,6 +45,7 @@ pub(crate) async fn api_settings_export(State(st): State<SharedState>, Extension
         "autoAnalysisMinChangeGb": s.auto_analysis_min_change_gb,
         "autoAnalysisMaxLoadPercent": s.auto_analysis_max_load_percent,
         "llmTagsEnabled": s.llm_tags_enabled,
+        "updateFolder": s.update_folder,
     }))
     .into_response()
 }
@@ -91,6 +92,7 @@ pub(crate) async fn api_settings_put(State(st): State<SharedState>, body: Option
         db::set_setting(&conn, "autoAnalysisMaxLoadPercent", &v.to_string());
     }
     if let Some(v) = b("autoUpdateCheck") { db::set_setting(&conn, "autoUpdateCheck", &v.to_string()); }
+    if let Some(v) = body.get("updateFolder").and_then(|x| x.as_str()) { db::set_setting(&conn, "updateFolder", v.trim()); }
     if let Some(v) = b("backupAuto") { db::set_setting(&conn, "backupAuto", &v.to_string()); }
     if let Some(v) = body.get("backupFreq").and_then(|x| x.as_str()) {
         let v = if v == "weekly" { "weekly" } else { "daily" };
@@ -104,6 +106,13 @@ pub(crate) async fn api_settings_put(State(st): State<SharedState>, body: Option
     }
     if let Some(v) = n("backupKeep") { db::set_setting(&conn, "backupKeep", &(v.round().clamp(1.0, 60.0) as i64).to_string()); }
     if let Some(v) = n("historyDays") { db::set_setting(&conn, "historyDays", &(v.round().clamp(7.0, 365.0) as i64).to_string()); }
+    if let Some(v) = b("keepPreviousYear") {
+        db::set_setting(&conn, "keepPreviousYear", &v.to_string());
+        // выключили хранение прошлого года — сразу убираем дневные сводки старше текущего года
+        if !v {
+            crate::maintenance::prune_daily(&conn, db::now_ms());
+        }
+    }
     if let Some(v) = b("dbCompactAuto") { db::set_setting(&conn, "dbCompactAuto", &v.to_string()); }
     if let Some(v) = n("dbCompactMb") { db::set_setting(&conn, "dbCompactMb", &(v.round().clamp(10.0, 1_000_000.0) as i64).to_string()); }
     // периоды опроса метрик: сохраняем и сразу применяем к фоновым потокам
@@ -185,6 +194,14 @@ pub(crate) async fn api_settings_put(State(st): State<SharedState>, body: Option
         db::set_setting(&conn, "dwmStatus", if v.is_empty() { "not_configured" } else { "connecting" });
     }
     if let Some(v) = n("dwmPort") { db::set_setting(&conn, "dwmPort", &v.round().clamp(1.0, 65535.0).to_string()); }
+    // логин веб-панели: до сих пор значение молча игнорировалось и
+    // логин всегда оставался заводским admin
+    if let Some(v) = body.get("webLogin").and_then(|v| v.as_str()) {
+        let v = v.trim();
+        if !v.is_empty() {
+            db::set_setting(&conn, "webLogin", v);
+        }
+    }
     if let Some(v) = body.get("webPassword").and_then(|v| v.as_str()) {
         // смена пароля завершает все открытые сеансы
         st.sessions.clear();
@@ -476,7 +493,7 @@ pub(crate) async fn api_net_linked_set(State(st): State<SharedState>, body: Opti
 
 /// Сохранённые учётные данные сетевых серверов (без паролей).
 pub(crate) async fn api_net_creds_get() -> Response {
-    Json(json!(crate::netcreds::list())).into_response()
+    Json(json!({ "list": crate::netcreds::list() })).into_response()
 }
 
 /// Добавить/обновить учётные данные сервера (с проверкой подключения).
@@ -487,7 +504,7 @@ pub(crate) async fn api_net_creds_set(body: Option<Json<Value>>) -> Response {
     let password = body.get("password").and_then(|v| v.as_str()).unwrap_or_default().to_string();
     let test = body.get("test").and_then(|v| v.as_bool()).unwrap_or(true);
     match crate::netcreds::store(&host, &user, &password, test) {
-        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Ok(warning) => Json(json!({ "ok": true, "warning": warning })).into_response(),
         Err(e) => bad(&e),
     }
 }
@@ -495,7 +512,8 @@ pub(crate) async fn api_net_creds_set(body: Option<Json<Value>>) -> Response {
 /// Удалить учётные данные сервера.
 pub(crate) async fn api_net_creds_del(body: Option<Json<Value>>) -> Response {
     let Json(body) = body.unwrap_or(Json(json!({})));
-    let Some(host) = body.get("host").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) else {
+    // сервер может быть пустым — это запись «без сервера» (запасная)
+    let Some(host) = body.get("host").and_then(|v| v.as_str()) else {
         return bad("Сервер не указан");
     };
     crate::netcreds::remove(host);

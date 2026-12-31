@@ -53,15 +53,16 @@ pub(crate) async fn api_cleanup_scan(State(_st): State<SharedState>, body: Optio
         // флаг из окна диска: корзины выбранных локальных томов отдельными категориями
         let local_categories = body.get("localCategories").and_then(|v| v.as_bool()).unwrap_or(false);
         let n_recycle = if local_categories { locals.len() as i64 } else { 0 };
-        let total = locals.len() as i64 + n_net + n_recycle;
+        let total = (locals.len() as i64 + n_net + n_recycle).max(1);
+        let job_opt: Option<String> = if job.is_empty() { None } else { Some(job.clone()) };
         let mut junk: Vec<serde_json::Value> = Vec::new();
         let mut net_results: Vec<JunkCategoryResult> = Vec::new();
         let (mut files_acc, mut bytes_acc) = (0i64, 0i64);
         for (idx, d) in locals.iter().enumerate() {
             mark(idx as i64, total, files_acc, bytes_acc, &d.code);
             let d2 = (*d).clone();
-            let job_opt = if job.is_empty() { None } else { Some(job.clone()) };
-            if let Ok(j) = tokio::task::spawn_blocking(move || ops::scan_disk_junk(&d2, job_opt.as_deref())).await {
+            let tj = job_opt.clone();
+            if let Ok(j) = tokio::task::spawn_blocking(move || ops::scan_disk_junk(&d2, tj.as_deref())).await {
                 files_acc += j.big.len() as i64 + j.old.len() as i64 + j.known.len() as i64;
                 bytes_acc += j.big_bytes + j.old_bytes + j.known_bytes;
                 junk.push(serde_json::to_value(&j).unwrap_or(json!({})));
@@ -73,14 +74,17 @@ pub(crate) async fn api_cleanup_scan(State(_st): State<SharedState>, body: Optio
         // показывает мусор ИМЕННО этого тома (его корзину), а не корзину системы
         if local_categories {
             for d in locals.iter() {
-                mark(done, total, files_acc, bytes_acc, &d.code);
+                let rlabel = format!("Корзина {}", d.code.to_uppercase());
+                mark(done, total, files_acc, bytes_acc, &rlabel);
                 let d2 = (*d).clone();
-                let scan = ops::scan_category("recycle-bin", &[d2]);
+                let tj = job_opt.clone();
+                let rl2 = rlabel.clone();
+                let scan = ops::scan_category_progress("recycle-bin", &[d2], tj.as_deref(), &rl2);
                 files_acc += scan.files_found;
                 bytes_acc += scan.bytes;
                 net_results.push(JunkCategoryResult {
                     categoryId: "recycle-bin".into(),
-                    label: format!("Корзина {}", d.code.to_uppercase()),
+                    label: rlabel,
                     path: junk_path_label("$Recycle.Bin", &scan.paths),
                     filesFound: scan.files_found,
                     bytes: scan.bytes,
@@ -96,7 +100,7 @@ pub(crate) async fn api_cleanup_scan(State(_st): State<SharedState>, body: Optio
         for (idx, c) in ops::CATEGORIES.iter().filter(|c| c.network_only).enumerate() {
             mark(done + idx as i64, total, files_acc, bytes_acc, c.label);
             let targets: Vec<RealDisk> = sel.iter().filter(|d| d.kind == "network").cloned().collect();
-            let scan = ops::scan_category(c.id, &targets);
+            let scan = ops::scan_category_progress(c.id, &targets, job_opt.as_deref(), c.label);
             files_acc += scan.files_found;
             bytes_acc += scan.bytes;
             net_results.push(JunkCategoryResult {
@@ -127,22 +131,32 @@ pub(crate) async fn api_cleanup_scan(State(_st): State<SharedState>, body: Optio
     let sel = crate::disks::enumerate().into_iter().filter(|d| d.kind == "local").collect::<Vec<_>>();
 
     let t0 = std::time::Instant::now();
-    let total = ops::CATEGORIES.len() as i64;
+    // только применимые к выбранным томам категории — иначе пропуски ломали шаги/процент
+    let applicable: Vec<(&ops::CategoryDef, Vec<RealDisk>)> = ops::CATEGORIES
+        .iter()
+        .filter_map(|c| {
+            let targets = junk_targets(c.id, &sel);
+            if targets.is_empty() { None } else { Some((c, targets)) }
+        })
+        .collect();
+    let total = (applicable.len() as i64).max(1);
+    let job_opt: Option<String> = if job.is_empty() { None } else { Some(job.clone()) };
     let mut results: Vec<JunkCategoryResult> = Vec::new();
     let (mut files_acc, mut bytes_acc) = (0i64, 0i64);
-    for (k, c) in ops::CATEGORIES.iter().enumerate() {
-        let targets = junk_targets(c.id, &sel);
-        if targets.is_empty() {
-            continue; // категория не относится к выбранным дискам
-        }
+    for (k, (c, targets)) in applicable.iter().enumerate() {
         mark(k as i64, total, files_acc, bytes_acc, c.label);
         // обход directories — блокирующая работа: в отдельном потоке, иначе
         // один долгий скан забивает воркер рантайма и весь UI ждёт ответа
         let cat_id = c.id.to_string();
         let targets2 = targets.clone();
-        let scan = match tokio::task::spawn_blocking(move || ops::scan_category(&cat_id, &targets2)).await {
+        let tj = job_opt.clone();
+        let label = c.label.to_string();
+        let scan = match tokio::task::spawn_blocking(move || ops::scan_category_progress(&cat_id, &targets2, tj.as_deref(), &label)).await {
             Ok(s) => s,
-            Err(_) => continue,
+            Err(_) => {
+                mark(k as i64 + 1, total, files_acc, bytes_acc, c.label);
+                continue;
+            }
         };
         files_acc += scan.files_found;
         bytes_acc += scan.bytes;
@@ -166,6 +180,7 @@ pub(crate) async fn api_cleanup_scan(State(_st): State<SharedState>, body: Optio
         });
     }
 
+    mark(total, total, files_acc, bytes_acc, "");
     Json(json!({
         "scope": "system",
         "diskIds": sel.iter().map(|d| d.id.clone()).collect::<Vec<_>>(),

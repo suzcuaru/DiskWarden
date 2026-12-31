@@ -6,6 +6,8 @@
 // результат службе по IPC — точно так же, как это уже делается для сетевых дисков.
 //
 // Никаких внешних процессов (PowerShell/cmd) не запускается: всё через COM.
+// Модуль нужен только клиенту с окном: в headless-сборке COM-код мёртв.
+#![cfg_attr(not(feature = "gui"), allow(dead_code))]
 
 use crate::dto::RealDisk;
 use serde::{Deserialize, Serialize};

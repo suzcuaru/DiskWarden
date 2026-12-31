@@ -17,7 +17,7 @@ use crate::dto::OcrPackDTO;
 use rusqlite::{params, Connection};
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -37,9 +37,9 @@ pub const RAM_WARNING_GB: f64 = 0.9;
 
 const PACK_DIR_NAME: &str = "ocr-pack";
 const SIDE_LOG: &str = "llama-server.log";
-const IDLE_STOP_MS: i64 = 5 * 60_000; // §6: остановка при простое > 5 мин
-const JANITOR_TICK_MS: i64 = 30_000;
-const HEALTH_WAIT_MS: u64 = 120_000; // загрузка 500 МБ весов занимает секунды
+const IDLE_STOP_MS: i64 = 60_000; // остановка OCR-модели при простое > 1 мин
+const JANITOR_TICK_MS: i64 = 10_000;
+const HEALTH_WAIT_MS: u64 = 300_000; // загрузка весов может быть долгой на HDD
 const HTTP_TIMEOUT_SECS: u64 = 300; // страница OCR — секунды, берём с запасом
 const PROMPT: &str = "Извлеки весь текст документа как есть, сохраняя структуру. Если текста нет — верни пустую строку.";
 
@@ -47,6 +47,7 @@ const PROMPT: &str = "Извлеки весь текст документа ка
 /// свои имена файлов, RAM и требования/рекомендации для установщика пака (§6).
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[allow(dead_code)] // serde-модель манифеста пака: не все поля читаются
 pub struct PackModel {
     #[serde(default)]
     pub id: String,
@@ -96,7 +97,26 @@ fn model_files() -> (String, Option<String>) {
     }
 }
 
+/// Корень самостоятельных паков: data_dir\packs\<id>\ (PACK.json с «id»).
+pub fn packs_root() -> PathBuf {
+    db::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("packs")
+}
+
+/// Активный каталог пака OCR: первый каталог packs_root с llama-server.exe,
+/// иначе легаси-каталог data_dir\ocr-pack (старые установки до разделения паков).
 pub fn pack_dir() -> PathBuf {
+    let root = packs_root();
+    if let Ok(rd) = fs::read_dir(&root) {
+        let mut dirs: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir() && p.join(SERVER_EXE).is_file())
+            .collect();
+        dirs.sort();
+        if let Some(d) = dirs.into_iter().next() {
+            return d;
+        }
+    }
     db::data_dir().unwrap_or_else(|| PathBuf::from(".")).join(PACK_DIR_NAME)
 }
 
@@ -182,12 +202,9 @@ fn load_threads(mode: &str) -> usize {
 }
 
 /// Простой в мс, после которого sidecar останавливается (в режиме max — не останавливать).
-pub(crate) fn idle_stop_ms(mode: &str) -> i64 {
-    match mode {
-        "max" => i64::MAX / 2,
-        "background" => 2 * 60_000,
-        _ => IDLE_STOP_MS,
-    }
+pub(crate) fn idle_stop_ms(_mode: &str) -> i64 {
+    // модель должна освобождать память через минуту простоя в любом режиме
+    IDLE_STOP_MS
 }
 
 /// В паке есть GPU-бэкенд llama.cpp (ggml-vulkan.dll / ggml-cuda.dll).
@@ -365,7 +382,9 @@ pub fn pack_install(conn: &Connection, zip_path: &str, set_enabled_to: Option<bo
         db::log_event(conn, "index", "info", &format!("OCR-пак: распакован {name} ({} Б)", size), None);
     }
 
-    // 4) SHA-256 по PACK.json (files[] ↔ sha256[]); расхождение — откат
+    // 4) SHA-256 по PACK.json (files[] ↔ sha256[]) — только для файлов, реально
+    //    распакованных в каталог пака: прочие файлы манифеста (dll, rustyrar.exe)
+    //    живут в других местах и проверяются своими шагами; расхождение — откат
     let mut version = None;
     if let Some(v) = manifest_value.as_ref() {
         version = v
@@ -376,17 +395,26 @@ pub fn pack_install(conn: &Connection, zip_path: &str, set_enabled_to: Option<bo
         let files = v.get("files").and_then(|x| x.as_array());
         let hashes = v.get("sha256").and_then(|x| x.as_array());
         if let (Some(files), Some(hashes)) = (files, hashes) {
+            let mut hash_by_base: std::collections::HashMap<String, String> = std::collections::HashMap::new();
             for (fname, fhash) in files.iter().zip(hashes.iter()) {
                 let (Some(fname), Some(fhash)) = (fname.as_str(), fhash.as_str()) else { continue };
                 if fhash.is_empty() {
                     continue;
                 }
-                let real = sha256_file(&dir.join(fname))?;
+                let lower = fname.to_ascii_lowercase();
+                let base = lower.rsplit('/').next().unwrap_or(&lower).to_string();
+                hash_by_base.insert(base, fhash.to_string());
+            }
+            for (name, _) in extracted.iter().filter(|(n, _)| n.as_str() != PACK_JSON) {
+                let lower = name.to_ascii_lowercase();
+                let base = lower.rsplit('/').next().unwrap_or(&lower).to_string();
+                let Some(fhash) = hash_by_base.get(&base) else { continue };
+                let real = sha256_file(&dir.join(name))?;
                 if !real.eq_ignore_ascii_case(fhash) {
                     let _ = std::fs::remove_dir_all(&dir);
-                    return Err(format!("PACK.json: SHA-256 {fname} не сошёлся (файл повреждён)"));
+                    return Err(format!("PACK.json: SHA-256 {name} не сошёлся (файл повреждён)"));
                 }
-                db::log_event(conn, "index", "info", &format!("OCR-пак: SHA-256 {fname} проверен"), None);
+                db::log_event(conn, "index", "info", &format!("OCR-пак: SHA-256 {name} проверен"), None);
             }
         }
     }
@@ -415,16 +443,127 @@ pub fn pack_install(conn: &Connection, zip_path: &str, set_enabled_to: Option<bo
         &format!("OCR-пак установлен: версия {}, файлов {}", version.as_deref().unwrap_or("?"), extracted.len()),
         None,
     );
-    // sidecar поднимаем в фоне — первый скан не должен ждать загрузку весов
-    std::thread::Builder::new()
-        .name("ocr-sidecar".into())
-        .spawn(|| {
-            if let Err(e) = ensure_sidecar() {
-                db::log_event(&db::open(), "index", "warning", &format!("OCR sidecar не поднялся: {e}"), None);
-            }
-        })
-        .ok();
+    // sidecar стартует только по требованию (при реальной OCR-задаче)
     Ok(version)
+}
+
+// ─────────────── Компоненты пака (манифест PACK.json → components[]) ───────────────
+
+/// Компонент пака для UI вкладки «Пак»: installed считается по файлам,
+/// выключение — настройка packDisabled.<id>.
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PackComponentInfo {
+    pub id: String,
+    pub name: String,
+    pub installed: bool,
+    pub disabled: bool,
+    /// дополнительная строка (имя модели и т.п.)
+    pub info: Option<String>,
+}
+
+/// Выключен ли компонент (AppSetting packDisabled.<id> = "true").
+pub fn component_disabled(conn: &Connection, id: &str) -> bool {
+    db::get_setting(conn, &format!("packDisabled.{id}")).as_deref() == Some("true")
+}
+
+/// Включить/выключить компонент.
+pub fn set_component_disabled(conn: &Connection, id: &str, disabled: bool) {
+    let _ = db::set_setting(conn, &format!("packDisabled.{id}"), if disabled { "true" } else { "false" });
+}
+
+/// Список паков для GET /api/pack/status: каталоги packs_root с PACK.json
+/// («id» внутри) + стандартные слоты ocr/rustyrar, которых ещё нет.
+pub fn components(conn: &Connection) -> Vec<PackComponentInfo> {
+    let mut out: Vec<PackComponentInfo> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    let root = packs_root();
+    if let Ok(rd) = fs::read_dir(&root) {
+        let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+        dirs.sort();
+        for d in dirs {
+            let Some(text) = fs_read_small(&d.join(PACK_JSON)) else { continue };
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
+            let id = v.get("id").and_then(|x| x.as_str()).unwrap_or_default().trim().to_string();
+            if id.is_empty() {
+                continue;
+            }
+            let name = v.get("name").and_then(|x| x.as_str()).unwrap_or(&id).to_string();
+            let files: Vec<String> = v
+                .get("files")
+                .and_then(|x| x.as_array())
+                .map(|a| a.iter().filter_map(|f| f.as_str().map(|s| s.to_string())).collect())
+                .unwrap_or_default();
+            let installed = !files.is_empty() && files.iter().all(|f| d.join(f).is_file());
+            let info = v.get("packVersion").and_then(|x| x.as_str()).map(|s| s.to_string());
+            seen.push(id.clone());
+            out.push(PackComponentInfo { installed, disabled: component_disabled(conn, &id), id, name, info });
+        }
+    }
+    // легаси: единый пак в data_dir\ocr-pack — показываем как слот «ocr»
+    let legacy_dir = db::data_dir().unwrap_or_else(|| PathBuf::from(".")).join(PACK_DIR_NAME);
+    if !seen.iter().any(|s| s == "ocr") && legacy_dir.join(PACK_JSON).is_file() {
+        seen.push("ocr".into());
+        out.push(PackComponentInfo {
+            installed: installed(),
+            disabled: component_disabled(conn, "ocr"),
+            id: "ocr".into(),
+            name: active_model().map(|m| m.name).filter(|n| !n.is_empty()).unwrap_or_else(|| "Распознавание текста (OCR)".into()),
+            info: pack_version(),
+        });
+    }
+    if !seen.iter().any(|s| s == "ocr") {
+        out.push(PackComponentInfo {
+            installed: false,
+            disabled: component_disabled(conn, "ocr"),
+            id: "ocr".into(),
+            name: "Распознавание текста (OCR)".into(),
+            info: None,
+        });
+    }
+    if !seen.iter().any(|s| s == "rustyrar") {
+        let installed = crate::ops::pack::rustyrar_path().is_some_and(|p| p.is_file());
+        out.push(PackComponentInfo {
+            installed,
+            disabled: component_disabled(conn, "rustyrar"),
+            id: "rustyrar".into(),
+            name: "Сжатие архивов (RustyRAR)".into(),
+            info: None,
+        });
+    }
+    out
+}
+
+/// Удалить один компонент. ocr — полный pack_remove (sidecar, каталог,
+/// очередь ocr_pending); rustyrar — убрать exe из папки программы.
+pub fn component_remove(conn: &Connection, id: &str) -> Result<(), String> {
+    if id == "ocr" {
+        // легаси-каталог + packs\ocr + sidecar + сброс очереди
+        return pack_remove(conn);
+    }
+    let dir = packs_root().join(id);
+    if dir.is_dir() && dir.join(SERVER_EXE).is_file() {
+        sidecar_stop("пак удалён");
+    }
+    let mut removed = false;
+    if dir.is_dir() {
+        std::fs::remove_dir_all(&dir).map_err(|e| format!("не удалить {}: {e}", dir.display()))?;
+        removed = true;
+    }
+    if id == "rustyrar" {
+        if let Some(p) = crate::ops::pack::rustyrar_path() {
+            if p.is_file() {
+                std::fs::remove_file(&p).map_err(|e| format!("не удалить {}: {e}", p.display()))?;
+            }
+        }
+        db::log_event(conn, "system", "info", "Компонент RustyRAR удалён — сжатие архивов работает встроенными средствами (ZIP)", None);
+        return Ok(());
+    }
+    if removed {
+        Ok(())
+    } else {
+        Err(format!("Пак «{id}» не установлен"))
+    }
 }
 
 /// POST /api/index/ocr-pack/remove: остановить sidecar, убрать файлы,
@@ -435,6 +574,10 @@ pub fn pack_remove(conn: &Connection) -> Result<(), String> {
     if dir.is_dir() {
         std::fs::remove_dir_all(&dir).map_err(|e| format!("не удалить {}: {e}", dir.display()))?;
     }
+    let multi = packs_root().join("ocr");
+    if multi.is_dir() {
+        std::fs::remove_dir_all(&multi).map_err(|e| format!("не удалить {}: {e}", multi.display()))?;
+    }
     let _ = conn.execute(
         "UPDATE IdxFile SET state='ocr_skipped', error='ocr-pack', updatedAt=?1 WHERE state='ocr_pending'",
         params![db::now_ms()],
@@ -443,7 +586,7 @@ pub fn pack_remove(conn: &Connection) -> Result<(), String> {
     Ok(())
 }
 
-fn sha256_file(p: &Path) -> Result<String, String> {
+pub fn sha256_file(p: &Path) -> Result<String, String> {
     let mut f = std::fs::File::open(p).map_err(|e| e.to_string())?;
     let mut h = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
@@ -583,19 +726,8 @@ pub fn sidecar_stop(reason: &str) {
 
 /// Автозапуск при старте службы: пак установлен и тумблер включён.
 /// Фоновый поток: init_core не должен ждать загрузку весов.
-pub fn autostart(conn: &Connection) {
-    if !installed() || !pack_enabled(conn) {
-        return;
-    }
-    std::thread::Builder::new()
-        .name("ocr-autostart".into())
-        .spawn(|| {
-            match ensure_sidecar() {
-                Ok(_) => {}
-                Err(e) => db::log_event(&db::open(), "index", "warning", &format!("OCR sidecar (автозапуск): {e}"), None),
-            }
-        })
-        .ok();
+pub fn autostart(_conn: &Connection) {
+    // OCR-модель не запускается заранее: только когда реально нужна задача OCR
 }
 
 fn start_janitor() {
@@ -638,10 +770,37 @@ fn wait_health(port: u16) -> Result<(), String> {
             Err(ureq::Error::Status(404, _)) => return Ok(()),
             Err(_) => {}
         }
+        // процесс мог упасть при загрузке — не ждём таймаут впустую
+        let dead = {
+            let mut g = SIDE.lock().unwrap_or_else(|p| p.into_inner());
+            match g.as_mut() {
+                Some(sc) => match sc.child.try_wait() {
+                    Ok(Some(st)) => Some(format!("sidecar завершился до готовности ({st:?}); {}", log_tail())),
+                    Ok(None) => None,
+                    Err(_) => None,
+                },
+                None => Some("sidecar остановлен".to_string()),
+            }
+        };
+        if let Some(err) = dead {
+            return Err(err);
+        }
         if std::time::Instant::now() >= deadline {
-            return Err(format!("sidecar не поднялся за {} с (лог: ocr-pack\\{SIDE_LOG})", HEALTH_WAIT_MS / 1000));
+            return Err(format!("sidecar не поднялся за {} с; {}", HEALTH_WAIT_MS / 1000, log_tail()));
         }
         std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+}
+
+fn log_tail() -> String {
+    let path = pack_dir().join(SIDE_LOG);
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let tail: String = text.chars().rev().take(320).collect::<String>().chars().rev().collect();
+    let tail = tail.trim();
+    if tail.is_empty() {
+        format!("лог ocr-pack\\{SIDE_LOG} пуст")
+    } else {
+        format!("хвост ocr-pack\\{SIDE_LOG}: {}", tail.replace('\n', " | "))
     }
 }
 

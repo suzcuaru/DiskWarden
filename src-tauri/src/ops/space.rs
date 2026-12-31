@@ -25,6 +25,9 @@ pub struct DirStat {
     /// подпись категории на языке интерфейса (от модели)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag_cat: Option<String>,
+    /// время изменения папки (unix ms; 0 — неизвестно)
+    #[serde(default)]
+    pub m: i64,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -88,7 +91,9 @@ static SPACE_CANCEL_EARLY: Mutex<Option<std::collections::HashMap<String, std::t
 #[derive(Clone)]
 pub struct SpacePartial {
     pub dirs: Vec<DirStat>,
+#[allow(dead_code)]
     pub files: i64,
+#[allow(dead_code)]
     pub bytes: i64,
 }
 static SPACE_PARTIAL: Mutex<Option<std::collections::HashMap<String, SpacePartial>>> = Mutex::new(None);
@@ -153,6 +158,8 @@ struct ScanShared {
     exts: Mutex<std::collections::HashMap<String, (i64, i64)>>,
     /// биты категорий прямых файлов по папкам (ключ — путь папки)
     dircats: Mutex<std::collections::HashMap<String, u64>>,
+    /// время изменения папок (ключ — путь в нижнем регистре, unix ms)
+    dir_m: Mutex<std::collections::HashMap<String, i64>>,
     files: AtomicI64,
     bytes: AtomicI64,
     last_dir: Mutex<String>,
@@ -186,13 +193,14 @@ fn flush_local(
     agg: &mut std::collections::HashMap<String, (i64, i64)>,
     exts: &mut std::collections::HashMap<String, (i64, i64)>,
     dircats: &mut std::collections::HashMap<String, u64>,
+    dir_m: &mut std::collections::HashMap<String, i64>,
     shared: &ScanShared,
     last_dir: &str,
 ) {
     if !last_dir.is_empty() {
         *shared.last_dir.lock().unwrap_or_else(|p| p.into_inner()) = last_dir.to_string();
     }
-    if agg.is_empty() && exts.is_empty() && dircats.is_empty() {
+    if agg.is_empty() && exts.is_empty() && dircats.is_empty() && dir_m.is_empty() {
         return;
     }
     {
@@ -211,9 +219,17 @@ fn flush_local(
             e.1 += v.1;
         }
     }
-    let mut dst = shared.dircats.lock().unwrap_or_else(|p| p.into_inner());
-    for (k, v) in dircats.drain() {
-        *dst.entry(k).or_insert(0) |= v;
+    {
+        let mut dst = shared.dircats.lock().unwrap_or_else(|p| p.into_inner());
+        for (k, v) in dircats.drain() {
+            *dst.entry(k).or_insert(0) |= v;
+        }
+    }
+    if !dir_m.is_empty() {
+        let mut dst = shared.dir_m.lock().unwrap_or_else(|p| p.into_inner());
+        for (k, v) in dir_m.drain() {
+            dst.insert(k, v);
+        }
     }
 }
 
@@ -224,6 +240,7 @@ fn walk_chunk(tops: &[PathBuf], shared: &ScanShared, cancel: &std::sync::Arc<Ato
     let mut agg: std::collections::HashMap<String, (i64, i64)> = std::collections::HashMap::new();
     let mut exts: std::collections::HashMap<String, (i64, i64)> = std::collections::HashMap::new();
     let mut dircats: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    let mut dir_m: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
     let mut last_dir = String::new();
     let mut last_tick = std::time::Instant::now();
     'tops: for top in tops {
@@ -232,6 +249,16 @@ fn walk_chunk(tops: &[PathBuf], shared: &ScanShared, cancel: &std::sync::Arc<Ato
             .filter_entry(|e| !is_service_dir(e))
             .filter_map(|e| e.ok())
         {
+            if e.file_type().is_dir() {
+                if let Ok(md) = e.metadata() {
+                    if let Ok(t) = md.modified() {
+                        if let Ok(d) = t.duration_since(std::time::UNIX_EPOCH) {
+                            dir_m.insert(e.path().to_string_lossy().to_lowercase(), d.as_millis() as i64);
+                        }
+                    }
+                }
+                continue;
+            }
             if !e.file_type().is_file() {
                 continue;
             }
@@ -257,7 +284,7 @@ fn walk_chunk(tops: &[PathBuf], shared: &ScanShared, cancel: &std::sync::Arc<Ato
                     shared.observed.store(true, Ordering::Relaxed);
                     break 'tops;
                 }
-                flush_local(&mut agg, &mut exts, &mut dircats, shared, &last_dir);
+                flush_local(&mut agg, &mut exts, &mut dircats, &mut dir_m, shared, &last_dir);
                 // бережный режим: после каждого витка — пауза (дuty-cycle ≤ заданного % CPU)
                 if shared.throttle_ms > 0 {
                     std::thread::sleep(std::time::Duration::from_millis(shared.throttle_ms));
@@ -265,16 +292,26 @@ fn walk_chunk(tops: &[PathBuf], shared: &ScanShared, cancel: &std::sync::Arc<Ato
             }
         }
     }
-    flush_local(&mut agg, &mut exts, &mut dircats, shared, &last_dir);
+    flush_local(&mut agg, &mut exts, &mut dircats, &mut dir_m, shared, &last_dir);
 }
 
 /// Сложить прямые суммы папок вверх по цепочке предков до корня тома —
 /// семантика прежнего однопоточного обхода (каждая запись ровно один раз
 /// в каждой папке-предке).
+fn fs_mtime(p: &str) -> i64 {
+    std::fs::metadata(p)
+        .ok()
+        .and_then(|md| md.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 fn propagate(
     direct: Vec<(String, (i64, i64))>,
     root_s: &str,
     dircats: &Mutex<std::collections::HashMap<String, u64>>,
+    dir_m: &std::collections::HashMap<String, i64>,
 ) -> Vec<DirStat> {
     let mut out: std::collections::HashMap<String, (i64, i64)> = std::collections::HashMap::new();
     // биты категорий поддерева: от каждой папки с файлами — вверх до корня тома
@@ -319,6 +356,7 @@ fn propagate(
                 .collect(),
             tag: None,
             tag_cat: None,
+            m: dir_m.get(&p.to_lowercase()).copied().unwrap_or_else(|| fs_mtime(&p)),
             p,
             s,
             f,
@@ -347,6 +385,7 @@ pub fn scan_space_throttled(disk: &RealDisk, throttle_ms: u64, workers_cap: usiz
         agg: Mutex::new(std::collections::HashMap::new()),
         exts: Mutex::new(std::collections::HashMap::new()),
         dircats: Mutex::new(std::collections::HashMap::new()),
+        dir_m: Mutex::new(std::collections::HashMap::new()),
         files: AtomicI64::new(0),
         bytes: AtomicI64::new(0),
         last_dir: Mutex::new(disk.target.clone()),
@@ -476,7 +515,8 @@ pub fn scan_space_throttled(disk: &RealDisk, throttle_ms: u64, workers_cap: usiz
                 .iter()
                 .map(|(p, (s, f))| (p.clone(), (*s, *f)))
                 .collect();
-            let mut dirs = propagate(direct, &disk.target, &shared.dircats);
+            let dm = shared.dir_m.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            let mut dirs = propagate(direct, &disk.target, &shared.dircats, &dm);
             dirs.sort_by(|a, b| a.p.cmp(&b.p));
             SPACE_PARTIAL
                 .lock()
@@ -506,7 +546,8 @@ pub fn scan_space_throttled(disk: &RealDisk, throttle_ms: u64, workers_cap: usiz
     space_partial_clear(&disk.target);
     let agg_map: std::collections::HashMap<String, (i64, i64)> =
         std::mem::take(&mut *shared.agg.lock().unwrap_or_else(|p| p.into_inner()));
-    let mut dirs = propagate(agg_map.into_iter().collect(), &disk.target, &shared.dircats);
+    let dm = shared.dir_m.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let mut dirs = propagate(agg_map.into_iter().collect(), &disk.target, &shared.dircats, &dm);
     dirs.sort_by(|a, b| a.p.cmp(&b.p));
     // типы файлов: крупные сверху, не больше 32 записей — остальное фронтенд
     // сложит в «Прочее»
@@ -573,7 +614,6 @@ pub fn exts_dir(root: &str) -> Result<ExtsDirStat, String> {
         return Err(format!("Папка не найдена: {root}"));
     }
     let mut exts: std::collections::HashMap<String, (i64, i64)> = std::collections::HashMap::new();
-    let mut dircats: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
     let mut total_files = 0i64;
     let mut total_bytes = 0i64;
     let mut truncated = false;
@@ -691,6 +731,7 @@ pub fn delete_paths_permanent(paths: &[String]) -> (i64, i64, Vec<String>) {
     }
     (ok, freed, errs)
 }
+#[allow(dead_code)] // резерв: прямое удаление без корзины
 pub fn delete_files(paths: &[String]) -> i64 {
     let mut freed = 0i64;
     for p in paths {
@@ -730,10 +771,10 @@ mod tests {
             disk_id: "d".into(),
             target: r"C:\".into(),
             dirs: vec![
-                DirStat { p: r"C:\".into(), s: 30, f: 3, cats: Vec::new(), tag: None, tag_cat: None },
-                DirStat { p: r"C:\a".into(), s: 10, f: 1, cats: Vec::new(), tag: None, tag_cat: None },
-                DirStat { p: r"C:\a\b".into(), s: 5, f: 1, cats: Vec::new(), tag: None, tag_cat: None },
-                DirStat { p: r"C:\b".into(), s: 20, f: 1, cats: Vec::new(), tag: None, tag_cat: None },
+                DirStat { p: r"C:\".into(), s: 30, f: 3, cats: Vec::new(), tag: None, tag_cat: None, m: 0 },
+                DirStat { p: r"C:\a".into(), s: 10, f: 1, cats: Vec::new(), tag: None, tag_cat: None, m: 0 },
+                DirStat { p: r"C:\a\b".into(), s: 5, f: 1, cats: Vec::new(), tag: None, tag_cat: None, m: 0 },
+                DirStat { p: r"C:\b".into(), s: 20, f: 1, cats: Vec::new(), tag: None, tag_cat: None, m: 0 },
             ],
             files: 3,
             total_bytes: 100,

@@ -19,6 +19,7 @@ const SYSTEM_SIDS: [&str; 5] = [
 
 /// Чтение строкового значения реестра (REG_EXPAND_SZ читается как есть —
 /// разворачиваем базовые переменные вручную).
+#[allow(dead_code)]
 fn reg_string(hkey: windows::Win32::System::Registry::HKEY, subkey: &str, value: &str) -> Option<String> {
     use windows::Win32::System::Registry::{RegGetValueW, REG_VALUE_TYPE, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ};
     use windows::core::PCWSTR;
@@ -58,6 +59,7 @@ fn expand_env(s: &str) -> String {
 }
 
 /// Системный том («C») — для фильтра «этот профиль на этом диске?».
+#[allow(dead_code)]
 pub fn windows_drive_letter() -> String {
     let w = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
     w.chars().next().map(|c| c.to_ascii_uppercase()).unwrap_or('C').to_string()
@@ -78,6 +80,7 @@ pub struct Profile {
     /// том профиля: «C»
     pub drive: String,
     /// SID строки профиля
+#[allow(dead_code)]
     pub sid: String,
 }
 
@@ -144,6 +147,7 @@ pub fn list() -> Vec<Profile> {
 
 /// Первый (или переданный) том, где живут профили. Для проверки
 /// «категория с профилем вообще есть на этом диске».
+#[allow(dead_code)]
 pub fn profile_drives() -> Vec<String> {
     let mut v: Vec<String> = list().into_iter().map(|p| p.drive).collect();
     v.sort();

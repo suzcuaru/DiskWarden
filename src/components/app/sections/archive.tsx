@@ -15,8 +15,9 @@ import { ARCHIVE_TYPE_PRESETS } from "@/lib/presets";
 import { Badge, ConfirmOverlay, Dialog, EmptyState, FormField, LoadingRows, PageHeader, Panel, Spinner, StatTile, SwitchRow } from "../ui-kit";
 import { ProgressBar } from "../ui/progress-bar";
 import { CustomMultiSelect } from "../custom-tooltip";
-import { CustomSelect } from "../custom-select";
+import { CustomSelect, Segmented } from "../custom-select";
 import { EditorDialog } from "../editor-dialog";
+import { LoadingOverlay } from "../loading-overlay";
 import { ScheduleMode, SchedulePicker } from "../schedule-fields";
 import type { ArchivePreviewDTO, ArchiveRuleDTO, ArchiveRunResultDTO, ArchiveVersionsFile, StateDTO } from "@/lib/types";
 
@@ -107,9 +108,11 @@ const emptyDraft: ArchiveDraft = {
 interface ArchiveSectionProps {
   state: StateDTO;
   refresh: () => Promise<void>;
+  /** nonce от быстрого действия боковой панели: увеличился — открыть создание правила */
+  createNonce?: number;
 }
 
-const FORMAT_EXT: Record<string, string> = { zip: ".zip", "7z": ".7z", "tar.gz": ".tar.gz", "tar.zst": ".tar.zst" };
+const FORMAT_EXT: Record<string, string> = { zip: ".zip", "7z": ".zip", "tar.gz": ".zip", "tar.zst": ".zip" };
 
 const SHORT_DAYS = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"];
 
@@ -133,7 +136,7 @@ interface EngineStatus {
   version: string | null;
 }
 
-export function ArchiveSection({ state, refresh }: ArchiveSectionProps) {
+export function ArchiveSection({ state, refresh, createNonce = 0 }: ArchiveSectionProps) {
   const [rules, setRules] = useState<ArchiveRuleDTO[] | null>(null);
   const [dialogOpen, setDialogOpen] = useState(false);
   const [archiveTab, setArchiveTab] = useState<ArchiveTab>("main");
@@ -274,6 +277,12 @@ export function ArchiveSection({ state, refresh }: ArchiveSectionProps) {
     setDialogOpen(true);
   };
 
+  // быстрое действие боковой панели «Создать правило архивации»
+  useEffect(() => {
+    if (createNonce > 0) openCreate();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [createNonce]);
+
   const save = async () => {
     if (draft.versioning) {
       // режим «Версии»: нужна папка наблюдения, приёмник не используется
@@ -298,7 +307,7 @@ export function ArchiveSection({ state, refresh }: ArchiveSectionProps) {
         fileTypes: isVersionMode ? "*" : draft.fileTypes.includes("*") ? "*" : draft.fileTypes.join(",") || "*",
         archiveMode: isVersionMode ? "plain" : draft.archiveMode,
         structure: isVersionMode ? "" : structure,
-        compressFormat: draft.compressFormat,
+        compressFormat: "zip",
         archiveName: draft.archiveName,
         zipLevel: Number(draft.zipLevel) || 6,
         // plain: перенос/копирование; zip: оригиналы остаются или удаляются после упаковки;
@@ -498,14 +507,16 @@ export function ArchiveSection({ state, refresh }: ArchiveSectionProps) {
         hintId="hint-archive"
         actions={
           <div className="flex items-center gap-1.5">
-            <div className="flex rounded-lg border border-border p-0.5" id="archive-view-toggle" role="group" aria-label={t("Режим отображения")}>
-              <Button id="archive-view-table" size="sm" variant={view === "table" ? "secondary" : "ghost"} className="gap-1 px-2" onClick={() => switchView("table")} aria-pressed={view === "table"}>
-                <Table2 className="h-3.5 w-3.5" />
-                {t("Таблица")}</Button>
-              <Button id="archive-view-list" size="sm" variant={view === "list" ? "secondary" : "ghost"} className="gap-1 px-2" onClick={() => switchView("list")} aria-pressed={view === "list"}>
-                <List className="h-3.5 w-3.5" />
-                {t("Список")}</Button>
-            </div>
+            <Segmented<"table" | "list">
+              id="archive-viewmode"
+              ariaLabel={t("Режим отображения")}
+              value={view}
+              onChange={(v) => switchView(v)}
+              options={[
+                { value: "table", label: t("Таблица"), icon: <Table2 className="h-3.5 w-3.5" /> },
+                { value: "list", label: t("Список"), icon: <List className="h-3.5 w-3.5" /> },
+              ]}
+            />
             <Button id="btn-archive-create" variant="bare" size="sm" className="gap-1.5" onClick={openCreate}>
               <Plus className="h-3.5 w-3.5" />
               {t("Создать правило")}</Button>
@@ -651,8 +662,11 @@ export function ArchiveSection({ state, refresh }: ArchiveSectionProps) {
       )}
 
       {/* предпросмотр: что попадёт в архив при ближайшем запуске */}
+      {previewId !== null && preview === null && (
+        <LoadingOverlay caption={t("Предпросмотр…")} />
+      )}
       <Dialog
-        open={previewId !== null}
+        open={previewId !== null && preview !== null}
         onOpenChange={(o) => { if (!o) setPreviewId(null); }}
         id="archive-preview-dialog"
         testId="archive-preview-dialog"
@@ -747,8 +761,11 @@ export function ArchiveSection({ state, refresh }: ArchiveSectionProps) {
       )}
 
       {/* версии правила: прошлые копии перезаписанных файлов и откат */}
+      {versionsOf !== null && versionsData === null && (
+        <LoadingOverlay caption={t("Загрузка версий…")} />
+      )}
       <Dialog
-        open={versionsOf !== null}
+        open={versionsOf !== null && versionsData !== null}
         onOpenChange={(o) => { if (!o) setVersionsOf(null); }}
         id="archive-versions-dialog"
         testId="archive-versions-dialog"
@@ -935,10 +952,7 @@ export function ArchiveSection({ state, refresh }: ArchiveSectionProps) {
                     value={draft.compressFormat}
                     onChange={(v) => setDraft({ ...draft, compressFormat: v as CompressFormat })}
                     options={[
-                      { value: "zip", label: ".zip", hint: t("универсальный; работает и без RustyRar") },
-                      { value: "7z", label: ".7z", hint: t("сильное сжатие") },
-                      { value: "tar.gz", label: ".tar.gz", hint: t("классический tar + gzip") },
-                      { value: "tar.zst", label: ".tar.zst", hint: t("быстрый Zstandard") },
+                      { value: "zip", label: ".zip", hint: t("встроенный ZIP — работает без внешних движков") },
                     ]}
                     ariaLabel={t("Формат архива")}
                   />

@@ -1,7 +1,7 @@
 // Страница авторизации веб-панели. Отдаётся сервером вместо интерфейса,
 // пока у браузера нет действующей сессии — до входа ни UI, ни API недоступны.
 use axum::http::{header, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 
 const PAGE: &str = include_str!("../web-login.html");
 

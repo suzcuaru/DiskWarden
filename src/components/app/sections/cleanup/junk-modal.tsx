@@ -17,8 +17,16 @@ import { fmtBytes } from "@/lib/format";
 import { fetchJson, fetchJsonOk } from "@/lib/client-api";
 import { ConfirmOverlay, Dialog, ErrorState } from "../../ui-kit";
 import { CleanRing } from "./clean-ring";
+import { CustomTooltip } from "../../custom-tooltip";
+import { LoadingOverlay } from "../../loading-overlay";
 import type { DiskJunkDTO, JunkFileDTO, JunkScanResponse } from "./types";
 import type { DiskDTO, JunkCategoryResult } from "@/lib/types";
+
+/** Имя файла без каталога — для колонки «Название» в таблице. */
+function baseName(path: string): string {
+  const parts = path.split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] || path;
+}
 
 interface JunkModalProps {
   disk: DiskDTO;
@@ -50,9 +58,11 @@ export function JunkModal({ disk, open, onOpenChange, onChanged }: JunkModalProp
       if (inFlight) return;
       inFlight = true;
       try {
-        const p = await fetchJsonOk<{ step?: number; total?: number; files?: number; bytes?: number; label?: string }>(`/api/cleanup/progress?id=${jobId}`);
+        const p = await fetchJsonOk<{ step?: number; total?: number; percent?: number; files?: number; bytes?: number; label?: string }>(`/api/cleanup/progress?id=${jobId}`);
         if (p && typeof p.step === "number" && typeof p.total === "number" && p.total > 0) {
-          setProgress({ percent: Math.min(99, Math.round((p.step / p.total) * 100)), label: p.label ?? "", files: p.files ?? 0 });
+          const raw = typeof p.percent === "number" ? p.percent : (p.step / p.total) * 100;
+          const next = Math.min(99, Math.round(raw));
+          setProgress((prev) => ({ percent: Math.max(prev?.percent ?? 0, next), label: p.label ?? "", files: p.files ?? 0 }));
         }
       } catch {
         /* служба перезапускается — следующий тик догонит */
@@ -79,6 +89,7 @@ export function JunkModal({ disk, open, onOpenChange, onChanged }: JunkModalProp
     setScanning(true);
     setProgress({ percent: 0, label: "", files: 0 });
     let iv: ReturnType<typeof setInterval> | undefined;
+    let ok = false;
     try {
       const jobId = crypto.randomUUID();
       iv = pollProgress(jobId);
@@ -88,6 +99,7 @@ export function JunkModal({ disk, open, onOpenChange, onChanged }: JunkModalProp
         body: JSON.stringify({ diskIds: [disk.id], scope: "disks", jobId, localCategories: true }),
       });
       if (j) {
+        ok = true;
         setJunk(j.junk?.[0] ?? null);
         const net = j.categories ?? [];
         setNetCats(net);
@@ -99,6 +111,11 @@ export function JunkModal({ disk, open, onOpenChange, onChanged }: JunkModalProp
       setScanError(t("Движок не ответил — попробуйте ещё раз"));
     } finally {
       if (iv) clearInterval(iv);
+      // на 100 % короткая задержка, чтобы кольцо успело дойти до конца, затем результат
+      if (ok) {
+        setProgress({ percent: 100, label: "", files: 0 });
+        await new Promise((r) => setTimeout(r, 650));
+      }
       setProgress(null);
       setScanning(false);
     }
@@ -196,15 +213,19 @@ export function JunkModal({ disk, open, onOpenChange, onChanged }: JunkModalProp
 
   return (
     <>
+      {open && scanning && !scanError && (
+        <LoadingOverlay testId="junk-modal-scan" caption={t("Ищем мусор…")}>
+          <CleanRing running percent={progress?.percent} />
+        </LoadingOverlay>
+      )}
       <Dialog
-        open={open}
+        open={open && !scanning}
         onOpenChange={onOpenChange}
         busy={busy}
         id="junk-modal"
         testId="junk-modal"
         closeId="btn-junk-modal-close"
-        size="lg"
-        expandable
+        size="2xl"
         icon={<Sparkles className="h-4 w-4 shrink-0 text-success" />}
         title={scanning ? t("Ищем мусор…") : t("Очистка мусора")}
         headerExtra={
@@ -246,7 +267,7 @@ export function JunkModal({ disk, open, onOpenChange, onChanged }: JunkModalProp
           <ErrorState id="junk-modal-error" title={t("Не удалось проверить")} description={scanError} onRetry={() => void runScan()} retryId="btn-junk-modal-retry" />
         ) : scanning ? (
           <div className="flex flex-col items-center gap-3 py-8" data-testid="junk-modal-scan">
-            <CleanRing running percent={progress?.percent} progressLabel={progress?.label} progressFiles={progress?.files} />
+            <CleanRing running percent={progress?.percent} />
             <div className="text-sm font-medium">{t("Ищем мусор…")}</div>
           </div>
         ) : (
@@ -277,31 +298,47 @@ export function JunkModal({ disk, open, onOpenChange, onChanged }: JunkModalProp
             {netCats.length > 0 && (
               <div className="space-y-1.5">
                 <div className="px-1 text-xs font-semibold uppercase tracking-wide text-muted-foreground">{t("Категории очистки")}</div>
-                {netCats.map((c) => (
-                  <label
-                    key={c.categoryId}
-                    id={`junk-modal-row-${c.categoryId}`}
-                    className={cn(
-                      "flex cursor-pointer items-center gap-3 rounded-lg border border-border bg-card px-3 py-2 transition-colors hover:bg-accent/40",
-                      c.bytes === 0 && "opacity-60",
-                      checked[c.categoryId] && "border-success/40 bg-success/5",
-                    )}
-                  >
-                    <Checkbox
-                      id={`junk-modal-check-${c.categoryId}`}
-                      checked={checked[c.categoryId] ?? false}
-                      onCheckedChange={(v) => setChecked((prev) => ({ ...prev, [c.categoryId]: v === true }))}
-                      disabled={c.bytes === 0}
-                    />
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-baseline justify-between gap-x-3">
-                        <span className="truncate text-sm font-medium">{t(c.label)}</span>
-                        <span className={cn("shrink-0 font-mono text-xs tabular-nums", c.bytes > 0 ? "font-semibold text-foreground" : "text-muted-foreground")}>{fmtBytes(c.bytes)}</span>
-                      </div>
-                      <div className="truncate font-mono text-[11px] text-muted-foreground/80">{c.path}</div>
-                    </div>
-                  </label>
-                ))}
+                <div className="overflow-hidden rounded-lg border border-border bg-card">
+                  <table className="w-full table-fixed text-xs">
+                    <thead className="bg-muted/50 text-[11px] text-muted-foreground">
+                      <tr>
+                        <th className="w-9 px-2 py-1.5 text-left font-medium" aria-label={t("Выбор")} />
+                        <th className="w-52 px-2 py-1.5 text-left font-medium">{t("Название")}</th>
+                        <th className="px-2 py-1.5 text-left font-medium">{t("Путь")}</th>
+                        <th className="w-24 px-2 py-1.5 text-right font-medium">{t("Вес")}</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {netCats.map((c) => (
+                        <tr
+                          key={c.categoryId}
+                          id={`junk-modal-row-${c.categoryId}`}
+                          className={cn(
+                            "border-t border-border/50 transition-colors hover:bg-accent/40",
+                            c.bytes === 0 && "opacity-60",
+                            checked[c.categoryId] && "bg-success/5",
+                          )}
+                        >
+                          <td className="px-2 py-2 align-middle">
+                            <Checkbox
+                              id={`junk-modal-check-${c.categoryId}`}
+                              checked={checked[c.categoryId] ?? false}
+                              onCheckedChange={(v) => setChecked((prev) => ({ ...prev, [c.categoryId]: v === true }))}
+                              disabled={c.bytes === 0}
+                            />
+                          </td>
+                          <td className="truncate px-2 py-2 text-sm font-medium">{t(c.label)}</td>
+                          <td className="px-2 py-2">
+                            <CustomTooltip content={<span className="block break-all font-mono text-[11px]">{c.path}</span>}>
+                              <span className="block truncate font-mono text-[11px] text-muted-foreground/80">{c.path}</span>
+                            </CustomTooltip>
+                          </td>
+                          <td className={cn("whitespace-nowrap px-2 py-2 text-right font-mono text-xs tabular-nums", c.bytes > 0 ? "font-semibold text-foreground" : "text-muted-foreground")}>{fmtBytes(c.bytes)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
               </div>
             )}
 
@@ -369,25 +406,44 @@ export function JunkModal({ disk, open, onOpenChange, onChanged }: JunkModalProp
                     <span className="shrink-0 font-mono text-xs font-semibold tabular-nums">{fmtBytes(b.total)}</span>
                   </div>
                   {isOpen && (
-                    <div className="app-scroll mt-2 max-h-44 space-y-0.5 overflow-auto rounded-md bg-muted/30 p-2">
-                      {b.files.map((f: JunkFileDTO, fi: number) => (
-                        <label key={f.p} className="flex cursor-pointer items-center gap-2 font-mono text-[11px] hover:bg-accent/40">
-                          <Checkbox
-                            id={`junk-modal-file-check-${fi}`}
-                            checked={bucketSel.has(bkey) || fileSel.has(f.p)}
-                            onCheckedChange={(v) =>
-                              setFileSel((prev) => {
-                                const next = new Set(prev);
-                                if (v === true) next.add(f.p);
-                                else next.delete(f.p);
-                                return next;
-                              })
-                            }
-                          />
-                          <span className="min-w-0 truncate text-foreground/70">{f.p}</span>
-                          <span className="shrink-0 text-muted-foreground tabular-nums">{fmtBytes(f.s)}</span>
-                        </label>
-                      ))}
+                    <div className="app-scroll mt-2 max-h-64 overflow-auto rounded-md border border-border/50 bg-muted/20">
+                      <table className="w-full table-fixed text-xs">
+                        <thead className="sticky top-0 z-10 bg-muted text-[11px] text-muted-foreground">
+                          <tr>
+                            <th className="w-9 px-2 py-1.5 text-left font-medium" aria-label={t("Выбор")} />
+                            <th className="w-44 px-2 py-1.5 text-left font-medium">{t("Название")}</th>
+                            <th className="px-2 py-1.5 text-left font-medium">{t("Путь")}</th>
+                            <th className="w-24 px-2 py-1.5 text-right font-medium">{t("Вес")}</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {b.files.map((f: JunkFileDTO, fi: number) => (
+                            <tr key={f.p} className="border-t border-border/40 hover:bg-accent/40">
+                              <td className="px-2 py-1 align-middle">
+                                <Checkbox
+                                  id={`junk-modal-file-check-${fi}`}
+                                  checked={bucketSel.has(bkey) || fileSel.has(f.p)}
+                                  onCheckedChange={(v) =>
+                                    setFileSel((prev) => {
+                                      const next = new Set(prev);
+                                      if (v === true) next.add(f.p);
+                                      else next.delete(f.p);
+                                      return next;
+                                    })
+                                  }
+                                />
+                              </td>
+                              <td className="truncate px-2 py-1 font-medium text-foreground/90">{baseName(f.p)}</td>
+                              <td className="px-2 py-1">
+                                <CustomTooltip content={<span className="block break-all font-mono text-[11px]">{f.p}</span>}>
+                                  <span className="block truncate font-mono text-[11px] text-muted-foreground/80">{f.p}</span>
+                                </CustomTooltip>
+                              </td>
+                              <td className="whitespace-nowrap px-2 py-1 text-right font-mono text-[11px] text-muted-foreground tabular-nums">{fmtBytes(f.s)}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
                     </div>
                   )}
                 </div>

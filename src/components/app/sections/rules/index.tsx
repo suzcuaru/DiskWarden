@@ -5,7 +5,7 @@
 import { t } from "@/lib/i18n";
 
 import { useCallback, useEffect, useState } from "react";
-import { Clock, Plus } from "lucide-react";
+import { Clock, List, Plus, Table2 } from "lucide-react";
 import { toast } from "@/hooks/use-toast";
 import { Button } from "@/components/ui/button";
 import { fetchJson } from "@/lib/client-api";
@@ -20,15 +20,15 @@ import type { CleanupRuleDTO, StateDTO } from "@/lib/types";
 interface RulesSectionProps {
   state: StateDTO;
   refresh: () => Promise<void>;
+  /** nonce от быстрого действия боковой панели: увеличился — открыть создание правила */
+  createNonce?: number;
 }
 
-export function RulesSection({ state, refresh }: RulesSectionProps) {
+export function RulesSection({ state, refresh, createNonce = 0 }: RulesSectionProps) {
   const [rules, setRules] = useState<CleanupRuleDTO[] | null>(null);
-  const [view, setView] = useState<RulesView>("list");
-  // «cards» больше нет в переключателе — сохранённый старый профиль заменяем на «Список»
+  const [view, setView] = useState<RulesView>("table");
   useEffect(() => {
-    const v = loadView();
-    setView(v === "cards" ? "list" : v);
+    setView(loadView());
   }, []);
   const changeView = (v: RulesView) => {
     setView(v);
@@ -65,6 +65,12 @@ export function RulesSection({ state, refresh }: RulesSectionProps) {
   };
 
   /** форма нового правила для выбранного диска — сразу модалка */
+  // быстрое действие боковой панели «Создать правило очистки»
+  useEffect(() => {
+    if (createNonce > 0) openCreate();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [createNonce]);
+
   const openCreateFor = (diskId: string) => {
     setEditingRule(null);
     setPresetDisk(diskId);
@@ -122,19 +128,21 @@ export function RulesSection({ state, refresh }: RulesSectionProps) {
             {state.settings.rulesPaused && (
               <Badge variant="warning" dot>{t("Движок на паузе")}</Badge>
             )}
-            <Button id="btn-rule-create" variant="bare" size="sm" className="gap-1.5" onClick={openCreate}>
-              <Plus className="h-3.5 w-3.5" />
-              {t("Создать правило")}</Button>
-            <Segmented<RulesView>
-              id="rules-viewmode"
-              ariaLabel={t("Профиль отображения")}
-              value={view}
-              onChange={changeView}
-              options={[
-                { value: "list", label: t("Список") },
-                { value: "table", label: t("Таблица") },
-              ]}
-            />
+            <div className="flex items-center gap-1.5">
+              <Segmented<RulesView>
+                id="rules-viewmode"
+                ariaLabel={t("Профиль отображения")}
+                value={view}
+                onChange={changeView}
+                options={[
+                  { value: "table", label: t("Таблица"), icon: <Table2 className="h-3.5 w-3.5" /> },
+                  { value: "list", label: t("Список"), icon: <List className="h-3.5 w-3.5" /> },
+                ]}
+              />
+              <Button id="btn-rule-create" variant="bare" size="sm" className="gap-1.5" onClick={openCreate}>
+                <Plus className="h-3.5 w-3.5" />
+                {t("Создать правило")}</Button>
+            </div>
           </>
         }
       />
@@ -145,7 +153,7 @@ export function RulesSection({ state, refresh }: RulesSectionProps) {
         <EmptyState
           id="rules-empty"
           icon={<Clock className="h-5 w-5" />}
-          title={t("Правил пока нет")}
+          title={t("Правил очистки пока нет")}
           description={t("Создайте первое правило — например, «удалять *.zip из загрузок старше 15 дней каждые 24 часа». Оно будет срабатывать автоматически.")}
           action={
             <Button id="btn-rule-create-empty" variant="bare" size="sm" className="gap-1.5" onClick={openCreate}>

@@ -153,6 +153,15 @@ export function ServicePanel({ settings: s, savingKey, patch }: ServicePanelProp
         )}
       </Section>
 
+    </>
+  );
+}
+
+
+// Фоновый сбор данных — рендерится во вкладке «Мониторинг» (@871)
+export function BackgroundSection({ settings: s, savingKey, patch }: ServicePanelProps) {
+  const [draft, setDraft] = useState<{ activity?: string; history?: string }>({});
+  return (
       <Section id="settings-service-background" title={t("Фоновый сбор данных")}>
         <p className="text-xs text-muted-foreground">
           {t("Пока программа закрыта, служба собирает данные реже, чтобы не нагружать систему. При открытом приложении действуют частоты из раздела «Мониторинг».")}
@@ -202,6 +211,5 @@ export function ServicePanel({ settings: s, savingKey, patch }: ServicePanelProp
           }}
         />
       </Section>
-    </>
   );
 }

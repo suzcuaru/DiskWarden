@@ -91,7 +91,10 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 #[cfg(feature = "gui")]
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
+// Ordering нужна только обработчикам окна/трея (gui-сборка)
+#[cfg(feature = "gui")]
+use std::sync::atomic::Ordering;
 #[cfg(feature = "gui")]
 use std::sync::Arc;
 
@@ -183,9 +186,10 @@ pub fn init_core() {
     let _ = conn.execute("UPDATE DiskIndex SET status='idle' WHERE status='scanning'", []);
     // то же для источников контент-индексации Ф1 (IdxSource)
     let _ = conn.execute("UPDATE IdxSource SET status='idle' WHERE status='scanning'", []);
-    // OCR-пак (Ф2): поднять sidecar llama-server, если пак установлен и включён
-    crate::ops::ocr_pack::autostart(&conn);
+    // OCR-модель запускается только по требованию (при OCR-задаче)
     drop(conn);
+    // локальные обновления: следим за папкой установщиков и ставим без запроса
+    crate::update::spawn_local_watcher();
 }
 
 fn main() {
@@ -392,7 +396,9 @@ fn main_gui() {
             #[cfg(windows)]
             crate::client_shell::spawn_heartbeat();
 
-            let url: tauri::Url = format!("{}/", client_shell::base_url()).parse().unwrap();
+            // ?v=версия: после обновления новая страница не совпадёт с кэшем WebView2 по URL —
+    // старая кэшированная копия интерфейса не сможет показаться в новом окне
+    let url: tauri::Url = format!("{}/?v={}", client_shell::base_url(), env!("DW_VERSION")).parse().unwrap();
             #[cfg(windows)]
             {
                 tray_panel::set_base_url(client_shell::base_url());

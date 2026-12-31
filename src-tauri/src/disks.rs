@@ -111,7 +111,7 @@ fn query_wmi_meta() -> Option<HashMap<String, VolumeMeta>> {
         SerialNumber: Option<String>,
     }
     #[derive(Deserialize)]
-    #[allow(non_snake_case)]
+    #[allow(non_snake_case, dead_code)] // Model приходит из WMI, читается выборочно
     struct MsftDrive {
         DeviceId: String,
         // MediaType/BusType у MSFT_PhysicalDisk — uint16 (3 = HDD, 4 = SSD, 17 = NVMe)

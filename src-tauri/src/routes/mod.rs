@@ -23,7 +23,7 @@ mod space_queue;
 mod system;
 
 use archive::{api_archive_delete, api_archive_engine, api_archive_get, api_archive_post, api_archive_preview, api_archive_put, api_archive_run, api_archive_source_preview, api_archive_versions, api_archive_versions_restore, api_dup_delete, api_dup_ignore, api_dup_ignored, api_dup_scan, api_dup_unignore};
-use pack::{api_pack_install, api_pack_install_github, api_pack_install_status};
+use pack::{api_pack_component, api_pack_install_upload, api_pack_install, api_pack_install_status, api_pack_status};
 use auth::{api_access, api_access_apikey, api_admin_reset, api_auth_login, api_auth_logout, is_authenticated};
 use cleanup::{api_cleanup_progress, api_cleanup_quick, api_cleanup_run, api_cleanup_scan, api_junk_categories, api_rule_delete, api_rule_put, api_rule_run, api_rules_get, api_rules_post};
 use disks::{api_disk_activity, api_disk_analytics, api_disk_details, api_disk_remembered_delete, api_disk_temps, api_state};
@@ -37,7 +37,7 @@ use index::{
     api_idx_rescan, api_idx_sources_delete, api_idx_sources_get, api_idx_sources_patch, api_idx_sources_post,
     api_idx_status, api_idx_stop,
 };
-use logs::{api_logs_delete, api_logs_export, api_logs_get};
+use logs::{api_logs_daily, api_logs_delete, api_logs_export, api_logs_get};
 use maint::{api_maintenance_backup, api_maintenance_backup_delete, api_maintenance_backup_restore, api_maintenance_compact, api_maintenance_get, api_maintenance_summarize};
 use mon::{api_monitor_approve, api_monitor_delete, api_monitors, api_v1_disk, api_v1_disks, api_v1_logs, api_v1_overview, api_v1_pair, api_v1_ping};
 use space::{api_space_browse, api_space_cancel, api_space_compress, api_space_exts, api_space_exts_dir, api_space_list, api_space_move, api_space_open, api_space_progress, api_space_result, api_space_scan};
@@ -66,6 +66,7 @@ pub struct AppState {
     pub ui_dir: PathBuf,
     pub started_at: i64,
     /// дескриптор приложения (окна, выход); None — headless/тесты
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub app: Option<GuiApp>,
     /// сеансы полного доступа из сети
     pub sessions: crate::webaccess::Sessions,
@@ -86,6 +87,7 @@ pub const VERSION: &str = env!("DW_VERSION");
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Access {
     Full,
+    #[allow(dead_code)] // зарезервировано: «только просмотр» из сети
     ReadOnly,
 }
 fn with_cors(mut resp: Response) -> Response {
@@ -439,8 +441,10 @@ fn api_routes() -> Router<SharedState> {
         .route("/archive/versions", post(api_archive_versions))
         .route("/archive/versions/restore", post(api_archive_versions_restore))
         .route("/pack/install", post(api_pack_install))
-        .route("/pack/install-github", post(api_pack_install_github))
+        .route("/pack/install-upload", post(api_pack_install_upload).layer(axum::extract::DefaultBodyLimit::max(2_000_000_000)))
         .route("/pack/install-status", get(api_pack_install_status))
+        .route("/pack/status", get(api_pack_status))
+        .route("/pack/component", post(api_pack_component))
         .route("/duplicates/scan", post(api_dup_scan))
         .route("/duplicates/delete", post(api_dup_delete))
         .route("/duplicates/ignored", get(api_dup_ignored))
@@ -495,6 +499,7 @@ fn api_routes() -> Router<SharedState> {
         .route("/index/{disk_id}/scan", post(api_index_scan))
         .route("/notifications/poll", get(notifications::api_notifications_poll))
         .route("/logs", get(api_logs_get).delete(api_logs_delete))
+        .route("/logs/daily", get(api_logs_daily))
         .route("/logs/export", get(api_logs_export))
         .route("/admin/reset", post(api_admin_reset))
         .route("/app/open", post(api_app_open))

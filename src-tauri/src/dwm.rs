@@ -393,6 +393,11 @@ pub fn apply_install_settings(conn: &rusqlite::Connection) {
                     let _ = db::set_setting(conn, "webPort", &p.clamp(1024, 65535).to_string());
                 }
             }
+            "webLogin" => {
+                if !v.is_empty() {
+                    let _ = db::set_setting(conn, "webLogin", v);
+                }
+            }
             "webPassword" => {
                 if !v.is_empty() {
                     let _ = db::set_setting(conn, "webPasswordHash", &crate::webaccess::hash_password(v));
@@ -483,7 +488,7 @@ pub fn apply_install_config(conn: &rusqlite::Connection) {
                 None
             }
         }
-    };
+}
 
     let mut web_off = false;
     if let Some(v) = obj.get("webEnabled") {
@@ -514,6 +519,13 @@ pub fn apply_install_config(conn: &rusqlite::Connection) {
     if let Some(v) = obj.get("apiEnabled") {
         if let Some(b) = bool_kv(&mut errors, "apiEnabled", v) {
             let _ = db::set_setting(conn, "apiEnabled", if b { "true" } else { "false" });
+        }
+    }
+    if let Some(v) = obj.get("webLogin") {
+        if let Some(l) = str_kv(&mut errors, "webLogin", v, 64) {
+            if !l.trim().is_empty() {
+                let _ = db::set_setting(conn, "webLogin", l.trim());
+            }
         }
     }
     if let Some(v) = obj.get("webPassword") {

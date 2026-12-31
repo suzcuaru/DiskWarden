@@ -68,6 +68,36 @@ pub(crate) async fn api_logs_get(State(st): State<SharedState>, Query(q): Query<
     Json(json!({ "logs": logs, "total": total })).into_response()
 }
 
+/// Дневные агрегаты журнала за календарный год (для годовой карты, включая
+/// свёрнутые в EventLogDaily прошлогодние события, которых уже нет в EventLog).
+pub(crate) async fn api_logs_daily(State(st): State<SharedState>, Query(q): Query<HashMap<String, String>>) -> Response {
+    use chrono::Datelike;
+    let conn = st.db.0.lock().unwrap_or_else(|p| p.into_inner());
+    let current = chrono::Local::now().year();
+    let year = q
+        .get("year")
+        .and_then(|v| v.parse::<i32>().ok())
+        .filter(|y| (2000..=2100).contains(y))
+        .unwrap_or(current);
+    let (start_ms, _) = crate::maintenance::local_year_bounds(year);
+    let (start_key, end_key) = crate::maintenance::local_year_day_bounds(year);
+    let days: Vec<Value> = crate::maintenance::daily_events(&conn, start_ms)
+        .into_iter()
+        .filter(|(day, _)| *day >= start_key && *day < end_key)
+        .map(|(day, (info, success, warning, error))| {
+            json!({
+                "day": day,
+                "info": info,
+                "success": success,
+                "warning": warning,
+                "error": error,
+                "total": info + success + warning + error,
+            })
+        })
+        .collect();
+    Json(json!({ "year": year, "days": days })).into_response()
+}
+
 pub(crate) async fn api_logs_delete(State(st): State<SharedState>) -> Response {
     let conn = st.db.0.lock().unwrap_or_else(|p| p.into_inner());
     let deleted = conn.execute("DELETE FROM EventLog", []).unwrap_or(0) as i64;

@@ -13,6 +13,16 @@ export async function pickFolder(): Promise<string | null> {
   return r?.path ?? null;
 }
 
+/** Нативный диалог выбора файла; null — пользователь закрыл окно. */
+export async function pickFile(): Promise<string | null> {
+  const r = await fetchJsonStrict<{ path: string | null }>("/api/pick-file", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: "{}",
+  });
+  return r?.path ?? null;
+}
+
 /** Строгий fetch: ошибка сети или ответ не 2xx — исключение (для действий,
     где «молча не сработало» недопустимо). */
 export async function fetchJsonStrict<T = unknown>(url: string, init?: RequestInit): Promise<T> {

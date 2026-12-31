@@ -40,6 +40,7 @@ pub enum Tier {
 ///  LegacyWebOnly  — Windows 8/8.1, Server 2012/2012 R2: только веб-режим;
 ///  Unsupported    — Windows 7 / Server 2008 R2 и старше (не запускается).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[allow(dead_code)]
 pub enum Profile {
     DesktopFull,
     ServerCore,
@@ -47,6 +48,7 @@ pub enum Profile {
     Unsupported,
 }
 
+#[allow(dead_code)]
 impl Profile {
     /// Нужно ли ставить/запускать оконный клиент (GUI, трей, WebView2).
     pub fn has_gui(self) -> bool {
@@ -247,6 +249,7 @@ pub fn is_server_core() -> bool {
 }
 
 /// Профиль текущей ОС.
+#[allow(dead_code)] // профили установщика — логика документирована в docs/WINDOWS-COMPAT.md
 pub fn profile() -> Profile {
     #[cfg(windows)]
     {

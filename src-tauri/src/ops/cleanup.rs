@@ -52,6 +52,7 @@ fn category_roots(cat_id: &str, disk: &RealDisk) -> Vec<PathBuf> {
     let is_win_volume = !letter.is_empty() && letter == windows_drive();
     let profiles = user_profile_roots(&letter);
     let local = |p: &PathBuf| p.join(r"AppData\Local");
+    let roaming = |p: &PathBuf| p.join(r"AppData\Roaming");
     match cat_id {
         "win-temp" => {
             if is_win_volume { vec![PathBuf::from(&windir).join("Temp")] } else { vec![] }
@@ -94,7 +95,12 @@ fn category_roots(cat_id: &str, disk: &RealDisk) -> Vec<PathBuf> {
         }
         "dump-logs" => {
             let mut v = Vec::new();
-            if is_win_volume { v.push(PathBuf::from(&windir).join("Minidump")); }
+            if is_win_volume {
+                v.push(PathBuf::from(&windir).join("Minidump"));
+                let pd = std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into());
+                v.push(PathBuf::from(&pd).join(r"Microsoft\Windows\WER\ReportArchive"));
+                v.push(PathBuf::from(&pd).join(r"Microsoft\Windows\WER\ReportQueue"));
+            }
             for p in &profiles {
                 let l = local(p);
                 v.push(l.join("CrashDumps"));
@@ -104,6 +110,60 @@ fn category_roots(cat_id: &str, disk: &RealDisk) -> Vec<PathBuf> {
             v
         }
         "downloads" => profiles.iter().map(|p| p.join("Downloads")).collect(),
+        "shader-cache" => {
+            let mut v = Vec::new();
+            for p in &profiles {
+                let l = local(p);
+                v.push(l.join("D3DSCache"));
+                v.push(l.join(r"NVIDIA\DXCache"));
+                v.push(l.join(r"NVIDIA\GLCache"));
+                v.push(l.join(r"NVIDIA Corporation\NV_Cache"));
+                v.push(l.join(r"AMD\DxCache"));
+                v.push(l.join(r"AMD\GLCache"));
+                v.push(l.join(r"AMD\VkCache"));
+            }
+            v
+        }
+        "app-cache" => {
+            let mut v = Vec::new();
+            for p in &profiles {
+                let l = local(p);
+                let r = roaming(p);
+                for base in [&l, &r] {
+                    v.push(base.join(r"Discord\Cache"));
+                    v.push(base.join(r"Discord\Code Cache"));
+                    v.push(base.join(r"Discord\GPUCache"));
+                    v.push(base.join(r"Slack\Cache"));
+                    v.push(base.join(r"Slack\Code Cache"));
+                    v.push(base.join(r"Slack\GPUCache"));
+                    v.push(base.join(r"Microsoft\Teams\Cache"));
+                    v.push(base.join(r"Microsoft\Teams\Code Cache"));
+                    v.push(base.join(r"Microsoft\Teams\GPUCache"));
+                }
+                v.push(l.join(r"Microsoft\Teams\Application Cache\Cache"));
+                v.push(l.join(r"Spotify\Storage"));
+            }
+            v
+        }
+        "inet-cache" => profiles.iter().map(|p| local(p).join(r"Microsoft\Windows\INetCache")).collect(),
+        "dev-caches" => {
+            let mut v = Vec::new();
+            for p in &profiles {
+                let l = local(p);
+                v.push(l.join("npm-cache"));
+                v.push(l.join(r"Yarn\Cache"));
+                v.push(l.join(r"pip\Cache"));
+            }
+            v
+        }
+        "windows-logs" => {
+            if is_win_volume {
+                vec![
+                    PathBuf::from(&windir).join("Logs"),
+                    PathBuf::from(&windir).join("LiveKernelReports"),
+                ]
+            } else { vec![] }
+        }
         "net-temp" => vec![PathBuf::from(&disk.target).join("@tmp"), PathBuf::from(&disk.target).join(".tmp")],
         "net-cache" => vec![PathBuf::from(&disk.target).join("@eaDir")],
         _ => vec![],
@@ -113,9 +173,9 @@ fn category_roots(cat_id: &str, disk: &RealDisk) -> Vec<PathBuf> {
 /// Почему категории нечего сканировать на выбранных дисках (для подсказки в UI).
 fn skip_note(cat_id: &str) -> String {
     match cat_id {
-        "win-temp" | "updates" => "Системные каталоги Windows есть только на системном диске".into(),
+        "win-temp" | "updates" | "windows-logs" => "Системные каталоги Windows есть только на системном диске".into(),
         "dump-logs" => "Каталоги отчётов Windows есть только на системном диске и диске профиля".into(),
-        "user-temp" | "browser-cache" | "thumbnails" | "store-cache" => {
+        "user-temp" | "browser-cache" | "thumbnails" | "store-cache" | "shader-cache" | "app-cache" | "inet-cache" | "dev-caches" => {
             "Профиль пользователя находится на другом диске".into()
         }
         _ => "Каталог недоступен или пуст".into(),
@@ -134,9 +194,15 @@ pub struct ScanResult {
 }
 
 /// Скан категории по списку дисков: суммарный результат по всем выбранным томам.
+#[allow(dead_code)] // используется в тестах
 pub fn scan_category(cat_id: &str, disks: &[RealDisk]) -> ScanResult {
+    scan_category_progress(cat_id, disks, None, "")
+}
+
+/// Скан категории с живым прогрессом: tick обновляет процент внутри текущего шага.
+pub fn scan_category_progress(cat_id: &str, disks: &[RealDisk], job: Option<&str>, label: &str) -> ScanResult {
     if cat_id == "downloads" {
-        return scan_downloads(disks);
+        return scan_downloads_progress(disks, job, label);
     }
     let mut r = ScanResult { files_found: 0, bytes: 0, samples: Vec::new(), available: false, paths: Vec::new(), note: None };
     let filter: fn(&Path) -> bool = if cat_id == "thumbnails" { thumb_files } else { all_files };
@@ -145,7 +211,7 @@ pub fn scan_category(cat_id: &str, disks: &[RealDisk]) -> ScanResult {
     for d in disks {
         let roots = category_roots(cat_id, d);
         proposed += roots.len();
-        let part = scan_roots(&roots, filter, max_files);
+        let part = scan_roots(&roots, filter, max_files, job, label);
         r.files_found += part.files_found;
         r.bytes += part.bytes;
         r.available |= part.available;
@@ -164,8 +230,9 @@ pub fn scan_category(cat_id: &str, disks: &[RealDisk]) -> ScanResult {
 }
 
 /// Скан по корням: реальный обход каталогов (глубина ограничена, ошибки доступа пропускаются).
-fn scan_roots(roots: &[PathBuf], filter: fn(&Path) -> bool, max_files: i64) -> ScanResult {
+fn scan_roots(roots: &[PathBuf], filter: fn(&Path) -> bool, max_files: i64, job: Option<&str>, label: &str) -> ScanResult {
     let mut r = ScanResult { files_found: 0, bytes: 0, samples: Vec::new(), available: false, paths: Vec::new(), note: None };
+    let mut entries = 0u64;
     for root in roots {
         // is_dir() проходит даже при запрете доступа — проверяем именно чтением каталога
         if fs::read_dir(root).is_err() {
@@ -174,6 +241,14 @@ fn scan_roots(roots: &[PathBuf], filter: fn(&Path) -> bool, max_files: i64) -> S
         r.available = true;
         r.paths.push(root.to_string_lossy().to_string());
         for e in WalkDir::new(root).max_depth(6).into_iter().filter_map(|e| e.ok()) {
+            entries += 1;
+            if entries % 256 == 0 {
+                if let Some(job) = job {
+                    let x = entries as f64 / 4000.0;
+                    let frac = 0.92 * x / (1.0 + x);
+                    cleanup_progress_tick(job, r.files_found, r.bytes, label, frac);
+                }
+            }
             if !e.file_type().is_file() {
                 continue;
             }
@@ -493,7 +568,7 @@ pub(crate) fn match_ext(name: &str, patterns: &str) -> bool {
 
 /// Реальное выполнение правила: обход path, фильтр по типу/возрасту, удаление.
 /// Безопасный набор мусора для правил: без корзины (её очищают только явным выбором).
-pub const SAFE_JUNK: &[&str] = &["win-temp", "user-temp", "browser-cache", "thumbnails", "updates", "store-cache", "dump-logs", "downloads"];
+pub const SAFE_JUNK: &[&str] = &["win-temp", "user-temp", "browser-cache", "thumbnails", "updates", "store-cache", "dump-logs", "downloads", "shader-cache", "app-cache", "inet-cache", "dev-caches", "windows-logs"];
 
 /// Диски правила из сохранённого JSON-списка ("*" или пусто — все локальные).
 pub fn rule_disks(disk_ids: &str) -> Vec<RealDisk> {
@@ -938,9 +1013,10 @@ fn downloads_cutoff() -> i64 {
     now_ms() - 30 * 86_400_000
 }
 
-fn scan_downloads(disks: &[RealDisk]) -> ScanResult {
+fn scan_downloads_progress(disks: &[RealDisk], job: Option<&str>, label: &str) -> ScanResult {
     let mut r = ScanResult { files_found: 0, bytes: 0, samples: Vec::new(), available: false, paths: Vec::new(), note: None };
     let cutoff = downloads_cutoff();
+    let mut entries = 0u64;
     for d in disks {
         let roots = category_roots("downloads", d);
         for root in roots {
@@ -950,6 +1026,14 @@ fn scan_downloads(disks: &[RealDisk]) -> ScanResult {
             r.available = true;
             r.paths.push(root.to_string_lossy().to_string());
             for e in WalkDir::new(&root).max_depth(6).into_iter().filter_map(|e| e.ok()) {
+                entries += 1;
+                if entries % 256 == 0 {
+                    if let Some(job) = job {
+                        let x = entries as f64 / 4000.0;
+                        let frac = 0.92 * x / (1.0 + x);
+                        cleanup_progress_tick(job, r.files_found, r.bytes, label, frac);
+                    }
+                }
                 if !e.file_type().is_file() {
                     continue;
                 }
@@ -1114,7 +1198,10 @@ pub fn scan_disk_junk(disk: &RealDisk, job: Option<&str>) -> DiskJunk {
         seen_bytes += sz;
         if let Some(job) = job {
             if walked % 256 == 0 {
-                cleanup_progress_tick(job, walked, seen_bytes, &disk.code);
+                let total_b = disk.total_bytes.max(1) as f64;
+                let x = walked as f64 / 15_000.0 + seen_bytes as f64 / (total_b * 0.35).max(1.0);
+                let frac = 0.9 * x / (1.0 + x);
+                cleanup_progress_tick(job, walked, seen_bytes, &disk.code, frac);
             }
         }
         if !tool && sz >= BIG_FILE_MIN {
@@ -1170,6 +1257,8 @@ pub struct CleanupProgress {
     /// готовые шаги (диски/категории) из total
     pub step: i64,
     pub total: i64,
+    /// общий процент выполнения 0..100 с учётом дробной части текущего шага
+    pub percent: f64,
     pub files: i64,
     pub bytes: i64,
     pub label: String,
@@ -1185,15 +1274,22 @@ pub fn cleanup_progress_set(job: &str, step: i64, total: i64, files: i64, bytes:
     let mut m = CLEANUP_PROGRESS.lock().unwrap_or_else(|p| p.into_inner());
     let map = m.get_or_insert_with(std::collections::HashMap::new);
     map.retain(|_, v| now.saturating_sub(v.updated_at) < 600_000);
-    map.insert(job.to_string(), CleanupProgress { step, total, files, bytes, label: label.to_string(), updated_at: now });
+    let percent = if total > 0 { (step as f64 / total as f64 * 100.0).clamp(0.0, 100.0) } else { 0.0 };
+    map.insert(job.to_string(), CleanupProgress { step, total, percent, files, bytes, label: label.to_string(), updated_at: now });
 }
 
-/// Обновить только счётчики/текущий элемент (внутри долгого обхода тома).
-pub fn cleanup_progress_tick(job: &str, files: i64, bytes: i64, label: &str) {
+/// Обновить счётчики и дробную часть текущего шага (0..1) — процент растёт
+/// монотонно внутри долгого обхода тома/категории и никогда не откатывается назад.
+pub fn cleanup_progress_tick(job: &str, files: i64, bytes: i64, label: &str, frac: f64) {
     let now = now_ms();
     let mut m = CLEANUP_PROGRESS.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(map) = m.as_mut() {
         if let Some(v) = map.get_mut(job) {
+            if v.total > 0 {
+                let sub = frac.clamp(0.0, 0.99);
+                let p = ((v.step as f64 + sub) / v.total as f64 * 100.0).clamp(0.0, 100.0);
+                v.percent = v.percent.max(p);
+            }
             v.files = files;
             v.bytes = bytes;
             v.label = label.to_string();
@@ -1690,16 +1786,18 @@ mod tests {
         assert_eq!(p.files, 10);
         assert_eq!(p.bytes, 100);
         assert_eq!(p.label, "каталог A");
-        // tick обновляет только счётчики и label
-        cleanup_progress_tick(&job, 25, 250, "каталог B");
+        assert!((p.percent - 33.333).abs() < 0.1);
+        // tick обновляет счётчики, label и дробную часть текущего шага
+        cleanup_progress_tick(&job, 25, 250, "каталог B", 0.5);
         let p2 = cleanup_progress_get(&job).unwrap();
         assert_eq!(p2.step, 1);
         assert_eq!(p2.total, 3);
+        assert!((p2.percent - 50.0).abs() < 0.1);
         assert_eq!(p2.files, 25);
         assert_eq!(p2.bytes, 250);
         assert_eq!(p2.label, "каталог B");
         // tick по неизвестной задаче — без паники, запись не появляется
-        cleanup_progress_tick("no-such-job", 1, 1, "x");
+        cleanup_progress_tick("no-such-job", 1, 1, "x", 0.5);
         assert!(cleanup_progress_get("no-such-job").is_none());
     }
 

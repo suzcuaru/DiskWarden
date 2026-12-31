@@ -11,7 +11,7 @@
 // проверки кэшируется на час, чтобы не нагружать GitHub.
 
 use serde::Serialize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -33,6 +33,8 @@ pub struct UpdateInfo {
     pub tag: String,
     pub url: String,
     pub current: String,
+    /// источник: local (папка обновлений) или github
+    pub source: String,
 }
 
 struct Release {
@@ -101,15 +103,79 @@ fn fetch_release() -> Result<Release, String> {
     Ok(Release { tag, html_url, setup_name: name, setup_url: url, size })
 }
 
+/// Папка локальных обновлений из настроек.
+pub fn local_folder() -> Option<PathBuf> {
+    let conn = crate::db::open();
+    let v = crate::db::get_setting(&conn, "updateFolder").unwrap_or_default();
+    let t = v.trim();
+    if t.is_empty() { None } else { Some(PathBuf::from(t)) }
+}
+
+/// Версия из имени установщика: DiskWarden-Setup-2.8.5.exe (или ...-v2.8.5.exe).
+fn version_from_name(name: &str) -> Option<String> {
+    let lower = name.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe")?;
+    let idx = stem.find("setup-")?;
+    let mut ver = stem[idx + 6..].trim_start_matches('v');
+    if let Some((v, _)) = ver.split_once('-') { ver = v; }
+    if ver.is_empty() || !ver.contains('.') { return None; }
+    if ver.split('.').all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())) {
+        Some(ver.to_string())
+    } else {
+        None
+    }
+}
+
+/// Новейший локальный установщик новее текущей версии: (версия, путь).
+pub fn local_candidate() -> Option<(String, PathBuf)> {
+    let dir = local_folder()?;
+    let rd = std::fs::read_dir(&dir).ok()?;
+    let cur = crate::routes::VERSION;
+    let mut best: Option<(String, PathBuf, std::time::SystemTime)> = None;
+    for e in rd.flatten() {
+        let p = e.path();
+        if !p.is_file() { continue; }
+        let name = e.file_name().to_string_lossy().to_string();
+        let Some(ver) = version_from_name(&name) else { continue; };
+        if ver_cmp(&ver, cur) <= 0 { continue; }
+        let mt = e.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+        let better = match &best {
+            None => true,
+            Some((bv, _, bt)) => {
+                let c = ver_cmp(&ver, bv);
+                c > 0 || (c == 0 && mt > *bt)
+            }
+        };
+        if better { best = Some((ver, p, mt)); }
+    }
+    best.map(|(v, p, _)| (v, p))
+}
+
 /// Проверка: последний релиз против текущей версии. Кэш + авто-режим (TTL час).
 pub fn check_latest(force: bool) -> Result<UpdateInfo, String> {
+    let current = crate::routes::VERSION.to_string();
+    // Локальная папка обновлений имеет приоритет: если там лежит установщик
+    // новее текущей версии — обновляемся из неё, без обращения к GitHub.
+    if let Some((ver, path)) = local_candidate() {
+        let info = UpdateInfo {
+            available: true,
+            tag: ver,
+            url: path.display().to_string(),
+            current,
+            source: "local".into(),
+        };
+        let mut guard = CACHE.lock().unwrap_or_else(|p| p.into_inner());
+        *guard = Some((Instant::now(), info.clone()));
+        return Ok(info);
+    }
     // При подключённом DWM проверка GitHub не выполняется: обновления через DWM.
     if !force && dwm_update_mode() {
         return Ok(UpdateInfo {
             available: false,
             tag: String::new(),
             url: String::new(),
-            current: crate::routes::VERSION.to_string(),
+            current,
+            source: "github".into(),
         });
     }
     if !force {
@@ -121,12 +187,12 @@ pub fn check_latest(force: bool) -> Result<UpdateInfo, String> {
         }
     }
     let rel = fetch_release()?;
-    let current = crate::routes::VERSION.to_string();
     let info = UpdateInfo {
         available: ver_cmp(&rel.tag, &current) > 0,
         tag: rel.tag,
         url: rel.html_url,
         current,
+        source: "github".into(),
     };
     let mut guard = CACHE.lock().unwrap_or_else(|p| p.into_inner());
     *guard = Some((Instant::now(), info.clone()));
@@ -310,6 +376,10 @@ pub fn download_and_launch() -> Result<(), String> {
 
 #[cfg(windows)]
 fn download_and_launch_windows() -> Result<(), String> {
+    // Локальный установщик из папки обновлений — без скачивания.
+    if let Some((_ver, setup)) = local_candidate() {
+        return launch_windows_installer(&setup);
+    }
     // 1) метаданные последнего релиза
     let rel = fetch_release()?;
 
@@ -324,18 +394,55 @@ fn download_and_launch_windows() -> Result<(), String> {
     // 3) скачивание с перебором зеркал + сверка размера
     download_setup(&rel, &setup)?;
 
-    // 4) маркер режима обновления — по нему (и ключу /UPDATE) установщик
-    //    понимает, что это апдейт: закроет программу, поставит новую, запустит её
-    std::fs::write(dir.join("update.flag"), b"1").map_err(|e| format!("не записать маркер: {e}"))?;
+    // 4-5) маркер режима обновления и тихий запуск установщика
+    launch_windows_installer(&setup)
+}
 
-    // 5) тихая установка с ключом обновления; установщик сам закроет экземпляр
-    //    и запустит новую версию
+/// Тихий запуск установщика в режиме обновления: маркер update.flag в
+/// data_dir\update + запуск с /UPDATE /S (установщик сам закроет программу,
+/// поставит новую версию и запустит её; прав администратора у службы хватает).
+#[cfg(windows)]
+fn launch_windows_installer(setup: &Path) -> Result<(), String> {
+    let dir = crate::db::data_dir()
+        .map(|d| d.join("update"))
+        .ok_or("не найдена папка данных")?;
+    let _ = std::fs::create_dir_all(&dir);
+    std::fs::write(dir.join("update.flag"), b"1").map_err(|e| format!("не записать маркер: {e}"))?;
     use std::os::windows::process::CommandExt;
     let mut cmd = std::process::Command::new("cmd");
     cmd.args(["/C", "start", "", &format!("{}", setup.display()), "/UPDATE", "/S"]);
     cmd.creation_flags(0x0800_0000);
     cmd.spawn().map_err(|e| format!("не запустить установщик: {e}"))?;
     Ok(())
+}
+
+/// Фоновый монитор папки локальных обновлений: раз в 15 секунд проверяет
+/// папку updateFolder (если включена автопроверка) и при появлении установщика
+/// новее текущей версии запускает тихое обновление без участия пользователя.
+pub fn spawn_local_watcher() {
+    static WATCH: std::sync::Once = std::sync::Once::new();
+    static LAST_AUTO: Mutex<Option<String>> = Mutex::new(None);
+    WATCH.call_once(|| {
+        std::thread::spawn(|| loop {
+            std::thread::sleep(Duration::from_secs(15));
+            let (enabled, folder_set) = {
+                let conn = crate::db::open();
+                let cfg = crate::db::get_settings(&conn);
+                (cfg.auto_update_check, !cfg.update_folder.trim().is_empty())
+            };
+            if !enabled || !folder_set { continue; }
+            if let Some((ver, path)) = local_candidate() {
+                let key = format!("{}|{}", ver, path.display());
+                let already = { LAST_AUTO.lock().map(|g| g.as_deref() == Some(key.as_str())).unwrap_or(false) };
+                if already { continue; }
+                if let Ok(mut g) = LAST_AUTO.lock() { *g = Some(key); }
+                let _ = check_latest(true);
+                let _ = start_download_and_launch();
+            } else if let Ok(mut g) = LAST_AUTO.lock() {
+                *g = None;
+            }
+        });
+    });
 }
 
 #[cfg(test)]

@@ -3,23 +3,22 @@
 import { t } from "@/lib/i18n";
 
 import { useEffect, useRef, useState } from "react";
-import { ChevronsLeft, ChevronsRight, Clock, MoreHorizontal, Power, Sparkles } from "lucide-react";
+import { FolderPlus, ListPlus, Moon, MoreHorizontal, Pause, Play, Power, Sparkles, Sun } from "lucide-react";
 import { Spinner } from "./ui-kit";
 import { cn, isWebMode } from "@/lib/utils";
 import type { SettingsDTO } from "@/lib/types";
 
 interface TrayMenuProps {
-  /** свёрнутая панель: кнопка — квадрат 44×44 без подписи; развёрнутая — строка с подписью */
-  compact?: boolean;
   settings: SettingsDTO;
   onQuickClean: () => Promise<void>;
   onTogglePause: () => Promise<void>;
+  onToggleTheme: () => Promise<void>;
+  themeIsDark: boolean;
+  onCreateCleanupRule: () => void;
+  onCreateArchiveRule: () => void;
   cleaning: boolean;
   /** свернуть окно в трей — программа продолжит работу */
   onCollapse: () => void;
-  /** состояние и переключатель боковой панели (пункт меню вместо кнопки в самой панели) */
-  navWide?: boolean;
-  onToggleNav?: () => void;
 }
 
 /**
@@ -29,7 +28,17 @@ interface TrayMenuProps {
  * Меню открывается справа от кнопки через fixed-позиционирование —
  * прокрутка сайдбара (overflow) его не обрезает.
  */
-export function TrayMenu({ compact, settings, onQuickClean, onTogglePause, cleaning, onCollapse, navWide, onToggleNav }: TrayMenuProps) {
+export function TrayMenu({
+  settings,
+  onQuickClean,
+  onTogglePause,
+  onToggleTheme,
+  themeIsDark,
+  onCreateCleanupRule,
+  onCreateArchiveRule,
+  cleaning,
+  onCollapse,
+}: TrayMenuProps) {
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
   const trigRef = useRef<HTMLButtonElement>(null);
@@ -56,14 +65,17 @@ export function TrayMenu({ compact, settings, onQuickClean, onTogglePause, clean
   type TrayItem = { id: string; icon: React.ReactNode; label: string; hint?: string; action: () => void };
   // по просьбе пользователя убраны «Открыть панель», «Журнал событий» и «Настройки»
   const candidates: { item: TrayItem; enabled: boolean }[] = [
+    { enabled: true, item: { id: "tray-theme", icon: themeIsDark ? <Moon className="h-4 w-4" /> : <Sun className="h-4 w-4" />, label: themeIsDark ? t("Светлая тема") : t("Тёмная тема"), hint: t("сменить оформление"), action: () => void onToggleTheme() } },
+    { enabled: true, item: { id: "tray-new-rule", icon: <ListPlus className="h-4 w-4" />, label: t("Создать правило очистки"), hint: t("быстрый переход к новому правилу"), action: onCreateCleanupRule } },
+    { enabled: true, item: { id: "tray-new-archive", icon: <FolderPlus className="h-4 w-4" />, label: t("Создать правило архивации"), hint: t("быстрый переход к новому правилу"), action: onCreateArchiveRule } },
     { enabled: settings.trayItemQuick, item: { id: "tray-quick", icon: cleaning ? <Spinner className="h-4 w-4" /> : <Sparkles className="h-4 w-4" />, label: cleaning ? t("Очистка…") : t("Быстрая очистка"), hint: t("корзина, temp, кэш"), action: () => onQuickClean() } },
-    { enabled: settings.trayItemPause, item: { id: "tray-pause", icon: <Clock className="h-4 w-4" />, label: settings.rulesPaused ? t("Возобновить правила") : t("Пауза правил"), hint: settings.rulesPaused ? t("правила остановлены") : t("правила активны"), action: () => onTogglePause() } },
+    { enabled: settings.trayItemPause, item: { id: "tray-pause", icon: settings.rulesPaused ? <Play className="h-4 w-4" /> : <Pause className="h-4 w-4" />, label: settings.rulesPaused ? t("Возобновить правила") : t("Пауза правил"), hint: settings.rulesPaused ? t("правила остановлены") : t("правила активны"), action: () => onTogglePause() } },
     { enabled: settings.trayItemExit && !isWebMode(), item: { id: "tray-exit", icon: <Power className="h-4 w-4" />, label: t("Свернуть в трей"), hint: t("движок продолжит работу"), action: onCollapse } },
   ];
   const items = candidates.filter((c) => c.enabled).map((c) => c.item);
 
   return (
-    <div ref={rootRef} className={cn("relative", !compact && "w-full")} id="tray-root" data-testid="tray-root">
+    <div ref={rootRef} className="relative" id="tray-root" data-testid="tray-root">
       <button
         type="button"
         ref={trigRef}
@@ -74,13 +86,11 @@ export function TrayMenu({ compact, settings, onQuickClean, onTogglePause, clean
         onClick={toggle}
         className={cn(
           // как кнопки навигации сайдбара: без фона и обводки, активный пункт — зелёный
-          "group relative flex items-center rounded-lg text-sm font-medium transition-colors",
-          compact ? "h-11 w-11 justify-center" : "w-full gap-3 px-3 py-2.5",
+          "group relative flex h-11 w-11 items-center justify-center rounded-lg text-sm font-medium transition-colors",
           open ? "text-success" : "text-muted-foreground hover:text-foreground",
         )}
       >
         <MoreHorizontal className="h-5 w-5" />
-        {!compact && <span className="truncate leading-tight">{t("Ещё")}</span>}
       </button>
 
       {open && menuPos && (
@@ -116,26 +126,6 @@ export function TrayMenu({ compact, settings, onQuickClean, onTogglePause, clean
                 </span>
               </button>
             ))}
-            {/* сворачивание боковой панели — теперь здесь, а не кнопкой в самой панели */}
-            {onToggleNav && (
-              <button
-                type="button"
-                role="menuitem"
-                id="tray-nav-toggle"
-                onClick={() => {
-                  setOpen(false);
-                  onToggleNav();
-                }}
-                className="mt-1 flex w-full items-center gap-3 rounded-lg border-t border-border px-3 py-2.5 text-left text-sm transition-colors hover:bg-accent"
-              >
-                <span className="flex h-9 w-9 shrink-0 items-center justify-center text-muted-foreground">
-                  {navWide ? <ChevronsLeft className="h-4 w-4" /> : <ChevronsRight className="h-4 w-4" />}
-                </span>
-                <span className="flex min-w-0 flex-col">
-                  <span className="truncate">{navWide ? t("Свернуть боковую панель") : t("Развернуть боковую панель")}</span>
-                </span>
-              </button>
-            )}
             </>
           )}
         </div>

@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use chrono::{Local, TimeZone};
+use chrono::{Datelike, Local, TimeZone};
 use rusqlite::{params, Connection};
 
 use crate::db;
@@ -57,10 +57,23 @@ pub fn local_midnight(ms: i64) -> i64 {
 }
 
 /// Ключ дня: локальная дата, приведённая к полуночи UTC (фронт печатает по UTC).
-fn day_key(ms: i64) -> i64 {
+pub fn day_key(ms: i64) -> i64 {
     let dt = Local.timestamp_millis_opt(ms).single().unwrap_or_default();
     let date = dt.date_naive();
     date.and_hms_opt(0, 0, 0).map(|d| d.and_utc().timestamp_millis()).unwrap_or(0)
+}
+
+/// Границы календарного года в локальном времени (мс): [1 января 00:00, 1 января след. года 00:00).
+pub fn local_year_bounds(year: i32) -> (i64, i64) {
+    let start = Local.with_ymd_and_hms(year, 1, 1, 0, 0, 0).single().map(|d| d.timestamp_millis()).unwrap_or(0);
+    let end = Local.with_ymd_and_hms(year + 1, 1, 1, 0, 0, 0).single().map(|d| d.timestamp_millis()).unwrap_or(start);
+    (start, end)
+}
+
+/// Границы календарного года в ключах дня (`day_key`): [1 января, 1 января след. года).
+pub fn local_year_day_bounds(year: i32) -> (i64, i64) {
+    let (start, end) = local_year_bounds(year);
+    (day_key(start), day_key(end))
 }
 
 pub fn list_backups() -> Vec<BackupInfo> {
@@ -348,7 +361,19 @@ pub fn summarize(conn: &Connection, now: i64) -> (usize, usize) {
     if !log_rows.is_empty() {
         let _ = conn.execute("DELETE FROM EventLog WHERE createdAt < ?1", params![log_bound]);
     }
+    prune_daily(conn, now);
     (n_hist as usize, log_rows.len())
+}
+
+/// Удалить дневные сводки старше разрешённого горизонта: храним прошлый + текущий
+/// календарный год, а при выключенной настройке `keepPreviousYear` — только текущий.
+pub fn prune_daily(conn: &Connection, now: i64) {
+    let s = db::get_settings(conn);
+    let year = Local.timestamp_millis_opt(now).single().unwrap_or_default().year();
+    let oldest = if s.keep_previous_year { year - 1 } else { year };
+    let cutoff = local_year_day_bounds(oldest).0;
+    let _ = conn.execute("DELETE FROM DiskHistoryDaily WHERE day < ?1", params![cutoff]);
+    let _ = conn.execute("DELETE FROM EventLogDaily WHERE day < ?1", params![cutoff]);
 }
 
 /// Сжать базу: свернуть историю, сбросить WAL, перестроить файл (VACUUM).
@@ -370,12 +395,13 @@ pub fn compact(conn: &mut Connection, now: i64) -> Result<(i64, i64, usize, usiz
 pub fn daily_history(conn: &Connection, disk_id: &str, since: i64) -> BTreeMap<i64, DayRow> {
     let mut out: BTreeMap<i64, DayRow> = BTreeMap::new();
     {
+        let from_key = day_key(since.max(0));
         let mut st = match conn.prepare("SELECT day, usedAvg, usedMin, usedMax, tempMax, tempAvg, lifeP, powerOnH, realloc, pending, uncorrect, tbw, samples FROM DiskHistoryDaily WHERE diskId = ?1 AND day >= ?2") {
             Ok(s) => s,
             Err(_) => return out,
         };
         let rows = st
-            .query_map(params![disk_id, since], |r| {
+            .query_map(params![disk_id, from_key], |r| {
                 Ok(DayRow {
                     day: r.get(0)?, used_avg: r.get(1)?, used_min: r.get(2)?, used_max: r.get(3)?, temp_max: r.get(4)?, temp_avg: r.get(5)?,
                     life_p: r.get(6)?, power_on_h: r.get(7)?, realloc: r.get(8)?, pending: r.get(9)?, uncorrect: r.get(10)?, tbw: r.get(11)?, samples: r.get(12)?,
@@ -409,8 +435,9 @@ pub fn daily_events(conn: &Connection, since: i64) -> BTreeMap<i64, (i64, i64, i
             _ => e.0 += n,
         }
     };
+    let from_key = day_key(since.max(0));
     if let Ok(mut st) = conn.prepare("SELECT day, severity, cnt FROM EventLogDaily WHERE day >= ?1") {
-        if let Ok(rows) = st.query_map(params![since], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))) {
+        if let Ok(rows) = st.query_map(params![from_key], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))) {
             for (day, sev, cnt) in rows.flatten() {
                 add(day, &sev, cnt);
             }

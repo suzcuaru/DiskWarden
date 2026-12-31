@@ -26,6 +26,9 @@ pub fn settings_dto(st: &SharedState, full: bool) -> SettingsDTO {
 pub(crate) fn disk_dto(_conn: &rusqlite::Connection, d: &RealDisk, sparkline: Vec<HistoryPoint>) -> DiskDTO {
     let used = d.total_bytes - d.free_bytes;
     let net = d.kind == "network";
+    // сервер из \\server\share: какая учётная запись за ним закреплена (netCreds)
+    let server = d.target.trim().trim_start_matches('\\').split('\\').next().unwrap_or("").to_string();
+    let pinned = if net && !server.is_empty() { crate::netcreds::pinned_user(&server) } else { None };
     DiskDTO {
         id: d.id.clone(),
         code: d.code.clone(),
@@ -56,6 +59,8 @@ pub(crate) fn disk_dto(_conn: &rusqlite::Connection, d: &RealDisk, sparkline: Ve
         driveLife: d.drive_life.clone(),
         connected: true,
         lastSeenAt: None,
+        credUser: pinned.clone(),
+        accessLimited: net && pinned.is_none(),
     }
 }
 
@@ -106,6 +111,8 @@ pub(crate) fn remembered_disks(conn: &rusqlite::Connection, present: &[String]) 
             let drive_life = life_json.and_then(|j| serde_json::from_str::<DriveLifeDTO>(&j).ok());
             Ok(DiskDTO {
                 hidden: false,
+                credUser: None,
+                accessLimited: false,
                 id: r.get(0)?,
                 code: r.get(1)?,
                 name: r.get(2)?,

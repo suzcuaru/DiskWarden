@@ -299,12 +299,17 @@ pub(crate) async fn api_archive_run(State(st): State<SharedState>, Path(id): Pat
             None => not_found("Правило архивации не найдено"),
         };
     }
-    let net = src_override.is_none()
-        && (crate::disks::is_network_path(&rule_src) || crate::disks::is_network_path(&rule_dst));
-    if net {
-        // Вся логика — в службе: к сетевому пути подключаемся сохранёнными
-        // учётными данными (netcreds), клиент больше не выполняет задания.
+    // Вся логика — в службе: к сетевым путям (источник, приёмник, staging)
+    // подключаемся сохранёнными учётными данными (netcreds).
+    if let Some(ov) = src_override {
+        if crate::disks::is_network_path(ov) {
+            let _ = crate::netcreds::ensure_connection(ov);
+        }
+    } else if crate::disks::is_network_path(&rule_src) {
         let _ = crate::netcreds::ensure_connection(&rule_src);
+    }
+    if crate::disks::is_network_path(&rule_dst) {
+        let _ = crate::netcreds::ensure_connection(&rule_dst);
     }
     match ops::archive_run_with(&conn, &id, src_override, action_override) {
         Some((count, bytes, ms, files, retention)) => Json(json!({

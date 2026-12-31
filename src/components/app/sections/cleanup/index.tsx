@@ -17,9 +17,17 @@ import { fmtBytes, fmtDateTime } from "@/lib/format";
 import { fetchJson, fetchJsonOk } from "@/lib/client-api";
 import { Badge, ConfirmOverlay, Dialog, DiskIcon, ErrorState, PageHeader, ProgressBar, Spinner, SwitchRow } from "../../ui-kit";
 import { CleanRing } from "./clean-ring";
+import { CustomTooltip } from "../../custom-tooltip";
+import { LoadingOverlay } from "../../loading-overlay";
 import type { CleanupCatResult, DiskJunkDTO, DupScanResponse, JunkFileDTO, JunkScanResponse, Phase, ScanResponse } from "./types";
 import type { JunkCategoryResult } from "@/lib/types";
 import type { StateDTO } from "@/lib/types";
+/** Имя файла без каталога — для колонки «Название» в таблице. */
+function baseName(path: string): string {
+  const parts = path.split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] || path;
+}
+
 interface CleanupSectionProps {
   state: StateDTO;
   refresh: () => Promise<void>;
@@ -67,9 +75,11 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
       if (inFlight) return;
       inFlight = true;
       try {
-        const p = await fetchJsonOk<{ step?: number; total?: number; files?: number; bytes?: number; label?: string }>(`/api/cleanup/progress?id=${jobId}`);
+        const p = await fetchJsonOk<{ step?: number; total?: number; percent?: number; files?: number; bytes?: number; label?: string }>(`/api/cleanup/progress?id=${jobId}`);
         if (p && typeof p.step === "number" && typeof p.total === "number" && p.total > 0) {
-          setProgress({ percent: Math.min(99, Math.round((p.step / p.total) * 100 * scale)), label: p.label ?? "", files: p.files ?? 0 });
+          const raw = typeof p.percent === "number" ? p.percent : (p.step / p.total) * 100;
+          const next = Math.min(99, Math.round(raw * scale));
+          setProgress((prev) => ({ percent: Math.max(prev?.percent ?? 0, next), label: p.label ?? "", files: p.files ?? 0 }));
         }
       } catch {
         /* служба перезапускается — следующий тик догонит */
@@ -164,6 +174,8 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
       setProgress({ percent: 0, label: "", files: 0 });
       if (withDup) setDupSearching(true);
       let iv: ReturnType<typeof setInterval> | undefined;
+      let dupCreep: ReturnType<typeof setInterval> | undefined;
+      let ok = false;
       try {
         const jobId = crypto.randomUUID();
         // при включённых дубликатах поиск мусора — примерно 70% общего пути
@@ -182,12 +194,23 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
           : Promise.resolve(null);
         const j = await junkJob;
         if (j) {
+          ok = true;
           setJunk(j.junk ?? []);
           const net = j.categories ?? [];
           setNetCats(net);
           setChecked(Object.fromEntries(net.filter((c) => c.bytes > 0 && c.available).map((c) => [c.categoryId, true])));
         }
+        // пока идёт поиск дубликатов, плавно добиваем 70 → 99 %, чтобы кольцо не замирало
+        if (withDup) {
+          const dupStart = Date.now();
+          dupCreep = setInterval(() => {
+            const k = Math.min(1, (Date.now() - dupStart) / 30000);
+            const target = Math.min(99, Math.round(70 + 29 * (1 - Math.pow(1 - k, 3))));
+            setProgress((prev) => (prev ? { ...prev, percent: Math.max(prev.percent, target) } : prev));
+          }, 400);
+        }
         const d = await dupJob;
+        if (dupCreep) clearInterval(dupCreep);
         if (d && d.groups) {
           setDup(d);
           // по умолчанию помечаем все копии, кроме самой свежей в группе
@@ -201,6 +224,11 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
         void loadIgnored();
       } finally {
         if (iv) clearInterval(iv);
+        if (dupCreep) clearInterval(dupCreep);
+        if (ok) {
+          setProgress({ percent: 100, label: "", files: 0 });
+          await new Promise((r) => setTimeout(r, 650));
+        }
         setProgress(null);
         setScanning(false);
         setDupSearching(false);
@@ -216,6 +244,7 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
     setScanning(true);
     setProgress({ percent: 0, label: "", files: 0 });
     let iv: ReturnType<typeof setInterval> | undefined;
+    let ok = false;
     try {
       const jobId = crypto.randomUUID();
       iv = pollProgress(jobId);
@@ -227,6 +256,7 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
       if (j?.error) {
         setScanError(j.error);
       } else if (j && Array.isArray(j.categories)) {
+        ok = true;
         setScan(j);
         setChecked(Object.fromEntries(j.categories.filter((c) => c.bytes > 0 && c.available).map((c) => [c.categoryId, true])));
       } else {
@@ -235,9 +265,12 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
     } catch {
       setScanError(t("Движок не ответил — попробуйте ещё раз"));
     } finally {
-      // модалка не должна мигать: держим прогресс хотя бы 700 мс
-      await new Promise((r) => setTimeout(r, Math.max(0, 700 - (Date.now() - started))));
+      // на 100 % короткая задержка, чтобы кольцо успело дойти до конца, затем результат
       if (iv) clearInterval(iv);
+      if (ok) {
+        setProgress({ percent: 100, label: "", files: 0 });
+        await new Promise((r) => setTimeout(r, Math.max(650, 700 - (Date.now() - started))));
+      }
       setProgress(null);
       setScanning(false);
     }
@@ -381,6 +414,9 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
           target: totalScannedBytes,
           cats: (data.categories ?? []).map((c) => ({ label: c.label, bytes: c.bytes, files: c.files, filesFailed: c.filesFailed ?? 0 })),
         });
+        if (iv) clearInterval(iv);
+        setProgress({ percent: 100, label: "", files: 0 });
+        await new Promise((r) => setTimeout(r, 650));
         setPhase("cleaned");
         await refresh();
       } else {
@@ -409,6 +445,9 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
       });
       if (data) {
         setResult({ bytes: data.freedBytes, files: data.deleted, failed: 0, target: dupSelected.bytes, cats: [] });
+        if (iv) clearInterval(iv);
+        setProgress({ percent: 100, label: "", files: 0 });
+        await new Promise((r) => setTimeout(r, 650));
         setPhase("dupdeleted");
         await refresh();
       } else {
@@ -428,6 +467,7 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
   };
 
   const modalOpen = scan !== null || junk !== null || scanError !== null || scanning || dup !== null;
+  const loadingInitial = !scan && !dup && !scanError && (scanning || dupSearching);
   const busy = phase === "cleaning" || phase === "dupdeleting" || deleting;
   return (
     <div className="space-y-4" data-testid="section-cleanup">
@@ -467,83 +507,132 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
 
       {/* панель-обёртка убрана по просьбе пользователя; кнопка сканирования переехала в статус-бар */}
       <div className="space-y-3">
-          {/* параметры поиска: сворачиваемая панель, по умолчанию закрыта.
-              В шапке — краткая сводка того, что включено, чтобы не раскрывать лишний раз */}
-          <div className="overflow-hidden rounded-lg border border-border bg-card/50" id="dup-options">
+          {/* параметры поиска: сворачиваемая панель с двумя смысловыми блоками —
+              что искать (алгоритмы мусора) и дубликаты; в шапке краткая сводка */}
+          <div className="overflow-hidden rounded-xl border border-border bg-card" id="dup-options">
             <button
               type="button"
               id="dup-options-toggle"
               aria-expanded={optsOpen}
               onClick={() => setOptsOpen((v) => !v)}
-              className="flex w-full items-center gap-3 px-3 py-2.5 text-left transition-colors hover:bg-accent/40"
+              className="flex w-full items-center gap-3 bg-gradient-to-r from-info/[0.07] via-transparent to-transparent px-3.5 py-3 text-left transition-colors hover:bg-accent/30"
             >
-              <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-info/10">
+              <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-info/20 bg-info/10">
                 <SlidersHorizontal className="h-4 w-4 text-info" />
               </span>
               <span className="min-w-0 flex-1">
-                <span className="block text-sm font-medium">{t("Параметры поиска")}</span>
-                <span className="block truncate text-[11px] text-muted-foreground" id="dup-options-summary">
+                <span className="flex flex-wrap items-center gap-2">
+                  <span className="text-sm font-semibold">{t("Параметры поиска")}</span>
+                  <span className="rounded-full border border-border bg-background/60 px-2 py-0.5 text-[10px] font-medium text-muted-foreground tabular-nums">
+                    {[junkBig, junkOld, junkKnown, withDup].filter(Boolean).length} / 4
+                  </span>
+                </span>
+                <span className="mt-0.5 block truncate text-[11px] text-muted-foreground" id="dup-options-summary">
                   {[junkBig && t("Большие файлы"), junkOld && t("Старые файлы"), junkKnown && t("Известный мусор")].filter(Boolean).join(" · ") || t("Только дубликаты")}
                   {withDup ? ` · ${t("Дубликаты")} ≥ ${dupMinMb} ${t("МБ")}` : ""}
                 </span>
               </span>
               <ChevronDown className={cn("h-4 w-4 shrink-0 text-muted-foreground transition-transform duration-150", optsOpen && "rotate-180")} />
             </button>
-
             {optsOpen && (
-              <div className="space-y-3 border-t border-border px-3 py-3">
-                {/* дубликаты */}
-                <div className="space-y-2.5" id="dup-block">
-                  <SwitchRow
-                    id="dup-toggle"
-                    label={t("Также искать дубликаты")}
-                    hint={t("Одинаковые по содержимому файлы на выбранных дисках. Самая свежая копия остаётся. Занимает заметно больше времени, чем поиск мусора.")}
-                    checked={withDup}
-                    onChange={setWithDup}
-                  />
-                  {withDup && (
-                    <div className="flex flex-wrap items-center gap-3 pl-1" id="dup-minsize-block">
-                      <span className="text-[11px] text-muted-foreground">{t("Мин. размер файла")}</span>
-                      <Slider id="dup-minsize-slider" value={[dupMinMb]} min={1} max={500} step={1} onValueChange={(v) => setDupMinMb(v[0] ?? 50)} className="w-48" aria-label={t("Минимальный размер файла")} />
-                      <span className="w-20 font-mono text-xs font-medium text-foreground tabular-nums">{dupMinMb} {t("МБ")}</span>
+              <div className="border-t border-border bg-background/30 p-3.5 sm:p-4" id="dup-options-body">
+                <div className="grid gap-3 lg:grid-cols-[minmax(0,1.35fr)_minmax(0,1fr)]">
+                  <section className="rounded-xl border border-border bg-card/70 p-3" id="junk-algos">
+                    <div className="mb-2.5 flex items-start justify-between gap-2">
+                      <div>
+                        <div className="text-xs font-semibold">{t("Алгоритмы поиска мусора")}</div>
+                        <div className="text-[11px] text-muted-foreground">{t("Категории, которые включаются в проверку")}</div>
+                      </div>
+                      <span className="rounded-md bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground tabular-nums">
+                        {[junkBig, junkOld, junkKnown].filter(Boolean).length} / 3
+                      </span>
                     </div>
-                  )}
+                    <div className="grid gap-2 sm:grid-cols-3">
+                      {[
+                        { id: "big", label: t("Большие файлы"), note: t("от 100 МБ"), on: junkBig, set: setJunkBig },
+                        { id: "old", label: t("Старые файлы"), note: t("180+ дней, от 10 МБ"), on: junkOld, set: setJunkOld },
+                        { id: "known", label: t("Известный мусор"), note: t("tmp/dmp/old, кэш-папки, логи 30+ дней"), on: junkKnown, set: setJunkKnown },
+                      ].map((a) => (
+                        <label
+                          key={a.id}
+                          id={`junk-algo-${a.id}-label`}
+                          className={cn(
+                            "flex cursor-pointer flex-col gap-2 rounded-lg border p-2.5 text-xs transition-colors",
+                            a.on ? "border-info/35 bg-info/[0.08]" : "border-border bg-muted/20 hover:bg-accent/40",
+                          )}
+                        >
+                          <span className="flex items-center justify-between gap-2">
+                            <span className="flex min-w-0 items-center gap-1.5 font-medium">
+                              <span className={cn("h-1.5 w-1.5 shrink-0 rounded-full", a.on ? "bg-info" : "bg-muted-foreground/40")} />
+                              <span className="truncate">{a.label}</span>
+                            </span>
+                            <Switch id={`junk-algo-${a.id}`} checked={a.on} onCheckedChange={a.set} aria-label={a.label} />
+                          </span>
+                          <span className="block text-[11px] leading-relaxed text-muted-foreground">{a.note}</span>
+                        </label>
+                      ))}
+                    </div>
+                  </section>
+                  <section className="flex flex-col rounded-xl border border-border bg-card/70 p-3" id="dup-block">
+                    <div className="mb-2 flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 text-xs font-semibold">
+                        <Sparkles className="h-3.5 w-3.5 text-info" />
+                        {t("Дубликаты")}
+                      </div>
+                      <span className={cn(
+                        "rounded-md px-1.5 py-0.5 text-[10px] font-medium",
+                        withDup ? "bg-info/15 text-info" : "bg-muted text-muted-foreground",
+                      )}>
+                        {withDup ? t("Включены") : t("Выключены")}
+                      </span>
+                    </div>
+                    <SwitchRow
+                      id="dup-toggle"
+                      label={t("Также искать дубликаты")}
+                      hint={t("Одинаковые по содержимому файлы на выбранных дисках. Самая свежая копия остаётся. Занимает заметно больше времени, чем поиск мусора.")}
+                      checked={withDup}
+                      onChange={setWithDup}
+                    />
+                    {withDup && (
+                      <div className="mt-2.5 rounded-lg border border-border/70 bg-muted/20 p-2.5" id="dup-minsize-block">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] text-muted-foreground">{t("Мин. размер файла")}</span>
+                          <span className="rounded-md bg-background px-1.5 py-0.5 font-mono text-[11px] font-medium tabular-nums">{dupMinMb} {t("МБ")}</span>
+                        </div>
+                        <Slider id="dup-minsize-slider" value={[dupMinMb]} min={1} max={500} step={1} onValueChange={(v) => setDupMinMb(v[0] ?? 50)} className="mt-2 w-full" aria-label={t("Минимальный размер файла")} />
+                      </div>
+                    )}
+                  </section>
                 </div>
-
-                {/* алгоритмы поиска мусора */}
-                <div className="space-y-2" id="junk-algos">
-                  <span className="block text-[11px] font-medium uppercase tracking-wide text-muted-foreground">{t("Алгоритмы поиска мусора")}</span>
-                  <div className="grid gap-2 sm:grid-cols-3">
-                    {[
-                      { id: "big", label: t("Большие файлы"), note: t("от 100 МБ"), on: junkBig, set: setJunkBig },
-                      { id: "old", label: t("Старые файлы"), note: t("180+ дней, от 10 МБ"), on: junkOld, set: setJunkOld },
-                      { id: "known", label: t("Известный мусор"), note: t("tmp/dmp/old, кэш-папки, логи 30+ дней"), on: junkKnown, set: setJunkKnown },
-                    ].map((a) => (
-                      <label
-                        key={a.id}
-                        id={`junk-algo-${a.id}-label`}
-                        className={cn(
-                          "flex cursor-pointer items-start gap-2.5 rounded-lg border px-2.5 py-2 text-xs transition-colors",
-                          a.on ? "border-info/30 bg-info/10" : "border-border bg-muted/20 hover:bg-accent/40",
-                        )}
-                      >
-                        <Switch id={`junk-algo-${a.id}`} checked={a.on} onCheckedChange={a.set} aria-label={a.label} className="mt-0.5" />
-                        <span className="min-w-0">
-                          <span className="block font-medium">{a.label}</span>
-                          <span className="block text-[11px] text-muted-foreground">{a.note}</span>
-                        </span>
-                      </label>
-                    ))}
-                  </div>
+                <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-border/70 pt-2.5">
+                  <span className="text-[11px] text-muted-foreground">
+                    {t("Настройки применяются к следующему запуску проверки.")}
+                  </span>
+                  <Button
+                    id="dup-options-reset"
+                    size="sm"
+                    variant="ghost"
+                    className="h-7 px-2 text-[11px]"
+                    disabled={junkBig && junkOld && junkKnown && !withDup && dupMinMb === 50}
+                    onClick={() => {
+                      setJunkBig(true);
+                      setJunkOld(true);
+                      setJunkKnown(true);
+                      setWithDup(false);
+                      setDupMinMb(50);
+                    }}
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    {t("Сбросить")}
+                  </Button>
                 </div>
               </div>
             )}
           </div>
-
           {/* список дисков: строка на диск с собственной кнопкой «Проверить»;
               в очистке — только локальные диски: флешки/MTP/сетевые и прочие съёмные не показываем */}
           <div className="space-y-1.5" id="disk-rows" role="group" aria-label={t("Диски")}>
-            {state.disks.filter((d) => d.kind === "local").map((d) => {
+            {state.disks.filter((d) => d.kind === "local" && !d.hidden && d.connected !== false).map((d) => {
               const on = disks.includes(d.id);
               const isNet = d.kind === "network";
               return (
@@ -584,19 +673,24 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
 
           <p className="text-[11px] text-muted-foreground" id="disk-rows-hint">
             {t("Выбрано: {n}", { n: disks.length })}
-            {disks.length === 1 && state.disks.filter((d) => d.kind === "local").length > 1 ? " · " + t("по умолчанию только системный диск — отметьте другие, чтобы проверить и их") : ""}
+            {disks.length === 1 && state.disks.filter((d) => d.kind === "local" && !d.hidden && d.connected !== false).length > 1 ? " · " + t("по умолчанию только системный диск — отметьте другие, чтобы проверить и их") : ""}
           </p>
       </div>
 
+      {loadingInitial && modalOpen && (
+        <LoadingOverlay testId="scan-progress" caption={dupSearching ? t("Проверяем диски…") : t("Ищем мусор…")}>
+          <CleanRing running percent={progress?.percent} />
+        </LoadingOverlay>
+      )}
       {/* ── окно результата: AppDialog дизайн-системы (Escape/фокус — от Radix) ── */}
       <Dialog
-        open={modalOpen}
+        open={modalOpen && !loadingInitial}
         onOpenChange={(o) => { if (!o) resetModal(); }}
         busy={busy || scanning}
         id="cleanup-modal"
         testId="cleanup-modal"
         closeId="btn-modal-close"
-        size="lg"
+        size="2xl"
         icon={<Sparkles className="h-4 w-4 shrink-0 text-success" />}
         title={phase === "cleaned" || phase === "dupdeleted" ? t("Готово") : scanning ? t("Проверяем диски…") : t("Результат проверки")}
         headerExtra={scan && phase === "list" && (
@@ -680,7 +774,7 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
       >
               {phase === "cleaning" || phase === "dupdeleting" ? (
                 <div className="flex flex-col items-center gap-3 py-6" data-testid="clean-progress">
-                  <CleanRing running percent={progress?.percent} progressLabel={progress?.label} progressFiles={progress?.files} />
+                  <CleanRing running percent={progress?.percent} />
                   <div className="text-sm font-medium">{phase === "cleaning" ? t("Идёт очистка…") : t("Удаляем дубликаты…")}</div>
                   <div className="text-[11px] text-muted-foreground">{t("Файлы удаляются безвозвратно, мимо корзины")}</div>
                 </div>
@@ -732,7 +826,7 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
                   )}
                   {!scan && !dup && !scanError && (scanning || dupSearching) && (
                     <div className="flex flex-col items-center gap-3 py-8" data-testid="scan-progress">
-                      <CleanRing running percent={progress?.percent} progressLabel={progress?.label} progressFiles={progress?.files} />
+                      <CleanRing running percent={progress?.percent} />
                       <div className="text-sm font-medium">{dupSearching ? t("Проверяем диски…") : t("Ищем мусор…")}</div>
                     </div>
                   )}
@@ -749,34 +843,51 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
                           {t("Системный мусор не найден — всё уже чисто")}
                         </div>
                       )}
-                      {scan.categories.filter((c) => c.bytes > 0).map((c) => (
-
-                        <label
-                          key={c.categoryId}
-                          id={`junk-row-${c.categoryId}`}
-                          className={cn(
-                            "flex cursor-pointer items-center gap-3 rounded-lg border border-border bg-card px-3 py-2 transition-colors hover:bg-accent/40",
-                            c.bytes === 0 && "opacity-60",
-                            checked[c.categoryId] && "border-success/40 bg-success/5"
-                          )}
-                        >
-                          <Checkbox id={`junk-check-${c.categoryId}`} checked={checked[c.categoryId] ?? false} onCheckedChange={(v) => setChecked((prev) => ({ ...prev, [c.categoryId]: v === true }))} disabled={c.bytes === 0} />
-                          <div className="min-w-0 flex-1">
-                            <div className="flex items-baseline justify-between gap-x-3">
-                              <span className="truncate text-sm font-medium">{t(c.label)}</span>
-                              <span className={cn("shrink-0 font-mono text-xs tabular-nums", c.bytes > 0 ? "font-semibold text-foreground" : "text-muted-foreground")}>{fmtBytes(c.bytes)}</span>
-                            </div>
-                            <div className="truncate font-mono text-[11px] text-muted-foreground/80">{c.path}</div>
-                            {c.note && <div className="mt-0.5 truncate text-[11px] text-muted-foreground">{c.note}</div>}
-                          </div>
-                          <div className="hidden w-40 shrink-0 sm:block">
-                            <ProgressBar size="h-1" value={maxBytes > 0 ? Math.max(2, (c.bytes / maxBytes) * 100) : 0} fillClassName="bg-success/70" ariaLabel={c.label} />
-                            <div className="mt-1 text-right text-[11px] text-muted-foreground tabular-nums">
-                              ~ {c.filesFound.toLocaleString(numberLocale)} {plural(c.filesFound, "файл", "файла", "файлов")}
-                            </div>
-                          </div>
-                        </label>
-                      ))}
+                      {scan.categories.filter((c) => c.bytes > 0).length > 0 && (
+                        <div className="overflow-hidden rounded-lg border border-border bg-card">
+                          <table className="w-full table-fixed text-xs">
+                            <thead className="bg-muted/50 text-[11px] text-muted-foreground">
+                              <tr>
+                                <th className="w-9 px-2 py-1.5 text-left font-medium" aria-label={t("Выбор")} />
+                                <th className="w-52 px-2 py-1.5 text-left font-medium">{t("Название")}</th>
+                                <th className="px-2 py-1.5 text-left font-medium">{t("Путь")}</th>
+                                <th className="w-28 px-2 py-1.5 text-right font-medium">{t("Вес")}</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {scan.categories.filter((c) => c.bytes > 0).map((c) => (
+                                <tr
+                                  key={c.categoryId}
+                                  id={`junk-row-${c.categoryId}`}
+                                  className={cn(
+                                    "border-t border-border/50 transition-colors hover:bg-accent/40",
+                                    c.bytes === 0 && "opacity-60",
+                                    checked[c.categoryId] && "bg-success/5"
+                                  )}
+                                >
+                                  <td className="px-2 py-2 align-middle">
+                                    <Checkbox id={`junk-check-${c.categoryId}`} checked={checked[c.categoryId] ?? false} onCheckedChange={(v) => setChecked((prev) => ({ ...prev, [c.categoryId]: v === true }))} disabled={c.bytes === 0} />
+                                  </td>
+                                  <td className="px-2 py-2">
+                                    <div className="truncate text-sm font-medium">{t(c.label)}</div>
+                                    {c.note && <div className="truncate text-[11px] text-muted-foreground">{c.note}</div>}
+                                  </td>
+                                  <td className="px-2 py-2">
+                                    <CustomTooltip content={<span className="block break-all font-mono text-[11px]">{c.path}</span>}>
+                                      <span className="block truncate font-mono text-[11px] text-muted-foreground/80">{c.path}</span>
+                                    </CustomTooltip>
+                                    <ProgressBar className="mt-1 hidden sm:block" size="h-1" value={maxBytes > 0 ? Math.max(2, (c.bytes / maxBytes) * 100) : 0} fillClassName="bg-success/70" ariaLabel={c.label} />
+                                  </td>
+                                  <td className="px-2 py-2 text-right align-middle">
+                                    <div className={cn("whitespace-nowrap font-mono text-xs tabular-nums", c.bytes > 0 ? "font-semibold text-foreground" : "text-muted-foreground")}>{fmtBytes(c.bytes)}</div>
+                                    <div className="whitespace-nowrap text-[10px] text-muted-foreground tabular-nums">~ {c.filesFound.toLocaleString(numberLocale)} {plural(c.filesFound, "файл", "файла", "файлов")}</div>
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
                     </div>
                   )}
 
@@ -804,31 +915,47 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
                       {netCats.filter((c) => c.bytes > 0 || c.available).length > 0 && (
                         <div className="space-y-1.5">
                           <div className="px-1 text-xs font-semibold uppercase tracking-wide text-muted-foreground">{t("Сетевые ресурсы")}</div>
-                          {netCats.map((c) => (
-                            <label
-                              key={c.categoryId}
-                              id={`junk-row-${c.categoryId}`}
-                              className={cn(
-                                "flex cursor-pointer items-center gap-3 rounded-lg border border-border bg-card px-3 py-2 transition-colors hover:bg-accent/40",
-                                c.bytes === 0 && "opacity-60",
-                                checked[c.categoryId] && "border-success/40 bg-success/5",
-                              )}
-                            >
-                              <Checkbox
-                                id={`junk-check-${c.categoryId}`}
-                                checked={checked[c.categoryId] ?? false}
-                                onCheckedChange={(v) => setChecked((prev) => ({ ...prev, [c.categoryId]: v === true }))}
-                                disabled={c.bytes === 0}
-                              />
-                              <div className="min-w-0 flex-1">
-                                <div className="flex items-baseline justify-between gap-x-3">
-                                  <span className="truncate text-sm font-medium">{t(c.label)}</span>
-                                  <span className={cn("shrink-0 font-mono text-xs tabular-nums", c.bytes > 0 ? "font-semibold text-foreground" : "text-muted-foreground")}>{fmtBytes(c.bytes)}</span>
-                                </div>
-                                <div className="truncate font-mono text-[11px] text-muted-foreground/80">{c.path}</div>
-                              </div>
-                            </label>
-                          ))}
+                          <div className="overflow-hidden rounded-lg border border-border bg-card">
+                            <table className="w-full table-fixed text-xs">
+                              <thead className="bg-muted/50 text-[11px] text-muted-foreground">
+                                <tr>
+                                  <th className="w-9 px-2 py-1.5 text-left font-medium" aria-label={t("Выбор")} />
+                                  <th className="w-52 px-2 py-1.5 text-left font-medium">{t("Название")}</th>
+                                  <th className="px-2 py-1.5 text-left font-medium">{t("Путь")}</th>
+                                  <th className="w-24 px-2 py-1.5 text-right font-medium">{t("Вес")}</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {netCats.map((c) => (
+                                  <tr
+                                    key={c.categoryId}
+                                    id={`junk-row-${c.categoryId}`}
+                                    className={cn(
+                                      "border-t border-border/50 transition-colors hover:bg-accent/40",
+                                      c.bytes === 0 && "opacity-60",
+                                      checked[c.categoryId] && "bg-success/5",
+                                    )}
+                                  >
+                                    <td className="px-2 py-2 align-middle">
+                                      <Checkbox
+                                        id={`junk-check-${c.categoryId}`}
+                                        checked={checked[c.categoryId] ?? false}
+                                        onCheckedChange={(v) => setChecked((prev) => ({ ...prev, [c.categoryId]: v === true }))}
+                                        disabled={c.bytes === 0}
+                                      />
+                                    </td>
+                                    <td className="truncate px-2 py-2 text-sm font-medium">{t(c.label)}</td>
+                                    <td className="px-2 py-2">
+                                      <CustomTooltip content={<span className="block break-all font-mono text-[11px]">{c.path}</span>}>
+                                        <span className="block truncate font-mono text-[11px] text-muted-foreground/80">{c.path}</span>
+                                      </CustomTooltip>
+                                    </td>
+                                    <td className={cn("whitespace-nowrap px-2 py-2 text-right font-mono text-xs tabular-nums", c.bytes > 0 ? "font-semibold text-foreground" : "text-muted-foreground")}>{fmtBytes(c.bytes)}</td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
                         </div>
                       )}
                       {junk.map((j) => {
@@ -908,25 +1035,44 @@ export function CleanupSection({ state, refresh, selectedDiskId }: CleanupSectio
                                     <span className="shrink-0 font-mono text-xs font-semibold tabular-nums">{fmtBytes(b.total)}</span>
                                   </div>
                                   {open && (
-                                    <div className="app-scroll mt-2 max-h-44 space-y-0.5 overflow-auto rounded-md bg-muted/30 p-2">
-                                      {b.files.map((f, fi) => (
-                                        <label key={f.p} className="flex cursor-pointer items-center gap-2 font-mono text-[11px] hover:bg-accent/40">
-                                          <Checkbox
-                                            id={`junk-file-check-${fi}`}
-                                            checked={bucketSel.has(bkey) || fileSel.has(f.p)}
-                                            onCheckedChange={(v) =>
-                                              setFileSel((prev) => {
-                                                const next = new Set(prev);
-                                                if (v === true) next.add(f.p);
-                                                else next.delete(f.p);
-                                                return next;
-                                              })
-                                            }
-                                          />
-                                          <span className="min-w-0 truncate text-foreground/70">{f.p}</span>
-                                          <span className="shrink-0 text-muted-foreground tabular-nums">{fmtBytes(f.s)}</span>
-                                        </label>
-                                      ))}
+                                    <div className="app-scroll mt-2 max-h-64 overflow-auto rounded-md border border-border/50 bg-muted/20">
+                                      <table className="w-full table-fixed text-xs">
+                                        <thead className="sticky top-0 z-10 bg-muted text-[11px] text-muted-foreground">
+                                          <tr>
+                                            <th className="w-9 px-2 py-1.5 text-left font-medium" aria-label={t("Выбор")} />
+                                            <th className="w-44 px-2 py-1.5 text-left font-medium">{t("Название")}</th>
+                                            <th className="px-2 py-1.5 text-left font-medium">{t("Путь")}</th>
+                                            <th className="w-24 px-2 py-1.5 text-right font-medium">{t("Вес")}</th>
+                                          </tr>
+                                        </thead>
+                                        <tbody>
+                                          {b.files.map((f, fi) => (
+                                            <tr key={f.p} className="border-t border-border/40 hover:bg-accent/40">
+                                              <td className="px-2 py-1 align-middle">
+                                                <Checkbox
+                                                  id={`junk-file-check-${fi}`}
+                                                  checked={bucketSel.has(bkey) || fileSel.has(f.p)}
+                                                  onCheckedChange={(v) =>
+                                                    setFileSel((prev) => {
+                                                      const next = new Set(prev);
+                                                      if (v === true) next.add(f.p);
+                                                      else next.delete(f.p);
+                                                      return next;
+                                                    })
+                                                  }
+                                                />
+                                              </td>
+                                              <td className="truncate px-2 py-1 font-medium text-foreground/90">{baseName(f.p)}</td>
+                                              <td className="px-2 py-1">
+                                                <CustomTooltip content={<span className="block break-all font-mono text-[11px]">{f.p}</span>}>
+                                                  <span className="block truncate font-mono text-[11px] text-muted-foreground/80">{f.p}</span>
+                                                </CustomTooltip>
+                                              </td>
+                                              <td className="whitespace-nowrap px-2 py-1 text-right font-mono text-[11px] text-muted-foreground tabular-nums">{fmtBytes(f.s)}</td>
+                                            </tr>
+                                          ))}
+                                        </tbody>
+                                      </table>
                                     </div>
                                   )}
                                 </div>

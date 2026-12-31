@@ -84,6 +84,7 @@ if not exist "%CD%\installer\DiskWarden.nsi" (echo [X] Не найден installer\DiskW
 
 set "EXE=src-tauri\target\release\diskwarden.exe"
 set "STAGE=%TEMP%\dw-release-stage"
+set "WV2DLL=src-tauri\target\release\WebView2Loader.dll"
 if exist "%STAGE%" rmdir /s /q "%STAGE%"
 mkdir "%STAGE%"
 
@@ -108,6 +109,9 @@ if errorlevel 1 (
 popd
 if not exist "%EXE%" (set "PATH=%SAVEDPATH%" & echo [X] Не найден src-tauri\target\release\diskwarden.exe & exit /b 1)
 copy /y "%EXE%" "%STAGE%\DiskWarden.exe" >nul
+rem GUI-клиент statically imports WebView2Loader.dll - without bundling it, PATH search can find a 32-bit copy of third-party programs and the client fails to start with 0xc000007b
+if not exist "%WV2DLL%" (set "PATH=%SAVEDPATH%" & echo [X] WebView2Loader.dll not found in src-tauri\target\release & exit /b 1)
+copy /y "%WV2DLL%" "%STAGE%\WebView2Loader.dll" >nul
 if errorlevel 1 (set "PATH=%SAVEDPATH%" & goto fail)
 
 echo [3/5] Сервисная сборка без GUI
@@ -127,7 +131,7 @@ if errorlevel 1 goto fail
 
 rem ---- [3/5] единый установщик NSIS ----------------------------------------
 echo [3/5] Установщик NSIS
-"%NSISEXE%" /V2 "/DDWVER=%VERSION%" "/DDW_OUT=%CD%\dst\DiskWarden-Setup-%VERSION%.exe" "/DDW_EXE=%STAGE%\DiskWarden.exe" "/DDW_SVC_EXE=%STAGE%\DiskWardenService.exe" "/DDW_ASSETS=%CD%\installer\assets" "/DDW_LICENSE=%CD%\LICENSE" "/DDW_README=%CD%\installer\README.txt" "%CD%\installer\DiskWarden.nsi"
+"%NSISEXE%" /V2 "/DDWVER=%VERSION%" "/DDW_OUT=%CD%\dst\DiskWarden-Setup-%VERSION%.exe" "/DDW_EXE=%STAGE%\DiskWarden.exe" "/DDW_SVC_EXE=%STAGE%\DiskWardenService.exe" "/DDW_ASSETS=%CD%\installer\assets" "/DDW_LICENSE=%CD%\LICENSE" "/DDW_README=%CD%\installer\README.txt" "/DDW_WV2DLL=%STAGE%\WebView2Loader.dll" "%CD%\installer\DiskWarden.nsi"
 if errorlevel 1 goto fail
 set "SETUP=dst\DiskWarden-Setup-%VERSION%.exe"
 if not exist "%SETUP%" (echo [X] Не собрался установщик & goto fail)
@@ -141,6 +145,7 @@ if errorlevel 1 goto fail
 copy /y "%STAGE%\DiskWardenService.exe" "%PORTDIR%\DiskWardenService.exe" >nul
 if errorlevel 1 goto fail
 copy /y "%CD%\installer\README.txt" "%PORTDIR%\README.txt" >nul
+copy /y "%STAGE%\WebView2Loader.dll" "%PORTDIR%\WebView2Loader.dll" >nul
 if errorlevel 1 goto fail
 if exist "%STAGE%" rmdir /s /q "%STAGE%"
 
@@ -160,14 +165,18 @@ goto signed
 echo [5/5] Подпись пропущена - /nosign
 :signed
 
-rem ---- пак компонентов (OCR-модель + rustyrar.exe) -> dst ------------------
-rem Если в build\pack\ лежат файлы пака (модель, llama-server, PACK.json,
-rem rustyrar.exe), сборщик упаковывает их в DiskWarden-Pack-<версия>.zip.
-rem Сами файлы пака в git не хранятся - только README с инструкцией.
-del /q "dst\DiskWarden-Pack-%VERSION%.zip" 2>nul
-if exist "build\pack\PACK.json" %SystemRoot%\System32\tar.exe -a -c -f "dst\DiskWarden-Pack-%VERSION%.zip" -C "build\pack" .
-if errorlevel 1 (echo [X] Не удалось упаковать пак компонентов & exit /b 1)
-if exist "dst\DiskWarden-Pack-%VERSION%.zip" echo Пак компонентов: dst\DiskWarden-Pack-%VERSION%.zip
+rem ---- паки компонентов (по софту, build\packs\<id>) -> dst -----------------
+rem Паки разделены: build\packs\ocr\ (OCR) и build\packs\rustyrar\ (RustyRAR),
+rem каждый со своим PACK.json. Сборщик упаковывает их в отдельные zip.
+
+del /q "dst\DiskWarden-Pack-*.zip" 2>nul
+if exist "build\packs\ocr\PACK.json" %SystemRoot%\System32\tar.exe -a -c -f "dst\DiskWarden-Pack-OCR-%VERSION%.zip" -C "build\packs\ocr" .
+if errorlevel 1 (echo [X] Не удалось упаковать пак OCR & exit /b 1)
+if exist "build\packs\rustyrar\PACK.json" %SystemRoot%\System32\tar.exe -a -c -f "dst\DiskWarden-Pack-RustyRAR-%VERSION%.zip" -C "build\packs\rustyrar" .
+if errorlevel 1 (echo [X] Не удалось упаковать пак RustyRAR & exit /b 1)
+
+if exist "dst\DiskWarden-Pack-OCR-%VERSION%.zip" echo Пак OCR: dst\DiskWarden-Pack-OCR-%VERSION%.zip
+if exist "dst\DiskWarden-Pack-RustyRAR-%VERSION%.zip" echo Пак RustyRAR: dst\DiskWarden-Pack-RustyRAR-%VERSION%.zip
 
 echo.
 echo === Готово: dst\ ===
@@ -175,7 +184,7 @@ dir /b dst
 echo.
 echo Версия: %VERSION%   Подпись: %SIGN%
 echo Установщик:  %SETUP%
-echo Портативная: %PORTDIR%\ (DiskWarden.exe + DiskWardenService.exe + README.txt)
+echo Портативная: %PORTDIR%\ (DiskWarden.exe + DiskWardenService.exe + WebView2Loader.dll + README.txt)
 exit /b 0
 
 :fail

@@ -51,6 +51,8 @@ export interface DiskDTO {
   smartUnavailableReason?: string | null;
   /** Виртуальный диск: гипервизор обычно не передаёт SMART */
   virtualDisk?: boolean;
+  /** Скрытый раздел (служебный/другой ОС) — не показываем */
+  hidden?: boolean;
   health: Health;
   /** Показатель, из-за которого статус «Внимание/Критично»: имя SMART-атрибута, «Температура», «Занятость». */
   healthCause?: string | null;
@@ -65,6 +67,10 @@ export interface DiskDTO {
   connected?: boolean;
   /** время последнего подключения запомненного диска (мс) */
   lastSeenAt?: number | null;
+  /** учётная запись, закреплённая за сетевым диском (netCreds), если известна */
+  credUser?: string | null;
+  /** сетевой диск без учётной записи — доступ только в режиме просмотра */
+  accessLimited?: boolean;
 }
 
 export interface SmartDTO {
@@ -127,6 +133,10 @@ export interface SettingsDTO {
   detectRemovable: boolean;
   watchNetworkChanges: boolean;
   notifyProblems: boolean;
+    /** тост при отработке правила очистки/архивации */
+    notifyRules: boolean;
+    /** отдельный тост перегрева (независимо от notifyProblems) */
+    notifyCritTemp: boolean;
   notifyFreeSpace: boolean;
   theme: "dark" | "light" | "system";
   /** масштаб текста интерфейса, px от базовых 16: от -5 до +5 */
@@ -153,6 +163,7 @@ export interface SettingsDTO {
   webPort: number;
   /** фактический порт (другой, если настроенный занят) */
   webPortActual: number;
+  webLogin: string;
   webPasswordSet: boolean;
   lanUrls: string[];
   /** веб-интерфейс включён; выключен — только приватный API для DWM (headless) */
@@ -166,13 +177,24 @@ export interface SettingsDTO {
   webWhitelist: string[];
   /** MCP-сервер для ИИ-агентов (POST /api/mcp, только localhost) */
   mcpEnabled: boolean;
+  mcpReadOnly: boolean;
   /** адрес сервера DWM (IP или host[:port]) */
   dwmServer: string;
   dwmPort: number;
   /** not_configured | connecting | connected | error: … */
   dwmStatus: string;
   /** проверять обновления автоматически (раз в час) */
+  /** фоновый автоанализ места по изменению объёма */
+  autoAnalysisEnabled: boolean;
+  /** порог изменения объёма (ГБ), запускающий автоанализ */
+  autoAnalysisMinChangeGb: number;
+  /** максимальная нагрузка фонового анализа, % */
+  autoAnalysisMaxLoadPercent: number;
+  /** ИИ-подписи папок в анализе места (модель из пака, SmolLM2) */
+  llmTagsEnabled: boolean;
   autoUpdateCheck: boolean;
+  /** папка локальных обновлений (установщики DiskWarden-Setup-*.exe) */
+  updateFolder?: string;
   /* запускать с правами админа (SMART, все диски) */
   runAsAdmin: boolean;
   /** резервные копии базы по расписанию */
@@ -186,6 +208,8 @@ export interface SettingsDTO {
   backupKeep: number;
   /** сколько дней хранить детальную историю (старше — по дню) */
   historyDays: number;
+  /** хранить дневную историю и журнал за прошлый календарный год */
+  keepPreviousYear: boolean;
   /** сжимать базу автоматически при достижении размера */
   dbCompactAuto: boolean;
   /** порог автоматического сжатия, МБ */

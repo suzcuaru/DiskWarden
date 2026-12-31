@@ -17,7 +17,7 @@ export interface AccessInfo {
 interface AccessCtx {
   info: AccessInfo | null;
   refresh: () => Promise<AccessInfo | null>;
-  login: (password: string) => Promise<boolean>;
+  login: (login: string, password: string) => Promise<boolean>;
   logout: () => Promise<void>;
 }
 
@@ -37,8 +37,8 @@ export function AccessProvider({ children }: { children: React.ReactNode }) {
   }, [refresh]);
 
   const login = useCallback(
-    async (password: string) => {
-      const r = await fetchJsonOk("/api/auth/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ password }) });
+    async (login: string, password: string) => {
+      const r = await fetchJsonOk("/api/auth/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ login, password }) });
       if (r === null) return false;
       await refresh();
       return true;

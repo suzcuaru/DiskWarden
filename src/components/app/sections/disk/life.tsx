@@ -32,7 +32,6 @@ export function DriveLifeBlock({ life, driveType, temperatureC }: { life: DriveL
       hintId="hint-drive-life"
       hint={t("Показатели надёжности носителя из его SMART: остаток ресурса, резервная ёмкость, объём записи, наработка, циклы включения и аварийные отключения.")}
       icon={<HardDrive className="h-4 w-4 text-success" />}
-      subtitle={driveTypeLabel(driveType)}
       actions={temperatureC !== null ? (
         <span className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
           <Thermometer className={cn("h-3.5 w-3.5", toneText[tempTone!])} />

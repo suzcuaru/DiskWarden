@@ -29,16 +29,15 @@ export function HistoryChart({ points, range, height = 260 }: { points: HistoryP
   const axis = byteAxis(lo, hi);
   const last = visible[visible.length - 1];
   const data = (() => {
-    const rows = visible.map((p) => ({ t: p.t, used: p.used, tempC: p.tempC ?? null }));
+    const rows = visible.map((p) => ({ t: p.t, used: p.used }));
     if (!rows.length) return rows;
-    if (rows[0].t > from) rows.unshift({ t: from, used: rows[0].used, tempC: null });
-    rows.push({ t: now, used: rows[rows.length - 1].used, tempC: rows[rows.length - 1].tempC });
+    if (rows[0].t > from) rows.unshift({ t: from, used: rows[0].used });
+    rows.push({ t: now, used: rows[rows.length - 1].used });
     return rows;
   })();
   const fmtBytes = (b: number) => (b >= GIB ? axis.fmt(b) : `${Math.round(b / 1024 ** 2).toLocaleString(numberLocale)} ${t("МБ")}`);
   const Tip = tipContent<(typeof data)[number]>((p) => stamp(p.t), (p) => [
     { color: "var(--chart-1)", label: t("Занято:"), value: fmtBytes(p.used) },
-    ...(p.tempC != null ? [{ color: "var(--warning)", label: t("Температура:"), value: `${p.tempC} °C` }] : []),
   ]);
   return (
     <div className="w-full" data-testid="history-chart" style={{ height }} ref={wrapRef}>

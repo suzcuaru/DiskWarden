@@ -12,6 +12,7 @@ import { Input } from "@/components/ui/input";
 import { CustomSelect, Segmented } from "../../custom-select";
 import { ConfirmOverlay, SettingSwitch, Spinner } from "../../ui-kit";
 import { fetchJson } from "@/lib/client-api";
+import { TruncateTooltipProvider } from "../../custom-tooltip";
 import { fmtBytes } from "@/lib/format";
 import { Section } from "./bits";
 import type { MaintenanceDTO, SettingsDTO } from "@/lib/types";
@@ -124,7 +125,7 @@ export function BackupPanel({
 
   return (
     <>
-      <Section id="settings-data-backups" title={t("Резервные копии")}>
+      <Section id="settings-data-backups" title={t("Резервные копии")} className="md:col-span-2">
         <SettingSwitch
           id="setting-backup-auto"
           label={t("Создавать копию базы автоматически")}
@@ -193,17 +194,22 @@ export function BackupPanel({
         {info && info.backups.length > 0 && (
           <div className="divide-y divide-border rounded-lg border border-border" id="backup-list">
             {info.backups.map((b) => (
-              <div key={b.name} className="flex flex-wrap items-center gap-2 px-3 py-1.5 text-xs" data-testid="backup-row">
+              <div key={b.name} className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-2.5 px-3 py-2 text-xs" data-testid="backup-row">
                 <Archive className="h-3.5 w-3.5 shrink-0 text-info" />
-                <span className="min-w-0 flex-1 truncate font-mono">{b.name}</span>
-                <span className="tabular-nums text-muted-foreground">{fmtBytes(b.size)}</span>
-                <span className="hidden text-[11px] text-muted-foreground sm:inline">{fmtAt(b.at)}</span>
-                <Button id={`btn-backup-restore-${b.name}`} variant="outline" size="sm" className="h-7 gap-1 px-2" disabled={busy !== null} onClick={() => setRestoreName(b.name)}>
-                  <RefreshCw className="h-3 w-3" />{t("Восстановить")}
-                </Button>
-                <Button id={`btn-backup-delete-${b.name}`} variant="outline" size="sm" className="h-7 gap-1 px-2 border-destructive/40 text-destructive hover:bg-destructive/10 hover:text-destructive" disabled={busy !== null} onClick={() => setDeleteName(b.name)} aria-label={t("Удалить копию")}>
-                  <Trash2 className="h-3 w-3" />
-                </Button>
+                <div className="min-w-0">
+                  <TruncateTooltipProvider>
+                    <span className="block truncate font-mono text-[11px]">{b.name}</span>
+                  </TruncateTooltipProvider>
+                  <span className="mt-0.5 block whitespace-nowrap text-[10px] tabular-nums text-muted-foreground">{fmtBytes(b.size)} · {fmtAt(b.at)}</span>
+                </div>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <Button id={`btn-backup-restore-${b.name}`} variant="outline" size="sm" className="h-7 whitespace-nowrap gap-1 px-2" disabled={busy !== null} onClick={() => setRestoreName(b.name)}>
+                    <RefreshCw className="h-3 w-3" />{t("Восстановить")}
+                  </Button>
+                  <Button id={`btn-backup-delete-${b.name}`} variant="outline" size="sm" className="h-7 gap-1 px-2 border-destructive/40 text-destructive hover:bg-destructive/10 hover:text-destructive" disabled={busy !== null} onClick={() => setDeleteName(b.name)} aria-label={t("Удалить копию")}>
+                    <Trash2 className="h-3 w-3" />
+                  </Button>
+                </div>
               </div>
             ))}
           </div>

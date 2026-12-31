@@ -258,10 +258,12 @@ pub fn new_id() -> String {
 }
 
 /// Поставить задачу для клиента (правило над сетевым путём выполняется в сессии пользователя).
+#[allow(dead_code)]
 pub fn enqueue_client_job(conn: &rusqlite::Connection, kind: &str, target_id: &str, reason: &str) {
     enqueue_client_job_payload(conn, kind, target_id, reason, "");
 }
 /// То же с произвольной нагрузкой (JSON) — например, сериализованный диск для анализа на клиенте.
+#[allow(dead_code)] // API очереди клиентских задач — используется службой через IPC-схему БД
 pub fn enqueue_client_job_payload(conn: &rusqlite::Connection, kind: &str, target_id: &str, reason: &str, payload: &str) {
     let exists: bool = conn
         .query_row(
@@ -375,6 +377,7 @@ pub fn get_settings(conn: &Connection) -> SettingsDTO {
             }
         },
         auto_update_check: bool_setting(conn, "autoUpdateCheck", true),
+        update_folder: get_setting(conn, "updateFolder").unwrap_or_default(),
         auto_analysis_enabled: bool_setting(conn, "autoAnalysisEnabled", false),
         llm_tags_enabled: bool_setting(conn, "llmTagsEnabled", true),
         auto_analysis_min_change_gb: num("autoAnalysisMinChangeGb", 5).clamp(1, 1000),
@@ -389,15 +392,28 @@ pub fn get_settings(conn: &Connection) -> SettingsDTO {
         backup_time: get_setting(conn, "backupTime").filter(|v| crate::engine::parse_hm(v).is_some()).unwrap_or_else(|| "03:00".into()),
         backup_keep: num("backupKeep", 7).clamp(1, 60),
         history_days: num("historyDays", 35).clamp(7, 365),
+        keep_previous_year: bool_setting(conn, "keepPreviousYear", true),
         db_compact_auto: bool_setting(conn, "dbCompactAuto", true),
         db_compact_mb: num("dbCompactMb", 1_000_000).clamp(10, 1_000_000),
     }
 }
 
 pub fn log_event(conn: &Connection, category: &str, severity: &str, message: &str, details: Option<&str>) {
+    // Дедупликация спама: одинаковое событие той же важности в течение минуты не пишем повторно.
+    let now = now_ms();
+    let dup: bool = conn
+        .query_row(
+            "SELECT 1 FROM EventLog WHERE category=?1 AND severity=?2 AND message=?3 AND createdAt>?4 LIMIT 1",
+            rusqlite::params![category, severity, message, now - 60_000],
+            |_| Ok(true),
+        )
+        .unwrap_or(false);
+    if dup {
+        return;
+    }
     let _ = conn.execute(
         "INSERT INTO EventLog(id,category,severity,message,details,createdAt) VALUES(?1,?2,?3,?4,?5,?6)",
-        rusqlite::params![new_id(), category, severity, message, details, now_ms()],
+        rusqlite::params![new_id(), category, severity, message, details, now],
     );
 }
 

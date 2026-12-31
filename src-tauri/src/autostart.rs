@@ -146,6 +146,7 @@ pub fn autostart_apply(_on: bool) {}
 /// Существует ли задача и ведёт ли она на текущий exe с ключом --autostart?
 /// Устаревшая задача (другой путь после обновления/переноса, старые аргументы
 /// или RunLevel) — главная причина «при входе окно открывается развёрнутым».
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
 #[cfg(windows)]
 fn task_is_current(exe: &str) -> bool {
     match schtasks(&["/Query", "/TN", AUTOSTART_TASK, "/XML"]) {

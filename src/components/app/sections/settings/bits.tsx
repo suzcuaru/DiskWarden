@@ -20,15 +20,15 @@ export function compareVer(a: string, b: string): number {
 export type UpdState =
   | { state: "checking" }
   | { state: "latest" }
-  | { state: "available"; tag: string; url: string }
+  | { state: "available"; tag: string; url: string; source?: string }
   | { state: "error"; err: string };
 /**
  * Лёгкая группа настроек: заголовок-ярлык и строки без панели-картона.
  * Панели оставлены только там, где списки/боксы действительно помогают восприятию.
  */
-export function Section({ id, title, children }: { id: string; title: string; children: ReactNode }) {
+export function Section({ id, title, children, className }: { id: string; title: string; children: ReactNode; className?: string }) {
   return (
-    <section className="rounded-2xl border border-border/70 bg-card/60 p-4 shadow-sm sm:p-5" id={id}>
+    <section className={cn("min-w-0 self-start rounded-2xl border border-border/70 bg-card/60 p-4 shadow-sm sm:p-5", className)} id={id}>
       <h2 className="mb-4 flex items-center gap-2 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
         <span aria-hidden="true" className="h-3.5 w-1 rounded-full bg-primary/80" />
         {title}

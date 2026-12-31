@@ -5,7 +5,7 @@ import { t, numberLocale } from "@/lib/i18n";
 import { useEffect, useId, useRef } from "react";
 import { cn } from "@/lib/utils";
 import { TEMP_CRIT, TEMP_WARN } from "@/lib/levels";
-import { Area, AreaChart, CartesianGrid, ComposedChart, Line, LineChart, ReferenceDot, ReferenceLine, ResponsiveContainer, Tooltip as RTooltip, XAxis, YAxis } from "recharts";
+import { Area, AreaChart, CartesianGrid, ComposedChart, Line, LineChart, ReferenceArea, ReferenceDot, ReferenceLine, ResponsiveContainer, Tooltip as RTooltip, XAxis, YAxis } from "recharts";
 import type { ActivityPoint, HistoryPoint } from "@/lib/types";
 
 export type Range = "hour" | "day" | "week" | "month";
@@ -188,7 +188,6 @@ export function byteAxis(min: number, max: number): { lo: number; hi: number; ti
 
 /** Температура носителя по записям истории; пороги нормы — пунктиром, последняя точка — маркером. */
 export function TempHistoryChart({ points, range, temps, height = 220 }: { points: HistoryPoint[]; range: Range; temps?: { t: number; v: number }[]; height?: number }) {
-  const gradId = useId().replace(/[^a-zA-Z0-9]/g, "");
   // смена периода: новая линия прорисовывается слева направо (см. useRangeDraw)
   const wrapRef = useRangeDraw(range);
   const daily = range === "week" || range === "month";
@@ -243,45 +242,94 @@ export function TempHistoryChart({ points, range, temps, height = 220 }: { point
   })();
   const vals = data.flatMap((p) => (p.c == null ? [] : [p.c]));
   if (!vals.length) return null;
-  // деления кратно 5 °C, с запасом в 3 °C от минимума и максимума — линия не лежит на кромках
-  const lo = Math.max(0, Math.floor((Math.min(...vals) - 3) / 5) * 5);
-  const hi = Math.ceil((Math.max(...vals) + 3) / 5) * 5;
+  // Шкала всегда показывает все три зоны (норма / тепло / перегрев): сверху
+  // оставляем запас под красную зону, даже если реальные температуры низкие.
+  const zoneColor = (v: number) => (v >= TEMP_CRIT ? "var(--destructive)" : v >= TEMP_WARN ? "var(--warning)" : "var(--success)");
+  let lo = Math.max(0, Math.floor((Math.min(...vals) - 3) / 5) * 5);
+  let hi = Math.max(Math.ceil((Math.max(...vals) + 3) / 5) * 5, Math.ceil((TEMP_CRIT + 10) / 5) * 5);
   const tickStep = hi - lo > 30 ? 10 : 5;
+  lo = Math.max(0, Math.floor(lo / tickStep) * tickStep);
+  hi = Math.ceil(hi / tickStep) * tickStep;
+  // не меньше четырёх делений — иначе линия лежит на верхней или нижней кромке
+  while ((hi - lo) / tickStep < 4) hi += tickStep;
   const ticks: number[] = [];
   for (let v = lo; v <= hi; v += tickStep) ticks.push(v);
-  const Tip = tipContent<TempPt>((p) => (p.avg ? new Date(p.t).toLocaleDateString(numberLocale, { day: "2-digit", month: "2-digit" }) : stamp(p.t)), (p) =>
+
+  // Раскраска линии по зонам: разбиваем отрезки в точках пересечения порогов
+  // 45 и 56 °C (линейная интерполяция) и ведём три отдельные серии — каждая
+  // рисует только свои участки; на границе зон точки общие, линия не рвётся.
+  // Так цвет меняется ровно на отрезке пересечения, а не у всей линии разом.
+  type ZoneKey = "g" | "y" | "r";
+  type RawPt = { t: number; c: number; avg?: boolean };
+  type ZonePt = RawPt & { g: number | null; y: number | null; r: number | null; cut?: boolean };
+  const basePts: RawPt[] = [];
+  for (const p of data) if (p.c != null) basePts.push({ t: p.t, c: p.c, avg: p.avg });
+  const expanded: (RawPt & { cut?: boolean })[] = [];
+  for (let i = 0; i < basePts.length; i++) {
+    const a = basePts[i];
+    if (i === 0) expanded.push(a);
+    const b = basePts[i + 1];
+    if (!b) break;
+    if (a.c !== b.c) {
+      const cuts = [TEMP_WARN, TEMP_CRIT]
+        .filter((th) => (a.c < th && b.c > th) || (a.c > th && b.c < th))
+        .map((th) => ({ th, k: (th - a.c) / (b.c - a.c) }))
+        .sort((x, y) => x.k - y.k);
+      for (const { th, k } of cuts) expanded.push({ t: a.t + k * (b.t - a.t), c: th, avg: a.avg, cut: true });
+    }
+    expanded.push(b);
+  }
+  const series: ZonePt[] = expanded.map((p) => ({ ...p, g: null, y: null, r: null }));
+  for (let i = 0; i + 1 < series.length; i++) {
+    const a = series[i];
+    const b = series[i + 1];
+    const mid = (a.c + b.c) / 2;
+    const key: ZoneKey = mid >= TEMP_CRIT ? "r" : mid >= TEMP_WARN ? "y" : "g";
+    a[key] = a.c;
+    b[key] = b.c;
+  }
+  if (series.length === 1) {
+    const k: ZoneKey = series[0].c >= TEMP_CRIT ? "r" : series[0].c >= TEMP_WARN ? "y" : "g";
+    series[0][k] = series[0].c;
+  }
+
+  const Tip = tipContent<ZonePt>((p) => (p.avg ? new Date(p.t).toLocaleDateString(numberLocale, { day: "2-digit", month: "2-digit" }) : stamp(p.t)), (p) =>
     p.c == null
       ? []
       : [
           {
-            color: "var(--warning)",
+            color: zoneColor(p.c),
             label: p.avg ? t("Средняя за день") : t("Температура:"),
             value: `${p.c.toLocaleString(numberLocale, { maximumFractionDigits: 1 })} °C`,
           },
         ],
   );
-  const last = data[data.length - 1];
+  const last = series[series.length - 1];
   return (
     <div className="w-full" data-testid="temp-history-chart" style={{ height }} ref={wrapRef}>
       <ResponsiveContainer width="100%" height="100%" debounce={200}>
         {/* без key={range}: график не перемонтируется; recharts-анимация выключена,
             переход периода — собственная прорисовка линии (useRangeDraw) */}
-        <AreaChart data={data} margin={{ top: 10, right: 14, bottom: 0, left: 4 }}>
-          <defs>
-            <linearGradient id={`temp-${gradId}`} x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stopColor="var(--warning)" stopOpacity={0.38} />
-              <stop offset="100%" stopColor="var(--warning)" stopOpacity={0.02} />
-            </linearGradient>
-          </defs>
+        <AreaChart data={series} margin={{ top: 10, right: 14, bottom: 0, left: 4 }}>
           <Grid />
           <XAxis dataKey="t" type="number" scale="time" domain={[from, now]} allowDataOverflow hide />
           <YAxis domain={[lo, hi]} ticks={ticks} tickFormatter={(c: number) => `${c}°`} tick={AXIS_TICK} className={AXIS_CLASS} tickLine={false} axisLine={false} width={40} />
+          {/* цветные зоны: зелёная — норма (<45°), жёлтая — тёплый диапазон (45-56°), красная — перегрев (≥56°) */}
+          <ReferenceArea y1={lo} y2={Math.min(TEMP_WARN, hi)} fill="var(--success)" fillOpacity={0.07} stroke="none" ifOverflow="visible" />
+          {TEMP_WARN <= hi && <ReferenceArea y1={TEMP_WARN} y2={Math.min(TEMP_CRIT, hi)} fill="var(--warning)" fillOpacity={0.09} stroke="none" ifOverflow="visible" />}
+          {TEMP_CRIT <= hi && <ReferenceArea y1={TEMP_CRIT} y2={hi} fill="var(--destructive)" fillOpacity={0.09} stroke="none" ifOverflow="visible" />}
           {/* пороги нормы: 45 °C — верх нормы, 56 °C — перегрев; показываем те, что попадают в шкалу */}
           {TEMP_WARN <= hi && <ReferenceLine y={TEMP_WARN} stroke="var(--warning)" strokeDasharray="4 4" strokeOpacity={0.45} />}
           {TEMP_CRIT <= hi && <ReferenceLine y={TEMP_CRIT} stroke="var(--destructive)" strokeDasharray="4 4" strokeOpacity={0.55} />}
           <RTooltip cursor={{ stroke: "var(--warning)", strokeOpacity: 0.35, strokeDasharray: "3 3" }} content={<Tip />} />
-          <Area type="monotone" dataKey="c" stroke="var(--warning)" strokeWidth={2.25} strokeLinecap="round" strokeLinejoin="round" fill={`url(#temp-${gradId})`} dot={daily ? { r: 2.5, fill: "var(--warning)", stroke: "var(--background)", strokeWidth: 1.5 } : false} connectNulls isAnimationActive={false} activeDot={{ r: 4, fill: "var(--warning)", stroke: "var(--background)", strokeWidth: 2 }} />
-          {last?.c != null && <ReferenceDot x={last.t} y={last.c} r={3.5} fill="var(--warning)" stroke="var(--background)" strokeWidth={2} />}
+          {/* мягкая заливка под линией — каждый участок в цвет своей зоны */}
+          <Area type="linear" dataKey="g" stroke="var(--success)" strokeWidth={2.25} strokeLinecap="round" strokeLinejoin="round" fill="var(--success)" fillOpacity={0.14} dot={false} connectNulls={false} isAnimationActive={false} activeDot={{ r: 4, fill: "var(--success)", stroke: "var(--background)", strokeWidth: 2 }} />
+          <Area type="linear" dataKey="y" stroke="var(--warning)" strokeWidth={2.25} strokeLinecap="round" strokeLinejoin="round" fill="var(--warning)" fillOpacity={0.14} dot={false} connectNulls={false} isAnimationActive={false} activeDot={{ r: 4, fill: "var(--warning)", stroke: "var(--background)", strokeWidth: 2 }} />
+          <Area type="linear" dataKey="r" stroke="var(--destructive)" strokeWidth={2.25} strokeLinecap="round" strokeLinejoin="round" fill="var(--destructive)" fillOpacity={0.14} dot={false} connectNulls={false} isAnimationActive={false} activeDot={{ r: 4, fill: "var(--destructive)", stroke: "var(--background)", strokeWidth: 2 }} />
+          {daily && series.filter((p) => p.avg && !p.cut).map((p) => (
+            <ReferenceDot key={`dot-${p.t}`} x={p.t} y={p.c} r={2.5} fill={zoneColor(p.c)} stroke="var(--background)" strokeWidth={1.5} />
+          ))}
+          {last?.c != null && <ReferenceDot x={last.t} y={last.c} r={3.5} fill={zoneColor(last.c)} stroke="var(--background)" strokeWidth={2} />}
         </AreaChart>
       </ResponsiveContainer>
     </div>

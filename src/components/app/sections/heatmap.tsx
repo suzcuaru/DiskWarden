@@ -3,7 +3,7 @@
 // Компактные карты-хитмапы: месячный календарь (журнал) и сетка на весь год (диск).
 // Без тяжёлых графиков и без новых запросов к API; подсказка — кастомная, стабильная.
 
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { cn } from "@/lib/utils";
 import { t } from "@/lib/i18n";
@@ -143,9 +143,9 @@ export interface MonthCell {
 /** Календарь на месяц: 7 колонок (Пн…Вс), строки — недели. Ячейки тянутся на всю ширину
     карточки, чтобы месяц читался сразу и не сжимался в полосу 100 px.
     cells — построчно по неделям (i = week * 7 + weekday). */
-export function MonthHeatmapGrid({ cells, weeks, monthLabels, id }: { cells: (MonthCell | null)[]; weeks: number; monthLabels: (string | null)[]; id: string }) {
+function MonthHeatmapGridBase({ cells, weeks, monthLabels, id }: { cells: (MonthCell | null)[]; weeks: number; monthLabels?: (string | null)[]; id: string }) {
   const wd = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"].map((w) => t(w));
-  const months = Array.from(new Set(monthLabels.filter((m): m is string => Boolean(m))));
+  const months = Array.from(new Set((monthLabels ?? []).filter((m): m is string => Boolean(m))));
   const { onOver, clear, tipNode } = useHeatTip();
   const total = weeks * 7;
   return (
@@ -163,7 +163,7 @@ export function MonthHeatmapGrid({ cells, weeks, monthLabels, id }: { cells: (Mo
       <div className="grid grid-cols-7 gap-1.5">
         {Array.from({ length: total }, (_, i) => {
           const cell = cells[i] ?? null;
-          if (!cell) return <span key={`e-${i}`} className="min-h-8 rounded-md sm:min-h-9" aria-hidden="true" />;
+          if (!cell) return <span key={`e-${i}`} className="min-h-16 rounded-md sm:min-h-20" aria-hidden="true" />;
           const empty = cell.tone === "empty";
           const muted = cell.tone === "muted";
           const fill = !empty && !muted;
@@ -173,7 +173,7 @@ export function MonthHeatmapGrid({ cells, weeks, monthLabels, id }: { cells: (Mo
               aria-label={cell.label}
               data-tip={empty ? "" : cell.label}
               className={cn(
-                "relative flex min-h-8 cursor-default select-none flex-col justify-between overflow-hidden rounded-md border px-1.5 py-1 transition-shadow hover:ring-1 hover:ring-foreground/30 sm:min-h-9",
+                "relative flex min-h-16 cursor-default select-none flex-col justify-between overflow-hidden rounded-md border px-1.5 py-1 transition-shadow hover:ring-1 hover:ring-foreground/30 sm:min-h-20",
                 CELL_BORDER[cell.tone as keyof typeof CELL_BORDER],
               )}
             >
@@ -209,7 +209,7 @@ export function MonthHeatmapGrid({ cells, weeks, monthLabels, id }: { cells: (Mo
     Ячейки квадратные и тянутся на всю ширину панели (auto-cols-fr + aspect-square),
     при узком контейнере сетка сама делится на два полугодия (bands не задан),
     bands={1|2} — принудительно. */
-export function YearHeatmapGrid({ cells, weeks, monthLabels, monthTips, id, bands }: { cells: (MonthCell | null)[]; weeks: number; monthLabels: (string | null)[]; monthTips?: (string | null)[]; id: string; bands?: 1 | 2 }) {
+function YearHeatmapGridBase({ cells, weeks, monthLabels, monthTips, id, bands, onCellClick, activeDay }: { cells: (MonthCell | null)[]; weeks: number; monthLabels: (string | null)[]; monthTips?: (string | null)[]; id: string; bands?: 1 | 2; onCellClick?: (day: string) => void; activeDay?: string | null }) {
   const { onOver, clear, tipNode } = useHeatTip();
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const [narrow, setNarrow] = useState(false);
@@ -261,10 +261,13 @@ export function YearHeatmapGrid({ cells, weeks, monthLabels, monthTips, id, band
                     key={`y-c-${band}-${i}`}
                     aria-label={cell.label}
                     data-tip={empty ? "" : cell.label}
+                    onClick={filled && onCellClick ? () => onCellClick(cell.day) : undefined}
                     className={cn(
                       "block aspect-square cursor-default rounded-[3px] border transition-shadow hover:ring-1 hover:ring-foreground/30",
                       empty ? CELL_BORDER.empty : CELL_BORDER[cell.tone as Exclude<typeof cell.tone, "empty">],
                       muted && "opacity-50",
+                      filled && onCellClick && "cursor-pointer",
+                      activeDay && cell.day === activeDay && "ring-2 ring-foreground/60 brightness-125",
                     )}
                   >
                     {filled && (
@@ -284,3 +287,7 @@ export function YearHeatmapGrid({ cells, weeks, monthLabels, monthTips, id, band
     </div>
   );
 }
+
+// memo: тяжёлый рендер (365 ячеек с тултипами) не повторяется без изменения props
+export const MonthHeatmapGrid = memo(MonthHeatmapGridBase);
+export const YearHeatmapGrid = memo(YearHeatmapGridBase);

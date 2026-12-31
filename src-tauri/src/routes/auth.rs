@@ -28,6 +28,7 @@ pub(crate) fn is_authenticated(st: &SharedState, headers: &HeaderMap) -> bool {
 }
 
 /// Что доступно из сети без пароля: только чтение.
+#[allow(dead_code)] // резерв: режим «только просмотр» из сети
 pub(crate) fn is_public_read(method: &axum::http::Method, path: &str) -> bool {
     if method != axum::http::Method::GET {
         return false;
@@ -101,6 +102,7 @@ pub(crate) async fn api_auth_login(
     if stored_hash.is_empty() {
         return err("Пароль не задан — задайте логин и пароль в настройках", StatusCode::FORBIDDEN);
     }
+#[allow(deprecated)]
     let login_ok = ring::constant_time::verify_slices_are_equal(login.as_bytes(), stored_login.as_bytes()).is_ok();
     let pass_ok = crate::webaccess::verify_password(&stored_hash, password);
     if !(login_ok && pass_ok) {

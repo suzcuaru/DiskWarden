@@ -48,9 +48,10 @@ fn model_path() -> Option<std::path::PathBuf> {
     p.is_file().then_some(p)
 }
 
-/// Включено пользователем и модель на месте.
+/// Модель на месте и компонент пака не выключен: «ИИ-подписи» включаются
+/// автоматически при установке модели из пака, отдельного тумблера нет.
 pub fn enabled(conn: &rusqlite::Connection) -> bool {
-    crate::db::get_settings(conn).llm_tags_enabled && available()
+    available() && !crate::ops::ocr_pack::component_disabled(conn, "llm")
 }
 
 fn lang_of(conn: &rusqlite::Connection) -> String {
@@ -240,7 +241,7 @@ pub fn classify_dir_names(conn: &rusqlite::Connection, names: &[(String, i64)]) 
             .cloned()
             .collect()
     };
-    for (p, s) in names {
+for (p, _s) in names {
         if let Some(hit) = CACHE.lock().unwrap_or_else(|p| p.into_inner()).get(&p.to_lowercase()) {
             out.insert(p.to_lowercase(), hit.clone());
         }

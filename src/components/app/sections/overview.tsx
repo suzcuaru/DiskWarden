@@ -44,6 +44,12 @@ const iconTone = (alert: ReturnType<typeof diskAlertLevel>) =>
 /** Все поддерживаемые типы устройств: локальный, внешний USB, флешка, сетевой, виртуальный, MTP. */
 export type DiskClass = "local" | "usb" | "flash" | "network" | "virtual" | "mtp";
 
+/// Имя сервера (или IP) из UNC-пути \\server\share — показываем у сетевых дисков.
+function netServer(target?: string | null): string {
+  const m = (target ?? "").match(/^\\\\([^\\\\]+)/);
+  return m ? m[1] : "";
+}
+
 /** Классификация диска по данным DTO (внешний USB от флешки отличает наличие SMART). */
 export function diskClass(d: DiskDTO): DiskClass {
   if (d.virtualDisk) return "virtual";
@@ -280,6 +286,14 @@ function CardView({ disk, onOpen }: { disk: DiskDTO; onOpen: () => void }) {
                 : disk.virtualDisk ? t("Виртуальный") : t("Локальный")}
           </Badge>
           {disk.connected === false && <Badge variant="neutral">{t("Отключён")}</Badge>}
+          {disk.kind === "network" && disk.accessLimited && (
+            <CustomTooltip content={<span className="block max-w-72 text-[11px]">{t("Нет учётной записи — добавьте её в Настройки → Сеть и доступ → Доступ к сетевым дискам.")}</span>}>
+              <Badge variant="warning">{t("Просмотр")}</Badge>
+            </CustomTooltip>
+          )}
+          {disk.kind === "network" && netServer(disk.target) && (
+            <span className="shrink-0 whitespace-nowrap font-mono">{netServer(disk.target)}</span>
+          )}
           <span className="shrink-0 whitespace-nowrap">{driveTypeLabel(disk.driveType)}</span>
           {/* модель приоритетнее: серийный номер — вторая строка тултипа и разряд модели в 11px */}
           <CopyableText text={disk.model || ""} className="min-w-0 truncate font-mono">
@@ -379,12 +393,22 @@ function DiskTable({ disks, onOpenDisk }: { disks: DiskDTO[]; onOpenDisk: (diskI
                     <span className="min-w-0 truncate font-medium">
                       {d.name}
                     </span>
+                    {d.kind === "network" && netServer(d.target) && (
+                      <span className="shrink-0 truncate font-mono text-[10px] text-muted-foreground">
+                        {netServer(d.target)}
+                      </span>
+                    )}
                     {d.isSystem && (
                       <span className="inline-flex shrink-0 items-center text-muted-foreground">
                         <OsIcon os={detectOs()} className="h-4 w-4" />
                       </span>
                     )}
                     {d.connected === false && <Badge variant="neutral">{t("Отключён")}</Badge>}
+                    {d.kind === "network" && d.accessLimited && (
+                      <CustomTooltip content={<span className="block max-w-72 text-[11px]">{t("Нет учётной записи — добавьте её в Настройки → Сеть и доступ → Доступ к сетевым дискам.")}</span>}>
+                        <Badge variant="warning">{t("Просмотр")}</Badge>
+                      </CustomTooltip>
+                    )}
                   </span>
                   {d.connected === false && (
                     <span className="mt-0.5 block truncate text-[10px] text-muted-foreground tabular-nums">

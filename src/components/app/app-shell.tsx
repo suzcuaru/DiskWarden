@@ -1,11 +1,11 @@
 "use client";
 
-import { useAccess, useReadOnly } from "@/components/app/access";
 import { t, numberLocale , lazy } from "@/lib/i18n";
 import { CustomTooltip } from "./custom-tooltip";
 
 import { Fragment, useCallback, useEffect, useRef, useState } from "react";
-import { Activity, Archive, Brush, Database, DatabaseZap, HardDrive, LayoutDashboard, MonitorSmartphone, ScrollText, Settings, Minus, Square, X, Lock } from "lucide-react";
+import { Activity, Archive, Brush, Database, DatabaseZap, HardDrive, LayoutDashboard, MonitorSmartphone, ScrollText, Settings, Sparkles, Minus, Square, X } from "lucide-react";
+import { useTheme } from "next-themes";
 import { toast } from "@/hooks/use-toast";
 import { Button } from "@/components/ui/button";
 import { cn, isWebMode } from "@/lib/utils";
@@ -14,6 +14,7 @@ import { setUsageThresholds } from "@/lib/levels";
 import { fetchJson } from "@/lib/client-api";
 import { TrayMenu } from "./tray-menu";
 import { UpdatePill } from "./update-pill";
+import { DeleteQueueIndicator } from "./delete-queue-indicator";
 import { BarSep, ErrorState, Spinner } from "./ui-kit";
 import { NativeTips, NoContextMenu } from "../native-tip";
 import { type SectionId, OverviewSection, DiskSection, CleanupSection, RulesSection, ArchiveSection, IndexSection, LogsSection, SettingsSection } from "./sections";
@@ -70,15 +71,19 @@ export function AppShell() {
   const [rulesReload, setRulesReload] = useState(0);
   void setRulesReload;
   const [selectedDiskId, setSelectedDiskId] = useState<string | null>(null);
+  // nonce-сигналы быстрых действий: открыть модалку создания правила на вкладке
+  const [rulesIntent, setRulesIntent] = useState(0);
+  const [archiveIntent, setArchiveIntent] = useState(0);
+  const { resolvedTheme, setTheme } = useTheme();
   const [cleaning, setCleaning] = useState(false);
   // внешняя навигация внутрь настроек (dw:navigate {section:"settings", view}) —
   // nonce гарантирует срабатывание даже при повторном запросе того же раздела
-  const [settingsIntent, setSettingsIntent] = useState<{ view: "general" | "network" | "monitoring" | "data" | "service" | "pack" | "about"; nonce: number } | null>(null);
+  const [settingsIntent, setSettingsIntent] = useState<{ view: "general" | "network" | "monitoring" | "data" | "pack" | "about"; nonce: number } | null>(null);
   useEffect(() => {
     const onNav = (e: Event) => {
       const d = (e as CustomEvent).detail as { section?: string; view?: string } | undefined;
       if (d?.section === "settings" && d.view) {
-        setSettingsIntent({ view: d.view as "general" | "network" | "monitoring" | "data" | "service" | "pack" | "about", nonce: Date.now() });
+        setSettingsIntent({ view: d.view as "general" | "network" | "monitoring" | "data" | "pack" | "about", nonce: Date.now() });
         setSection("settings");
       }
     };
@@ -93,34 +98,7 @@ export function AppShell() {
   useEffect(() => {
     mainRef.current?.scrollTo({ top: 0, behavior: "instant" as ScrollBehavior });
   }, [section]);
-  // боковая панель: развёрнутая/свёрнутая (запоминается; на узких окнах всегда иконки)
-  const [navWide, setNavWide] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem("dw-nav-wide") !== "0";
-    } catch {
-      return true;
-    }
-  });
-  const toggleNav = () => {
-    setNavWide((v) => {
-      try {
-        localStorage.setItem("dw-nav-wide", v ? "0" : "1");
-      } catch {
-        /* приватный режим */
-      }
-      return !v;
-    });
-  };
-  // свёрнутый вид панели: выключатель пользователя ИЛИ узкое окно (< lg)
-  const [isLg, setIsLg] = useState(true);
-  useEffect(() => {
-    const mq = window.matchMedia("(min-width: 1024px)");
-    const upd = () => setIsLg(mq.matches);
-    upd();
-    mq.addEventListener("change", upd);
-    return () => mq.removeEventListener("change", upd);
-  }, []);
-  const rail = !navWide || !isLg;
+  // боковая панель всегда узкая (только иконки): развёрнутый режим убран
 
   // двухфазная смена вкладки: короткий dw-exit на старом контенте, затем смена
   // (shown) и dw-enter на новом; направление — по порядку пунктов навигации.
@@ -154,34 +132,23 @@ export function AppShell() {
   // журнал и настройки живут в нижней группе панели
   const navButton = (item: (typeof NAV)[number]) => {
     const active = section === item.id;
-    const btn = (
-      <button
-        type="button"
-        id={`nav-${item.id}`}
-        onClick={() => navigate(item.id)}
-        aria-current={active ? "page" : undefined}
-        className={cn(
-          "group relative flex items-center rounded-lg text-sm font-medium transition-all duration-150 hover:scale-[1.04] active:scale-95",
-          // свёрнуто — квадрат 44×44 (крупная иконка); развёрнуто — строка с подписью
-          rail ? "h-11 w-11 justify-center" : "w-full gap-3 px-3 py-2.5",
-          // по просьбе пользователя: без фона и обводки — виден только текст,
-          // активный пункт отличается цветом (зелёная иконка и подпись)
-          active ? "text-success" : "text-muted-foreground hover:text-foreground",
-        )}
-      >
-        {item.icon}
-        {!rail && (
-          // без items-start: span-ы растягиваются на ширину колонки, и truncate
-          // обрезает описание ровно по границе кнопки; text-left — явное выравнивание
-          // подписей влево (наверху по цепочке наследуется center, из-за него текст стоял по центру)
-          <span className="dw-enter flex min-w-0 flex-1 flex-col text-left">
-            <span className="truncate leading-tight">{item.label}</span>
-          </span>
-        )}
-      </button>
+    return (
+        <button
+          key={item.id}
+          type="button"
+          id={`nav-${item.id}`}
+          onClick={() => navigate(item.id)}
+          aria-current={active ? "page" : undefined}
+          aria-label={item.label}
+          className={cn(
+            "group relative flex h-11 w-11 items-center justify-center rounded-lg text-sm font-medium transition-all duration-150 hover:scale-[1.04] active:scale-95 [&>svg]:block",
+            // без фона и обводки — активный пункт отличается цветом (зелёная иконка)
+            active ? "text-success" : "text-muted-foreground hover:text-foreground",
+          )}
+        >
+          {item.icon}
+        </button>
     );
-    // подсказки при наведении убраны по просьбе пользователя — подписи видны в панели
-    return <Fragment key={item.id}>{btn}</Fragment>;
   };
 
   const refresh = useCallback(async () => {
@@ -205,6 +172,18 @@ export function AppShell() {
       setServiceIssue(data && typeof err?.error === "string" ? err.error : t("Движок DiskWarden не отвечает"));
     }
   }, []);
+
+  // быстрая смена темы (тёмная ↔ светлая) + сохранение в настройках
+  const toggleTheme = useCallback(async () => {
+    const next = resolvedTheme === "dark" ? "light" : "dark";
+    setTheme(next);
+    await fetchJson("/api/settings", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ theme: next }),
+    });
+    await refresh();
+  }, [resolvedTheme, setTheme, refresh]);
 
   // период опроса — из настроек (pollStateSec): занятость/место обновляются с выбранной частотой
   const pollStateMs = (state?.settings?.pollStateSec ?? 15) * 1000;
@@ -291,49 +270,14 @@ export function AppShell() {
     };
   }, [state]);
 
-  // режим просмотра (сеть без пароля)
-  const { login } = useAccess();
-  const readonly = useReadOnly();
-  const [pw, setPw] = useState("");
-  const [loginErr, setLoginErr] = useState(false);
-  const doLogin = async () => {
-    const ok = await login(pw);
-    setLoginErr(!ok);
-    if (ok) setPw("");
-  };
-
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-background" id="app-root">
-      {readonly && (
-        <div id="readonly-banner" className="flex flex-wrap items-center gap-2 border-b border-warning/30 bg-warning/10 px-4 py-2 text-xs text-warning">
-          <Lock className="h-3.5 w-3.5" />
-          <span>{t("Только просмотр — введите пароль для полного доступа")}</span>
-          <input
-            type="password"
-            value={pw}
-            onChange={(e) => {
-              setPw(e.target.value);
-              setLoginErr(false);
-            }}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") void doLogin();
-            }}
-            placeholder={t("Пароль")}
-            aria-label={t("Пароль")}
-            className="h-7 w-40 rounded-md border border-input bg-background px-2 text-xs text-foreground outline-none"
-          />
-          <button type="button" onClick={() => void doLogin()} className="rounded-md bg-primary px-2.5 py-1 text-xs font-medium text-primary-foreground">
-            {t("Войти")}
-          </button>
-          {loginErr && <span className="text-red-600 dark:text-red-400">{t("Неверный пароль")}</span>}
-        </div>
-      )}
       {/* шапка = строка заголовка окна: рамки у окна нет, здесь перетаскивание,
           логотип-меню, хлебные крошки, статус движка и кнопки окна */}
       {/* без фона и окантовок — панель только держит элементы управления окном */}
       <header className="z-40 shrink-0" id="app-header">
         <div
-          className="flex min-h-14 w-full select-none items-center gap-2 pl-2 pr-3 sm:gap-3 sm:pr-4"
+          className="flex min-h-12 w-full select-none items-center gap-2 pl-2 pr-3 sm:gap-3 sm:pr-4"
           onMouseDown={(e) => {
             // тянем из любого свободного места шапки, кроме кнопок/полей/подсказок
             const el = e.target as HTMLElement;
@@ -349,7 +293,7 @@ export function AppShell() {
           {/* название приложения в шапке; свободное поле рядом — за него тянется окно */}
           <div
             id="bar-title"
-            className="flex min-h-14 min-w-0 flex-1 items-center gap-3 px-2 py-1"
+            className="flex min-h-12 min-w-0 flex-1 items-center gap-3 px-2 py-1"
             onMouseDown={(e) => {
               if (e.button === 0) postWindow("drag");
             }}
@@ -358,7 +302,7 @@ export function AppShell() {
             <span id="app-logo" className="truncate text-lg font-bold tracking-tight">DiskWarden</span>
             {/* веб-версия: справа от названия — имя ПК */}
             {isWebMode() && (
-              <span id="app-pc-name" className="flex shrink-0 items-center gap-1.5 rounded-md border border-border/70 bg-muted/40 px-2 py-0.5 font-mono text-[11px] text-muted-foreground">
+              <span id="app-pc-name" className="flex shrink-0 items-center gap-1.5 font-mono text-xs text-muted-foreground">
                 <MonitorSmartphone className="h-3 w-3 shrink-0" aria-hidden="true" />
                 {state?.hostName || "—"}
               </span>
@@ -390,34 +334,39 @@ export function AppShell() {
             отцентрованных по одной с ней вертикали; окантовки справа нет — вкладки
             не отделяются от панели. Подсказки — только в свёрнутом виде, кастомные. */}
         <aside
-          className={cn(
-            "app-scroll flex shrink-0 flex-col overflow-y-auto overflow-x-hidden bg-transparent py-3 transition-[width] duration-300 ease-[cubic-bezier(0.22,0.61,0.36,1)]",
-            rail ? "w-16" : "w-44",
-          )}
+          className="app-scroll app-sidebar-scroll flex w-16 shrink-0 flex-col items-center overflow-y-auto overflow-x-hidden bg-transparent py-2"
           id="app-sidebar"
           aria-label={t("Основная навигация")}
-          data-collapsed={rail}
+          data-collapsed="true"
         >
-          <nav className={cn("flex flex-col gap-1 px-2", rail && "items-center")}>
-            {NAV.filter((i) => !NAV_BOTTOM_IDS.has(i.id) && !(readonly && i.id === "settings")).map(navButton)}
+          <nav className="flex flex-col items-center gap-1">
+            {NAV.filter((i) => !NAV_BOTTOM_IDS.has(i.id)).map(navButton)}
           </nav>
           {/* «Ещё» (меню быстрых действий) и журнал с настройками — прижаты к низу панели */}
-          <nav className={cn("mt-auto flex flex-col gap-1 px-2 pt-3", rail && "items-center")}>
+          <nav className="mt-auto flex flex-col items-center gap-1 pt-3">
             {state && (
               <TrayMenu
-                compact={rail}
                 settings={state.settings}
                 onQuickClean={quickClean}
                 onTogglePause={togglePause}
+                onToggleTheme={toggleTheme}
+                themeIsDark={resolvedTheme === "dark"}
+                onCreateCleanupRule={() => {
+                  setRulesIntent((n) => n + 1);
+                  navigate("rules");
+                }}
+                onCreateArchiveRule={() => {
+                  setArchiveIntent((n) => n + 1);
+                  navigate("archive");
+                }}
                 cleaning={cleaning}
                 onCollapse={() => postWindow("close")}
-                navWide={navWide}
-                // на узком окне панель всегда свёрнута — кнопка ничего не изменит, не показываем её
-                onToggleNav={isLg ? toggleNav : undefined}
               />
             )}
-            {NAV.filter((i) => NAV_BOTTOM_IDS.has(i.id) && !(readonly && i.id === "settings")).map(navButton)}
+            {NAV.filter((i) => NAV_BOTTOM_IDS.has(i.id)).map(navButton)}
           </nav>
+          {/* очередь удаления: живёт на сервере — модалка «Анализ места» может быть закрыта */}
+          <DeleteQueueIndicator />
         </aside>
 
         {/* контент + статус-бар — колонка справа от сайдбара */}
@@ -426,8 +375,8 @@ export function AppShell() {
           ref={mainRef}
           className={cn(
             "app-scroll min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden py-4 pr-3 sm:pr-4",
-            // в свёрнутой панели зазор до контента компактнее: иконка 40px + отступ 8px
-            rail ? "pl-1.5" : "pl-3 sm:pl-4",
+            // зазор от боковой панели до контента компактный, чтобы не было пустой полосы
+            "pl-2 sm:pl-3",
           )}
           id="app-main"
         >
@@ -488,12 +437,11 @@ export function AppShell() {
                 />
               )}
               {shown === "cleanup" && <CleanupSection state={state} refresh={refresh} selectedDiskId={selectedDiskId} />}
-              {shown === "rules" && <RulesSection state={state} refresh={refresh} />}
-              {shown === "archive" && <ArchiveSection state={state} refresh={refresh} />}
+              {shown === "rules" && <RulesSection state={state} refresh={refresh} createNonce={rulesIntent} />}
+              {shown === "archive" && <ArchiveSection state={state} refresh={refresh} createNonce={archiveIntent} />}
               {shown === "index" && <IndexSection refresh={refresh} />}
               {shown === "logs" && <LogsSection state={state} refresh={refresh} />}
-              {/* в режиме просмотра настройки недоступны вовсе */}
-              {shown === "settings" && (readonly ? <OverviewSection state={state} onOpenDisk={openDisk} /> : <SettingsSection state={state} refresh={refresh} settingsIntent={settingsIntent} />)}
+              {shown === "settings" && <SettingsSection state={state} refresh={refresh} settingsIntent={settingsIntent} />}
             </div>
             </>
           )}

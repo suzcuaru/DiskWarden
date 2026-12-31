@@ -173,9 +173,9 @@ interface SegmentedProps<T extends string> {
 /** Кастомный сегментированный переключатель (периоды, табы) */
 export function Segmented<T extends string>({ id, value, options, onChange, className, ariaLabel }: SegmentedProps<T>) {
   return (
-    // по просьбе пользователя: без фона и обводки — виден только текст кнопок,
-    // активная отличается цветом/жирностью; p-1 сохраняет прежний размер, чтобы ничего не съехало
-    <div id={id} data-testid={id} role="tablist" aria-label={ariaLabel} className={cn("inline-flex items-center gap-0.5 rounded-lg p-1", className)}>
+    // Единый вид переключателей как в архивации: обведённая рамка, активный —
+    // на подложке secondary. Используется на всех вкладках с режимами/периодами.
+    <div id={id} data-testid={id} role="tablist" aria-label={ariaLabel} className={cn("inline-flex max-w-full shrink-0 items-center gap-0.5 overflow-x-auto whitespace-nowrap rounded-lg border border-border p-0.5", className)}>
       {options.map((o) => (
         <button
           key={o.value}
@@ -185,8 +185,10 @@ export function Segmented<T extends string>({ id, value, options, onChange, clas
           id={id ? `${id}-opt-${o.value}` : undefined}
           onClick={() => onChange(o.value)}
           className={cn(
-            "flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs transition-all duration-150",
-            o.value === value ? "font-semibold text-foreground" : "font-medium text-muted-foreground hover:text-foreground"
+            "flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1.5 text-xs transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+            o.value === value
+              ? "bg-secondary font-medium text-secondary-foreground shadow-xs"
+              : "font-medium text-muted-foreground hover:bg-accent hover:text-accent-foreground"
           )}
         >
           {o.icon}

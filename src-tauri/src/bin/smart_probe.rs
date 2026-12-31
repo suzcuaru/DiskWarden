@@ -198,6 +198,7 @@ mod imp {
     }
 
     /// IOCTL_ATA_PASS_THROUGH — SMART READ DATA (0xB0 / features 0xD0).
+    #[allow(dead_code)]
     unsafe fn ata_pass(h: HANDLE, cmd: u8, feat: u8, lba_mid: u8, lba_hi: u8, dev: u8) {
         let mut buf = [0u8; 48 + 512];
         buf[0] = 48; // Length

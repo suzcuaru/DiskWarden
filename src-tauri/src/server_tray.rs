@@ -15,8 +15,8 @@ use windows::Win32::UI::Shell::{
     NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyMenu, DispatchMessageW, GetCursorPos, GetMessageW, HWND_MESSAGE, IMAGE_FLAGS,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    DestroyMenu, DispatchMessageW, GetCursorPos, GetMessageW, HWND_MESSAGE,
     KillTimer, MF_GRAYED, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
     SetForegroundWindow, SetTimer, TrackPopupMenu, TranslateMessage, TPM_BOTTOMALIGN,
     TPM_LEFTALIGN, WNDCLASSW, WM_COMMAND, WM_DESTROY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
@@ -159,7 +159,7 @@ unsafe fn tray_loop() {
             },
             WM_TIMER if msg.wParam.0 as usize == TIMER_ID => refresh_tip(hwnd),
             WM_DESTROY => {
-                KillTimer(hwnd, TIMER_ID);
+                let _ = KillTimer(hwnd, TIMER_ID);
                 if let Ok(mut g) = NID.lock() {
                     if let Some(n) = g.0.as_ref() {
                         let _ = Shell_NotifyIconW(NIM_DELETE, n);

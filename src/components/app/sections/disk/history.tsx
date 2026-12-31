@@ -3,6 +3,7 @@
 // Подкладка «История» вкладки диска: все графики изменений по записям истории.
 
 import { t, numberLocale } from "@/lib/i18n";
+import { fetchJsonOk } from "@/lib/client-api";
 
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { flushSync } from "react-dom";
@@ -13,7 +14,7 @@ import { HistoryChart } from "../../history-chart";
 import { Segmented } from "../../custom-select";
 import { Badge, EmptyState, Panel, Spinner } from "../../ui-kit";
 import { ActivityChart, AttrTile, fmtRate, Range, RANGE_MS, SectorHistoryChart, signedDelta, signedNum, TempHistoryChart } from "./charts";
-import { MonthHeatmapGrid, YearHeatmapGrid, type MonthCell } from "../heatmap";
+import { YearHeatmapGrid, type MonthCell } from "../heatmap";
 import { tempLevelTone, usageLevel, TEMP_WARN, TEMP_CRIT, type Tone } from "@/lib/levels";
 import { SmartUnavailableBox } from "./smart";
 import type { ActivityPoint, DiskDetailsDTO, DiskDTO, HistoryPoint, TempPoint } from "@/lib/types";
@@ -21,12 +22,14 @@ import type { ActivityPoint, DiskDetailsDTO, DiskDTO, HistoryPoint, TempPoint } 
 
 /** Годовая карта (7×53) по точкам истории: колонки — недели года, строки — дни недели.
     Будущие дни года показываются пустыми ячейками с обводкой; тон — уровень занятости. */
+/** Месячная карта температур (последние 30 дней, сетка 5×7 Пн–Вс). */
+
 function buildYearMap(
   history: HistoryPoint[],
   totalBytes: number,
+  year: number,
 ): { cells: (MonthCell | null)[]; weeks: number; monthLabels: (string | null)[] } {
   const nowMs = Date.now();
-  const year = new Date().getFullYear();
   const start = new Date(year, 0, 1);
   start.setHours(0, 0, 0, 0);
   const end = new Date(year, 11, 31);
@@ -118,9 +121,9 @@ function buildYearMap(
     день был горячим; данные — записи истории (p.tempC). */
 function buildTempYearMap(
   history: HistoryPoint[],
+  year: number = new Date().getFullYear(),
 ): { cells: (MonthCell | null)[]; weeks: number; monthLabels: (string | null)[] } {
   const nowMs = Date.now();
-  const year = new Date().getFullYear();
   const start = new Date(year, 0, 1);
   start.setHours(0, 0, 0, 0);
   const end = new Date(year, 11, 31);
@@ -176,16 +179,28 @@ function buildTempYearMap(
   return { cells, weeks, monthLabels };
 }
 
-export function DiskHistoryBlock({ details, range, setRange, loading }: { details: DiskDetailsDTO; range: Range; setRange: (r: Range) => void; loading: boolean }) {
+export function DiskHistoryBlock({ details, range, setRange, loading, yearHistory, year, yearOptions, onYearChange }: {
+  details: DiskDetailsDTO;
+  range: Range;
+  setRange: (r: Range) => void;
+  loading: boolean;
+  yearHistory: HistoryPoint[];
+  year: number;
+  yearOptions: number[];
+  onYearChange: (y: number) => void;
+}) {
   const [mode, setMode] = useState<"graph" | "map">("graph");
+  // годовые суточные агрегаты: приходят отдельным запросом (сырых точек за год
+  // обычно нет — база сворачивает их в суточные) — карта года живёт на них
+  const yearPoints = yearHistory;
   const delta24 = useMemo(() => {
     if (details.sparkline.length < 2) return null;
     return details.sparkline[details.sparkline.length - 1].used - details.sparkline[0].used;
   }, [details]);
   // карта: занятость за каждый день текущего года (сетка 7×53, будущие дни — пустые)
   const usageMap = useMemo(
-    () => buildYearMap(details.history, details.totalBytes),
-    [details.history, details.totalBytes],
+    () => buildYearMap(yearPoints, details.totalBytes, year),
+    [yearPoints, details.totalBytes, year],
   );
   // смена «График ↔ Карта»: плавный cross-fade через View Transitions API (Chromium/WebView2),
   // при выключенных анимациях или без поддержки — мгновенная смена без побочных эффектов
@@ -244,6 +259,15 @@ export function DiskHistoryBlock({ details, range, setRange, loading }: { detail
               />
             </div>
           </div>
+          {mode === "map" && yearOptions.length > 1 && (
+            <Segmented<string>
+              id="history-year-tab"
+              ariaLabel={t("Год карты")}
+              value={String(year)}
+              onChange={(v) => onYearChange(Number(v))}
+              options={yearOptions.map((y) => ({ value: String(y), label: String(y) }))}
+            />
+          )}
         </div>
       }
       bodyClassName="space-y-3"
@@ -437,7 +461,7 @@ function LazyChart({ id, height, children }: { id: string; height: number; child
   );
 }
 
-export function DiskHistoryTab({ details, disk, activity, temps, range, setRange, loading, pollActivitySec }: {
+export function DiskHistoryTab({ details, disk, activity, temps, range, setRange, loading, pollActivitySec, keepPreviousYear }: {
   details: DiskDetailsDTO;
   disk: DiskDTO;
   activity: ActivityPoint[];
@@ -446,6 +470,7 @@ export function DiskHistoryTab({ details, disk, activity, temps, range, setRange
   setRange: (r: Range) => void;
   loading: boolean;
   pollActivitySec: number;
+  keepPreviousYear: boolean;
 }) {
   // панель температуры — только при РЕАЛЬНЫХ числовых данных: флешки, сеть,
   // виртуальные диски и MTP температуру не передают; если данные появятся — покажем
@@ -453,8 +478,48 @@ export function DiskHistoryTab({ details, disk, activity, temps, range, setRange
     details.history.some((p) => typeof p.tempC === "number") ||
     temps.some((p) => typeof p.v === "number");
   // режим панели температуры: график или годовая карта (как у занятости)
-  const [tempMode, setTempMode] = useState<"graph" | "map">("graph");
-  const tempMap = useMemo(() => buildTempYearMap(details.history), [details.history]);
+  // год истории для карт: грузим суточные агрегаты отдельным запросом,
+  // отдельно для текущего и (если включено) прошлого календарного года
+  const currentYear = new Date().getFullYear();
+  const [yearCache, setYearCache] = useState<Record<number, HistoryPoint[]>>({});
+  const [mapYear, setMapYear] = useState(currentYear);
+  useEffect(() => {
+    let alive = true;
+    setMapYear(currentYear);
+    setYearCache({});
+    const years = keepPreviousYear ? [currentYear, currentYear - 1] : [currentYear];
+    void Promise.all(
+      years.map(async (y) => {
+        try {
+          const d = await fetchJsonOk<HistoryPoint[] | { history?: HistoryPoint[] }>(`/api/disks/${disk.id}?range=year&year=${y}`);
+          const arr = Array.isArray(d) ? d : Array.isArray((d as { history?: HistoryPoint[] })?.history) ? (d as { history: HistoryPoint[] }).history : [];
+          return [y, arr] as const;
+        } catch {
+          return [y, [] as HistoryPoint[]] as const;
+        }
+      }),
+    ).then((entries) => {
+      if (alive) setYearCache(Object.fromEntries(entries) as Record<number, HistoryPoint[]>);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [disk.id, currentYear, keepPreviousYear]);
+  useEffect(() => {
+    if (!keepPreviousYear) setMapYear(currentYear);
+  }, [keepPreviousYear, currentYear]);
+  const yearOptions = useMemo(() => {
+    const opts: number[] = [];
+    if (keepPreviousYear && (yearCache[currentYear - 1]?.length ?? 0) > 0) opts.push(currentYear - 1);
+    opts.push(currentYear);
+    return opts;
+  }, [yearCache, currentYear, keepPreviousYear]);
+  const selectedYearHistory = useMemo(() => {
+    const cached = yearCache[mapYear];
+    if (cached && cached.length) return cached;
+    if (mapYear === currentYear) return details.history;
+    return [];
+  }, [yearCache, mapYear, currentYear, details.history]);
   // период метрик SMART: дельты и спарклайны считаются по окну 7 или 30 дней (по умолчанию месяц)
   const [smRange, setSmRange] = useState<"week" | "month">("month");
   const smCut = Date.now() - RANGE_MS[smRange];
@@ -473,7 +538,7 @@ export function DiskHistoryTab({ details, disk, activity, temps, range, setRange
   return (
     <div className="space-y-5" id="disk-tab-history-area" data-testid="disk-tab-history">
       {/* занятое место — с переключателем диапазона */}
-      <DiskHistoryBlock details={details} range={range} setRange={setRange} loading={loading} />
+      <DiskHistoryBlock details={details} range={range} setRange={setRange} loading={loading} yearHistory={selectedYearHistory} year={mapYear} yearOptions={yearOptions} onYearChange={setMapYear} />
 
       {/* ключевые счётчики SMART с мини-графиками */}
       {hasMetrics && (
@@ -557,53 +622,39 @@ export function DiskHistoryTab({ details, disk, activity, temps, range, setRange
           icon={<Thermometer className="h-4 w-4 text-warning" />}
           actions={
             <div className="flex items-center gap-1.5">
-              <Segmented<"graph" | "map">
-                id="temp-mode-tab"
-                ariaLabel={t("Режим отображения")}
-                value={tempMode}
-                onChange={setTempMode}
+              <Segmented<Range>
+                id="temp-range-tab"
+                ariaLabel={t("Период температуры")}
+                value={range}
+                onChange={setRange}
                 options={[
-                  { value: "graph", label: t("График") },
-                  { value: "map", label: t("Карта") },
+                  { value: "day", label: t("24 часа") },
+                  { value: "week", label: t("7 дней") },
+                  { value: "month", label: t("30 дней") },
                 ]}
               />
-              <div
-                id="temp-range-wrap"
-                aria-hidden={tempMode === "map"}
-                className={cn(
-                  "overflow-hidden transition-[max-width,opacity,transform] duration-200 ease-out motion-reduce:transition-none",
-                  tempMode === "map" ? "pointer-events-none max-w-0 -translate-x-2 opacity-0" : "max-w-[16rem] translate-x-0 opacity-100",
-                )}
-              >
-                <div className="min-w-max">
-                  <Segmented<Range>
-                    id="temp-range-tab"
-                    ariaLabel={t("Период температуры")}
-                    value={range}
-                    onChange={setRange}
-                    options={[
-                      { value: "day", label: t("24 часа") },
-                      { value: "week", label: t("7 дней") },
-                      { value: "month", label: t("30 дней") },
-                    ]}
-                  />
-                </div>
-              </div>
             </div>
           }
         >
-          {tempMode === "map" ? (
-            // та же геометрия, что у карты занятости: компенсация внутренних отступов панели
-            <div className="-mx-4 px-3 sm:-mx-5">
-              <div className="w-full">
-                <YearHeatmapGrid id="history-temp-map" cells={tempMap.cells} weeks={tempMap.weeks} monthLabels={tempMap.monthLabels} />
+          <LazyChart id="disk-tab-temp-chart" height={220}>
+            <div><TempHistoryChart points={details.history} range={range} temps={temps} /></div>
+          </LazyChart>
+          {(() => {
+            const fromT = Date.now() - RANGE_MS[range];
+            const vals = [...details.history.filter((p) => p.t >= fromT && p.tempC != null).map((p) => p.tempC!), ...(temps ?? []).filter((p) => p.t >= fromT).map((p) => p.v)].filter((v) => v > 0);
+            if (vals.length < 3) return null;
+            const red = vals.filter((v) => v >= TEMP_CRIT).length;
+            const yellow = vals.filter((v) => v >= TEMP_WARN && v < TEMP_CRIT).length;
+            const redPct = Math.round((red / vals.length) * 100);
+            const pct = (n: number) => `${Math.round((n / vals.length) * 100)} %`;
+            return (
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 px-1 text-[11px] text-muted-foreground">
+                <span className="inline-flex items-center gap-1.5"><span className="h-2 w-2 rounded-sm bg-success" />{t("Норма")} · {pct(vals.length - red - yellow)}</span>
+                <span className="inline-flex items-center gap-1.5"><span className="h-2 w-2 rounded-sm bg-warning" />{t("Тепло")} · {pct(yellow)}</span>
+                <span className={cn("inline-flex items-center gap-1.5", redPct > 20 && "font-semibold text-destructive")}><span className="h-2 w-2 rounded-sm bg-destructive" />{t("Перегрев")} · {pct(red)}</span>
               </div>
-            </div>
-          ) : (
-            <LazyChart id="disk-tab-temp-chart" height={220}>
-              <div><TempHistoryChart points={details.history} range={range} temps={temps} /></div>
-            </LazyChart>
-          )}
+            );
+          })()}
         </Panel>
       )}
 

@@ -3,10 +3,9 @@
 import { t, plural, numberLocale , lazy } from "@/lib/i18n";
 
 import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
-import { Braces, CalendarDays, ChevronDown, FileDown, ScrollText, Search, Trash2 } from "lucide-react";
+import { Braces, CalendarDays, ChevronDown, FileDown, ScrollText, Trash2 } from "lucide-react";
 import { toast } from "@/hooks/use-toast";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
 import { fmtBytes, fmtDateTime, fmtTime } from "@/lib/format";
 import { fetchJson } from "@/lib/client-api";
@@ -41,6 +40,11 @@ const JUNK_LABELS: Record<string, string> = lazy({
   "store-cache": (() => t("Кэш Microsoft Store")),
   "dump-logs": (() => t("Дампы памяти и отчёты")),
   "downloads": (() => t("Старые загрузки (30+ дней)")),
+  "shader-cache": (() => t("Кэш шейдеров и графики")),
+  "app-cache": (() => t("Кэш приложений")),
+  "inet-cache": (() => t("Кэш Интернета Windows")),
+  "dev-caches": (() => t("Кэш пакетных менеджеров")),
+  "windows-logs": (() => t("Логи и отчёты Windows")),
   "net-temp": (() => t("Временные папки ресурса")),
   "net-cache": (() => t("Кэш превью NAS")),
 });
@@ -307,35 +311,59 @@ function rangeParams(range: LogRange): { from?: string; to?: string } {
   return {};
 }
 
+// (@906) границы дня (мс) из строки ячейки карты; локаль ru "dd.mm.yyyy" / en "m/d/yyyy"
+function dayBounds(day: string): [number, number] | null {
+  const m = day.split(/[.\/-]/).map((x) => Number(x));
+  if (m.length !== 3 || m.some((n) => !Number.isFinite(n))) return null;
+  let y = 0;
+  for (const n of m) if (n >= 2000) y = n;
+  const rest = m.filter((n) => n < 2000);
+  if (!y || rest.length !== 2) return null;
+  const [a, b] = rest;
+  let d = a;
+  let mo = b;
+  if (a > 12) {
+    d = a;
+    mo = b;
+  } else if (b > 12) {
+    mo = a;
+    d = b;
+  }
+  const t = new Date(y, mo - 1, d).getTime();
+  return Number.isFinite(t) ? [t, t + 86400000 - 1] : null;
+}
+
 export function LogsSection({ state, refresh }: LogsSectionProps) {
   const [logs, setLogs] = useState<LogDTO[] | null>(null);
   const [range, setRange] = useState<LogRange>("month");
+  // (@906) фильтр по дате из клика по карте года; null — обычный диапазон
+  const [selDay, setSelDay] = useState<string | null>(null);
   const [category, setCategory] = useState("all");
   const [severity, setSeverity] = useState("all");
-  const [q, setQ] = useState("");
-  const [qDebounced, setQDebounced] = useState("");
   const [expanded, setExpanded] = useState<string | null>(null);
   const [clearOpen, setClearOpen] = useState(false);
   const [clearing, setClearing] = useState(false);
   const [updatedAt, setUpdatedAt] = useState<number>(Date.now());
   const [exporting, setExporting] = useState<string | null>(null);
 
-  useEffect(() => {
-    const t = setTimeout(() => setQDebounced(q), 350);
-    return () => clearTimeout(t);
-  }, [q]);
-
   const query = useMemo(() => {
     const p = new URLSearchParams();
-    const rp = rangeParams(range);
-    if (rp.from) p.set("from", rp.from);
-    if (rp.to) p.set("to", rp.to);
+    if (selDay) {
+      const b = dayBounds(selDay);
+      if (b) {
+        p.set("from", String(b[0]));
+        p.set("to", String(b[1]));
+      }
+    } else {
+      const rp = rangeParams(range);
+      if (rp.from) p.set("from", rp.from);
+      if (rp.to) p.set("to", rp.to);
+    }
     if (category !== "all") p.set("category", category);
     if (severity !== "all") p.set("severity", severity);
-    if (qDebounced) p.set("q", qDebounced);
     p.set("limit", "300");
     return p.toString();
-  }, [range, category, severity, qDebounced]);
+  }, [range, category, severity, selDay]);
 
   const load = useCallback(async () => {
     const data = await fetchJson<{ logs: LogDTO[] }>(`/api/logs?${query}`);
@@ -346,12 +374,14 @@ export function LogsSection({ state, refresh }: LogsSectionProps) {
   }, [query]);
 
   useEffect(() => {
+    setSelDay(null); // (@906) смена фильтра дней снимает выбор ячейки
     load();
     const t = setInterval(load, 15000);
     return () => clearInterval(t);
   }, [load]);
 
-  // годовая карта событий (7×53): данные за текущий год, будущие дни — пустые ячейки
+  // годовая карта событий (7×53): дневные сводки за текущий и (если включено)
+  // прошлый календарный год; будущие дни — пустые ячейки
   const [heatLogs, setHeatLogs] = useState<LogDTO[] | null>(null);
   const loadHeat = useCallback(async () => {
     const now = new Date();
@@ -366,25 +396,59 @@ export function LogsSection({ state, refresh }: LogsSectionProps) {
     return () => clearInterval(t);
   }, [loadHeat]);
 
+  type LogDayAgg = { day: number; info: number; success: number; warning: number; error: number; total: number };
+  const currentYear = new Date().getFullYear();
+  const keepPreviousYear = state.settings.keepPreviousYear !== false;
+  const [dayCache, setDayCache] = useState<Record<number, LogDayAgg[]>>({});
+  const [mapYear, setMapYear] = useState(currentYear);
+  const loadDaily = useCallback(async () => {
+    const years = keepPreviousYear ? [currentYear, currentYear - 1] : [currentYear];
+    const results = await Promise.all(
+      years.map(async (y) => {
+        try {
+          const data = await fetchJson<{ year?: number; days?: LogDayAgg[] }>(`/api/logs/daily?year=${y}`);
+          return [y, Array.isArray(data?.days) ? data.days : []] as const;
+        } catch {
+          return [y, [] as LogDayAgg[]] as const;
+        }
+      }),
+    );
+    setDayCache(Object.fromEntries(results) as Record<number, LogDayAgg[]>);
+  }, [currentYear, keepPreviousYear]);
+
+  useEffect(() => {
+    void loadDaily();
+    const t = setInterval(() => void loadDaily(), 15000);
+    return () => clearInterval(t);
+  }, [loadDaily]);
+  useEffect(() => {
+    if (!keepPreviousYear) setMapYear(currentYear);
+  }, [keepPreviousYear, currentYear]);
+  const yearOptions = useMemo(() => {
+    const opts: number[] = [];
+    if (keepPreviousYear && (dayCache[currentYear - 1]?.length ?? 0) > 0) opts.push(currentYear - 1);
+    opts.push(currentYear);
+    return opts;
+  }, [dayCache, currentYear, keepPreviousYear]);
+
   const year = useMemo(() => {
     const nowMs = Date.now();
     const today = new Date();
     today.setHours(0, 0, 0, 0);
-    const yearNum = today.getFullYear();
+    const yearNum = mapYear;
     const jan1 = new Date(yearNum, 0, 1).getTime();
     const dec31 = new Date(yearNum, 11, 31).getTime();
     const buckets = new Map<number, { n: number; error: number; warning: number; success: number; info: number }>();
-    for (const log of heatLogs ?? []) {
-      if (log.createdAt < jan1 || log.createdAt > nowMs) continue;
-      const d = new Date(log.createdAt);
-      const dayStart = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
-      const b = buckets.get(dayStart) ?? { n: 0, error: 0, warning: 0, success: 0, info: 0 };
-      b.n += 1;
-      if (log.severity in b) (b as unknown as Record<string, number>)[log.severity] += 1;
-      buckets.set(dayStart, b);
+    for (const dAgg of dayCache[yearNum] ?? []) {
+      if (!dAgg.total) continue;
+      // ключ дня с бэкенда — локальная дата, нормализованная к полуночи UTC
+      const u = new Date(dAgg.day);
+      const dayStart = new Date(u.getUTCFullYear(), u.getUTCMonth(), u.getUTCDate()).getTime();
+      if (dayStart < jan1 || dayStart > dec31) continue;
+      buckets.set(dayStart, { n: dAgg.total, error: dAgg.error, warning: dAgg.warning, success: dAgg.success, info: dAgg.info });
     }
     const max = Math.max(1, ...[...buckets.values()].map((b) => b.n));
-    // сетка 7×53 по текущему году: выравнивание по понедельнику, будущие дни — пустые ячейки
+    // сетка 7×53 по выбранному году: выравнивание по понедельнику, будущие дни — пустые ячейки
     const dow = (new Date(jan1).getDay() + 6) % 7;
     const gridStart = jan1 - dow * 86400000;
     const weeks = Math.ceil((Math.round((dec31 - gridStart) / 86400000) + 1) / 7);
@@ -451,7 +515,7 @@ export function LogsSection({ state, refresh }: LogsSectionProps) {
       return lines.join("\n");
     });
     return { cells, weeks, monthLabels, monthTips };
-  }, [heatLogs, numberLocale]);
+  }, [dayCache, mapYear, numberLocale]);
 
   /** Одинаковые записи (например, повторные запуски/очистки) сворачиваются в одну строку
       со счётчиком — журнал показывает суть происходящего, а не деревья повторов. */
@@ -459,7 +523,7 @@ export function LogsSection({ state, refresh }: LogsSectionProps) {
     interface Group { key: string; log: LogDTO; count: number; firstAt: number; lastAt: number }
     const map = new Map<string, Group>();
     for (const log of logs ?? []) {
-      const key = `${log.category}|${log.severity}|${log.message}`;
+      const key = `${log.category}|${log.severity}|${log.message}|${log.createdAt}`;
       const g = map.get(key);
       if (g) {
         g.count += 1;
@@ -472,14 +536,19 @@ export function LogsSection({ state, refresh }: LogsSectionProps) {
     return [...map.values()];
   }, [logs]);
 
+  // сводка стабильна: считается по ПОЛНОМУ набору за период ретенции, а не по фильтру таблицы
   const stats = useMemo(() => {
-    const list = logs ?? [];
-    return {
-      total: list.length,
-      errors: list.filter((l) => l.severity === "error").length,
-      warnings: list.filter((l) => l.severity === "warning").length,
-    };
-  }, [logs]);
+    const list = heatLogs ?? [];
+    const uniq = new Set<string>();
+    let errors = 0;
+    let warnings = 0;
+    for (const l of list) {
+      if (l.severity === "error") errors += 1;
+      if (l.severity === "warning") warnings += 1;
+      uniq.add(l.category + "|" + l.severity + "|" + l.message);
+    }
+    return { total: list.length, errors, warnings, unique: uniq.size };
+  }, [heatLogs]);
 
   const clearLogs = async () => {
     setClearing(true);
@@ -554,15 +623,6 @@ export function LogsSection({ state, refresh }: LogsSectionProps) {
         </div>
         <CustomSelect id="logs-category" value={category} onChange={setCategory} options={CATEGORY_OPTIONS} ariaLabel={t("Категория")} className="w-44" compact />
         <CustomSelect id="logs-severity" value={severity} onChange={setSeverity} options={SEVERITY_OPTIONS} ariaLabel={t("Уровень")} className="w-36" compact />
-        <div className="relative min-w-44 flex-1 sm:max-w-xs">
-          <Search className="absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
-          <Input id="logs-search" value={q} onChange={(e) => setQ(e.target.value)} placeholder={t("Поиск по тексту…")} className="h-8 pl-8 text-xs" aria-label={t("Поиск в журнале")} />
-        </div>
-        <CustomTooltip id="tip-logs-refresh" content={t("автообновление 15 с · ретенция {n} дн", { n: state.settings.logRetentionDays })}>
-          <span className="ml-auto shrink-0 tabular-nums text-[11px] text-muted-foreground">
-            {t("Показано")}{" "}{logs?.length ?? 0} {t("записей")}
-          </span>
-        </CustomTooltip>
       </div>
 
       {/* карта событий: год сразу, 7×53, тон — самый серьёзный уровень за день */}
@@ -572,9 +632,18 @@ export function LogsSection({ state, refresh }: LogsSectionProps) {
         hintId="hint-logs-heatmap"
         hint={t("События за год по дням. Цвет — самый серьёзный уровень за день, яркость — количество записей. Подробности — в подсказке при наведении.")}
         icon={<CalendarDays className="h-4 w-4 text-info" />}
+        actions={yearOptions.length > 1 ? (
+          <Segmented<string>
+            id="logs-year-tab"
+            ariaLabel={t("Год карты")}
+            value={String(mapYear)}
+            onChange={(v) => setMapYear(Number(v))}
+            options={yearOptions.map((y) => ({ value: String(y), label: String(y) }))}
+          />
+        ) : undefined}
         bodyClassName="space-y-1.5 py-2.5"
       >
-        <YearHeatmapGrid id="logs-heatmap-grid" cells={year.cells} weeks={year.weeks} monthLabels={year.monthLabels} monthTips={year.monthTips} />
+        <YearHeatmapGrid id="logs-heatmap-grid" cells={year.cells} weeks={year.weeks} monthLabels={year.monthLabels} monthTips={year.monthTips} onCellClick={(d) => setSelDay((prev) => (prev === d ? null : d))} activeDay={selDay} />
         <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[10px] text-muted-foreground">
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
             <span className="inline-flex items-center gap-1"><span className="h-2 w-2 rounded-[2px] bg-info" />{t("Сведения")}</span>
@@ -587,7 +656,7 @@ export function LogsSection({ state, refresh }: LogsSectionProps) {
             <span>{t("Событий")}: <span className="font-semibold text-foreground">{stats.total}</span></span>
             <span>{t("Ошибок")}: <span className="font-semibold text-destructive">{stats.errors}</span></span>
             <span>{t("Предупреждений")}: <span className="font-semibold text-warning">{stats.warnings}</span></span>
-            <span>{t("Уникальных")}: <span className="font-semibold text-foreground">{grouped.length}</span></span>
+            <span>{t("Уникальных")}: <span className="font-semibold text-foreground">{stats.unique}</span></span>
           </div>
         </div>
       </Panel>
@@ -632,13 +701,13 @@ export function LogsSection({ state, refresh }: LogsSectionProps) {
                         data-testid="log-row"
                         onClick={() => {
                           // без деталей и без повторов разворачивать нечего (просьба пользователя)
-                          if (!log.details && g.count <= 1) return;
+                          if (!log.details) return; // (@906) без деталей строка не раскрывается
                           setExpanded(on ? null : g.key);
                         }}
                         aria-expanded={on}
                         className={cn(
                           "border-b border-border transition-colors",
-                          (log.details || g.count > 1) && "cursor-pointer hover:bg-accent/40",
+                          log.details && "cursor-pointer hover:bg-accent/40",
                           on && "bg-accent/30",
                         )}
                       >
@@ -668,7 +737,7 @@ export function LogsSection({ state, refresh }: LogsSectionProps) {
                           </span>
                         </td>
                         <td className="px-2 py-2 text-muted-foreground">
-                          {(log.details || g.count > 1) && <ChevronDown className={cn("h-3.5 w-3.5 transition-transform", on && "rotate-180")} />}
+                          {log.details && <ChevronDown className={cn("h-3.5 w-3.5 transition-transform", on && "rotate-180")} />}
                         </td>
                       </tr>
                       {on && (
@@ -679,11 +748,7 @@ export function LogsSection({ state, refresh }: LogsSectionProps) {
                                 {t("Повторов")}: <span className="font-semibold text-foreground">{g.count}</span> · {fmtDateTime(g.firstAt)} — {fmtDateTime(g.lastAt)}
                               </div>
                             )}
-                            {log.details ? (
-                              <LogDetails details={log.details} />
-                            ) : (
-                              <div className="text-xs text-muted-foreground">{t("Дополнительных данных нет")}</div>
-                            )}
+                            {log.details && <LogDetails details={log.details} />}
                             <div className="mt-2 font-mono text-[10px] text-muted-foreground/60">
                               {new Date(log.createdAt).toLocaleString(numberLocale)}  · {log.category}  · {log.severity}
                             </div>

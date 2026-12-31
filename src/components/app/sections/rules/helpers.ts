@@ -13,14 +13,14 @@ export const RULE_KINDS: { value: RuleKind; label: string; hint: string }[] = [
 export const kindLabel = (k: RuleKind) => t(RULE_KINDS.find((x) => x.value === k)?.label ?? "");
 
 // профиль отображения правил — как в обзоре, выбор запоминается
-export type RulesView = "cards" | "list" | "table";
+export type RulesView = "list" | "table";
 export const VIEW_KEY = "dw-rules-view";
 export function loadView(): RulesView {
   try {
     const v = localStorage.getItem(VIEW_KEY);
-    return v === "list" || v === "table" ? v : "cards";
+    return v === "list" ? "list" : "table";
   } catch {
-    return "cards";
+    return "table";
   }
 }
 export interface RuleDraft {

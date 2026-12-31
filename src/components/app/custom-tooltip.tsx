@@ -22,7 +22,7 @@ interface CustomTooltipProps {
   align?: "center" | "end";
 }
 
-const TOOLTIP_W = 224; // w-56
+const TOOLTIP_W = 200;
 const MARGIN = 8; // отступ от краёв окна
 
 /**
@@ -213,7 +213,7 @@ export function CustomTooltip({ id, content, children, className, style: trigger
             id={`tt-portal-${id ?? "x"}`}
             role="tooltip"
             style={style}
-            className="pointer-events-none z-[70] block rounded-lg border border-border bg-popover px-3 py-2 text-xs leading-relaxed text-popover-foreground shadow-xl animate-in fade-in duration-150"
+            className="pointer-events-none z-[70] block rounded-md border border-border/70 bg-popover/95 px-2 py-1 text-[11px] leading-snug text-popover-foreground shadow-lg backdrop-blur-sm animate-in fade-in duration-100"
           >
             {content}
           </span>,
@@ -513,7 +513,7 @@ export function TruncateTooltipProvider({ children }: { children?: React.ReactNo
       ref={ref}
       role="tooltip"
       data-truncate-tip="true"
-      className={cn("pointer-events-none z-[80] block rounded-lg border border-border bg-popover px-3 py-1.5 text-xs text-popover-foreground shadow-xl")}
+      className={cn("pointer-events-none z-[80] block rounded-md border border-border/70 bg-popover/95 px-2 py-1 text-[11px] leading-snug text-popover-foreground shadow-lg backdrop-blur-sm")}
       style={{
         position: "fixed",
         left: pos?.left ?? Math.round(tip.rect.left + tip.rect.width / 2),

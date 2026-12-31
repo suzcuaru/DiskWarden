@@ -6,8 +6,8 @@
 
 import { useI18n, t } from "@/lib/i18n";
 
-import { useEffect, useState } from "react";
-import { Download, Github, HardDrive, Heart, Minus, Monitor, Plus, RefreshCw, Star, Type, Wrench } from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
+import { Download, FolderOpen, Github, HardDrive, Minus, Monitor, Plus, RefreshCw, Star, Trash2, Type, Wrench } from "lucide-react";
 import { useTheme } from "next-themes";
 import { toast } from "@/hooks/use-toast";
 import { Button } from "@/components/ui/button";
@@ -15,18 +15,18 @@ import { Input } from "@/components/ui/input";
 import { CustomSelect, Segmented } from "../../custom-select";
 import { Badge, PageHeader, SettingSwitch, Spinner } from "../../ui-kit";
 import { InfoHint } from "../../custom-tooltip";
-import { fetchJson, fetchJsonOk, openUrl } from "@/lib/client-api";
+import { fetchJson, fetchJsonOk, openUrl, pickFolder } from "@/lib/client-api";
 import { ConfirmOverlay } from "../../ui-kit";
+import { BackgroundSection } from "./service-panel";
 import { PathChip, Section } from "./bits";
 import type { UpdState } from "./bits";
 import { cn, isWebMode } from "@/lib/utils";
 import { BackupPanel } from "./backup-panel";
-import { ServicePanel } from "./service-panel";
 import { PackPanel } from "./pack-panel";
 import type { SettingsDTO, StateDTO } from "@/lib/types";
 
 /** Подвкладки настроек: группа смысловых разделов, переключатель — в шапке вкладки. */
-export type SettingsView = "general" | "network" | "monitoring" | "data" | "service" | "pack" | "about";
+export type SettingsView = "general" | "network" | "monitoring" | "data" | "pack" | "about";
 
 interface SettingsSectionProps {
   state: StateDTO;
@@ -36,7 +36,6 @@ interface SettingsSectionProps {
 }
 
 const GH_REPO_URL = "https://github.com/suzcuaru/DiskWarden";
-const SPONSOR_URL = "https://github.com/sponsors/suzcuaru";
 
 export function SettingsSection({ state, refresh, settingsIntent }: SettingsSectionProps) {
   const [local, setLocal] = useState<SettingsDTO>(state.settings);
@@ -66,8 +65,8 @@ export function SettingsSection({ state, refresh, settingsIntent }: SettingsSect
   const checkUpdate = async () => {
     setUpd({ state: "checking" });
     try {
-      const r = await fetchJson<{ available: boolean; tag: string; url: string }>("/api/update/check");
-      if (r?.available) setUpd({ state: "available", tag: r.tag, url: r.url });
+      const r = await fetchJson<{ available: boolean; tag: string; url: string; source?: string }>("/api/update/check");
+      if (r?.available) setUpd({ state: "available", tag: r.tag, url: r.url, source: r.source });
       else setUpd({ state: "latest" });
     } catch (e) {
       setUpd({ state: "error", err: e instanceof Error ? e.message : t("нет соединения") });
@@ -119,11 +118,65 @@ export function SettingsSection({ state, refresh, settingsIntent }: SettingsSect
   const i18n = useI18n();
   const [portDraft, setPortDraft] = useState(String(local.webPort));
   const [pw, setPw] = useState("");
-  const [showKey, setShowKey] = useState(false);
+  const [loginDraft, setLoginDraft] = useState(local.webLogin || "admin");
   const [wlDraft, setWlDraft] = useState("");
   // политика EnableLinkedConnections: видны ли net use диски в диалогах выбора папки
   const [linkedOn, setLinkedOn] = useState(false);
   const [linkedBusy, setLinkedBusy] = useState(false);
+  // учётные данные для доступа службы к сетевым папкам от имени пользователя
+  const [netCreds, setNetCreds] = useState<{ host: string; user: string; matched?: string[] }[]>([]);
+  const [ncUser, setNcUser] = useState("");
+  const [ncPass, setNcPass] = useState("");
+  const [ncBusy, setNcBusy] = useState(false);
+
+  const loadCreds = useCallback(async () => {
+    try {
+      const d = await fetchJson<{ list?: { host: string; user: string }[] } | { host: string; user: string }[]>("/api/net/creds");
+      const arr = Array.isArray(d) ? d : Array.isArray(d?.list) ? d.list : [];
+      setNetCreds(arr);
+    } catch {
+      /* панель без данных — не критично */
+    }
+  }, []);
+  useEffect(() => {
+    void loadCreds();
+  }, [loadCreds]);
+
+  const saveCred = async () => {
+    if (!ncUser.trim() || !ncPass) {
+      toast({ title: t("Указаны не все поля"), description: t("Укажите логин и пароль учётной записи.") });
+      return;
+    }
+    setNcBusy(true);
+    try {
+      const r = await fetchJsonOk<{ ok?: boolean; warning?: string }>("/api/net/creds", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ host: "", user: ncUser, password: ncPass, test: true }),
+      });
+      toast({ title: t("Учётные данные сохранены"), description: r?.warning || t("Служба будет подключаться к сетевым папкам от имени этой учётной записи.") });
+      setNcUser("");
+      setNcPass("");
+      void loadCreds();
+    } catch (e) {
+      toast({ title: t("Не удалось проверить доступ"), description: e instanceof Error ? e.message : undefined });
+    } finally {
+      setNcBusy(false);
+    }
+  };
+
+  const delCred = async (host: string) => {
+    try {
+      await fetchJsonOk("/api/net/creds", {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ host }),
+      });
+      void loadCreds();
+    } catch {
+      /* игнорируем */
+    }
+  };
   useEffect(() => {
     fetchJson<{ enabled: boolean }>("/api/net/linked")
       .then((r) => {
@@ -180,16 +233,24 @@ export function SettingsSection({ state, refresh, settingsIntent }: SettingsSect
     }
     await patch("webPort", { webPort: p });
   };
+  const s = local;
+
+  const saveLogin = async () => {
+    const v = loginDraft.trim();
+    if (!v) return;
+    await patch("webLogin", { webLogin: v });
+    setLoginDraft(v);
+  };
   const savePassword = async (value: string) => {
     await patch("webPassword", { webPassword: value });
     setPw("");
   };
-  const regenKey = async () => {
-    const r = await fetchJsonOk<{ apiKey: string }>("/api/access/apikey", { method: "POST" });
-    if (r?.apiKey) await refresh();
+  const saveWebCreds = async () => {
+    const v = loginDraft.trim();
+    if (v && v !== s.webLogin) await patch("webLogin", { webLogin: v });
+    if (pw.length >= 4) await savePassword(pw);
   };
-
-  const s = local;
+  const webCredsDirty = (loginDraft.trim() !== "" && loginDraft.trim() !== s.webLogin) || pw.length >= 4;
 
   const saveWhitelist = async (list: string[]) => {
     await patch("webWhitelist", { webWhitelist: list });
@@ -221,15 +282,14 @@ export function SettingsSection({ state, refresh, settingsIntent }: SettingsSect
               { value: "network", label: t("Сеть и доступ") },
               { value: "monitoring", label: t("Мониторинг") },
               { value: "data", label: t("Данные") },
-              { value: "service", label: t("Служба") },
-              { value: "pack", label: t("Пак") },
+                      { value: "pack", label: t("Пак") },
               { value: "about", label: t("О программе") },
             ]}
           />
         }
       />
 
-      <div className="mx-auto w-full max-w-4xl space-y-5">
+      <div className="grid w-full items-start gap-5 md:grid-cols-2">
         {view === "general" && (
           <>
         {/* ── Программа: поведение, уведомления, права, оформление и язык ── */}
@@ -293,6 +353,22 @@ export function SettingsSection({ state, refresh, settingsIntent }: SettingsSect
               busy={savingKey === "notifyFreeSpace"}
               onChange={(v) => patch("notifyFreeSpace", { notifyFreeSpace: v })}
             />
+          <SettingSwitch
+            id="setting-notify-rules"
+            label={t("О запуске правил")}
+            hint={t("Уведомление, когда правило очистки или архивации отработало.")}
+            checked={s.notifyRules}
+            busy={savingKey === "notifyRules"}
+            onChange={(v) => patch("notifyRules", { notifyRules: v })}
+          />
+          <SettingSwitch
+            id="setting-notify-crittemp"
+            label={t("Критическая температура накопителя")}
+            hint={t("Отдельное уведомление при перегреве диска (от 60 °C), даже если уведомления о проблемах выключены.")}
+            checked={s.notifyCritTemp}
+            busy={savingKey === "notifyCritTemp"}
+            onChange={(v) => patch("notifyCritTemp", { notifyCritTemp: v })}
+          />
           </Section>
 
           <Section id="settings-general-admin" title={t("Права администратора")}>
@@ -387,15 +463,17 @@ export function SettingsSection({ state, refresh, settingsIntent }: SettingsSect
         {view === "network" && (
           <>
         {/* ── Сеть и доступ: веб-интерфейс, локальный API, MCP, приватный API, DWM, сетевые диски ── */}
-          <Section id="settings-network-web" title={t("Веб-интерфейс")}>
-            <SettingSwitch
-              id="setting-web-enabled"
-              label={t("Включить веб-интерфейс")}
-              hint={t("Выключите, если панель нужна только мониторам DWM: браузер получит отказ «доступ только для DWM». Вернуть можно здесь же или установщиком (JSON-конфиг).")}
-              checked={s.webEnabled}
-              busy={savingKey === "webEnabled"}
-              onChange={(v) => patch("webEnabled", { webEnabled: v })}
-            />
+          <Section id="settings-network-web" title={t("Веб-интерфейс")} className="md:col-span-2">
+            <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-muted/40 px-3 py-2 text-xs" id="settings-web-cred-status">
+              <span className="text-muted-foreground">{t("Вход в веб-панель")}</span>
+              <span className="font-medium">{s.webLogin || t("admin")}</span>
+              {s.webPasswordSet ? (
+                <Badge variant="success">{t("Пароль задан")}</Badge>
+              ) : (
+                <Badge variant="warning">{t("Пароль не задан")}</Badge>
+              )}
+              <span className="text-muted-foreground">{t("Заводской доступ: admin / admin — смените пароль после первого входа.")}</span>
+            </div>
             <SettingSwitch
               id="setting-lan-access"
               label={t("Доступ из локальной сети")}
@@ -436,22 +514,33 @@ export function SettingsSection({ state, refresh, settingsIntent }: SettingsSect
                 ))}
               </div>
             )}
-            <div className="space-y-1.5 pt-1">
-              <label htmlFor="setting-web-password" className="text-xs font-medium">{t("Пароль полного доступа")}</label>
-              <p className="text-[11px] leading-relaxed text-muted-foreground">
-                {s.webPasswordSet ? t("Пароль задан — без него из сети только просмотр.") : t("Без пароля из сети — только просмотр.")}
-              </p>
+            <div id="settings-web-creds-block" className="space-y-2.5 rounded-xl border p-3.5">
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <p className="text-sm font-medium">{t("Логин и пароль веб-панели")}</p>
+                  {s.webPasswordSet ? (
+                    <span className="text-[11px] text-success">{t("Пароль задан.")}</span>
+                  ) : (
+                    <span className="text-[11px] text-warning">{t("Пароль не задан.")}</span>
+                  )}
+                </div>
+                <p className="mt-0.5 text-[11px] text-muted-foreground">
+                  {t("Для страницы авторизации. Заводской доступ: admin / admin — смените пароль.")}
+                </p>
+              </div>
+              <div className="grid gap-2 sm:grid-cols-2">
+                <Input id="setting-web-login" className="w-full" value={loginDraft} onChange={(e) => setLoginDraft(e.target.value)} placeholder={s.webLogin} />
+                <Input id="setting-web-password" type="password" className="w-full" value={pw} onChange={(e) => setPw(e.target.value)} placeholder={t("Новый пароль")} />
+              </div>
               <div className="flex flex-wrap items-center gap-2">
-                <Input id="setting-web-password" type="password" autoComplete="new-password" value={pw} onChange={(e) => setPw(e.target.value)} placeholder={t("Новый пароль")} className="h-9 w-44" />
-                <Button id="btn-set-password" size="sm" disabled={pw.length < 4} onClick={() => void savePassword(pw)}>
-                  {t("Сохранить")}
-                </Button>
+                <Button id="btn-save-web-creds" disabled={!webCredsDirty} onClick={() => void saveWebCreds()}>{t("Сохранить")}</Button>
                 {s.webPasswordSet && (
-                  <Button id="btn-clear-password" size="sm" variant="outline" onClick={() => void savePassword("")}>
-                    {t("Убрать пароль")}
-                  </Button>
+                  <Button id="btn-clear-password" variant="outline" onClick={() => void savePassword("admin")}>{t("Сбросить пароль")}</Button>
                 )}
               </div>
+              <p className="text-[11px] leading-relaxed text-muted-foreground">
+                {t("Соединение защищено HTTPS с самоподписанным сертификатом. После 5 неудачных попыток входа доступ блокируется на 5 часов; перезапуск службы сбрасывает блокировку.")}
+              </p>
             </div>
             <div className="space-y-1.5 pt-1">
               <div className="flex items-center gap-1.5 text-xs font-medium">
@@ -499,12 +588,12 @@ export function SettingsSection({ state, refresh, settingsIntent }: SettingsSect
             </div>
           </Section>
 
-          {/* Локальный API (п.3.2): доступ с этого ПК без пароля; выключение приравнивает localhost к сети */}
-          <Section id="settings-network-local" title={t("Локальный API")}>
+          {/* Совместимость с DWM/внешними интеграциями: вход в веб-панель теперь всегда по логину и паролю */}
+          <Section id="settings-network-local" title={t("Локальный API (совместимость)")}>
             <SettingSwitch
               id="setting-local-api"
-              label={t("Доступ с этого компьютера без пароля")}
-              hint={t("Веб-интерфейс и API на localhost работают без пароля. Когда выключено, localhost приравнивается к сети — нужен пароль. Порт задаётся полем «Порт» выше.")}
+              label={t("Разрешить локальный API")}
+              hint={t("Оставлено для совместимости с DWM и внешними интеграциями. На вход в веб-панель не влияет: логин и пароль требуются всегда, в том числе на localhost.")}
               checked={s.localApiEnabled}
               busy={savingKey === "localApiEnabled"}
               onChange={(v) => patch("localApiEnabled", { localApiEnabled: v })}
@@ -524,6 +613,56 @@ export function SettingsSection({ state, refresh, settingsIntent }: SettingsSect
             />
           </Section>
 
+          {/* Доступ к сетевым дискам: служба подключается к шарам от имени учётной записи */}
+          <Section id="settings-network-creds" title={t("Доступ к сетевым дискам")} className="md:col-span-2">
+            <div className="space-y-2.5">
+              <p className="text-[11px] leading-relaxed text-muted-foreground">
+                {t("Можно сохранить несколько учётных записей — по одной на сервер (NAS, доменная шара и т.д.). Служба сама подберёт подходящую запись к сетевому диску или папке, а если имя и IP различаются — переберёт варианты и запомнит, какая подошла. Анализ места, правила и архивация работают и без открытого приложения.")}
+              </p>
+              {netCreds.length === 0 && (
+                <p className="rounded-md border border-border bg-muted/40 px-2.5 py-2 text-[11px] leading-relaxed text-muted-foreground">
+                  {t("Записей пока нет — доступ к папкам с авторизацией идёт от имени системы и может не работать.")}
+                </p>
+              )}
+              {netCreds.length > 0 && (
+                <div className="space-y-1.5">
+                  {netCreds.map((c) => (
+                    <div key={c.host} className="flex items-center gap-2">
+                      <span className="min-w-0 flex-1 rounded-md border border-border bg-muted/50 px-2 py-1 font-mono text-[11px]">
+                        <span className="block truncate">
+                          {c.user}
+                          {c.host ? <span className="ml-1.5 font-sans text-[10px] text-muted-foreground">{c.host}</span> : null}
+                        </span>
+                        {c.matched && c.matched.length > 0 && (
+                          <span className="block truncate font-sans text-[10px] text-muted-foreground">
+                            {t("Запомнено для")}: {c.matched.join(", ")}
+                          </span>
+                        )}
+                      </span>
+                      <Button id={`btn-net-cred-del-${c.host}`} size="sm" variant="outline" className="h-7 shrink-0 px-2 text-[11px]" onClick={() => void delCred(c.host)}>
+                        <Trash2 className="h-3.5 w-3.5" />
+                        <span className="hidden sm:inline">{t("Убрать")}</span>
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              )}
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="grid min-w-0 flex-1 grid-cols-2 gap-2">
+                  <Input id="setting-net-cred-user" placeholder={t("Логин")} value={ncUser} onChange={(e) => setNcUser(e.target.value)} />
+                  <Input id="setting-net-cred-pass" type="password" placeholder={t("Пароль")} value={ncPass} onChange={(e) => setNcPass(e.target.value)} />
+                </div>
+                <Button id="btn-net-cred-add" size="sm" className="shrink-0" disabled={ncBusy} onClick={() => void saveCred()}>
+                  <Plus className="h-3.5 w-3.5" />
+                  {t("Сохранить")}
+                </Button>
+              </div>
+              <p className="text-[11px] leading-relaxed text-muted-foreground">
+                {t("Пароль хранится в зашифрованном виде (DPAPI) и не показывается. При добавлении подключение проверяется автоматически.")}
+              </p>
+            </div>
+          </Section>
+
           {/* MCP-сервер (п.3.3): отдельный ручной переключатель, только localhost */}
           <Section id="settings-network-mcp" title={t("MCP-сервер")}>
             <SettingSwitch
@@ -534,6 +673,14 @@ export function SettingsSection({ state, refresh, settingsIntent }: SettingsSect
               busy={savingKey === "mcpEnabled"}
               onChange={(v) => patch("mcpEnabled", { mcpEnabled: v })}
             />
+                  <SettingSwitch
+                    id="setting-mcp-readonly"
+                    label={t("Только чтение (по умолчанию)")}
+                    hint={t("Агенты могут читать статус, диски, журнал и правила, но не могут удалять или изменять данные. Даже с полными правами системные файлы и ресурсы защищены от удаления, а пароли и ключи не отдаются.")}
+                    checked={s.mcpReadOnly}
+                    busy={savingKey === "mcpReadOnly"}
+                    onChange={(v) => patch("mcpReadOnly", { mcpReadOnly: v })}
+                  />
             {s.mcpEnabled && (
               <div className="space-y-1.5">
                 <div className="text-xs font-medium">{t("Адрес для агента")}</div>
@@ -552,37 +699,6 @@ export function SettingsSection({ state, refresh, settingsIntent }: SettingsSect
                   </Button>
                 </div>
                 <p className="text-[11px] leading-relaxed text-muted-foreground">{t("Подключение — JSON-RPC по HTTP (POST): initialize, tools/list, tools/call.")}</p>
-              </div>
-            )}
-          </Section>
-
-          <Section id="settings-network-api" title={t("Приватный API (мониторы DWM)")}>
-            <SettingSwitch
-              id="setting-api-enabled"
-              label={t("Включить API")}
-              hint={t("Защищённый канал для мониторов DiskWardenMonitor (DWM): чтение дисков, SMART и журнала по ключу, управление очисткой. Активен, только когда задан адрес сервера DWM ниже.")}
-              checked={s.apiEnabled}
-              busy={savingKey === "apiEnabled"}
-              onChange={(v) => patch("apiEnabled", { apiEnabled: v })}
-            />
-            {s.apiEnabled && s.apiKey && (
-              <div className="space-y-1.5">
-                <div className="text-xs font-medium">{t("Ключ API")}</div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <code data-testid="api-key" className="min-w-0 flex-1 truncate rounded-md border border-border bg-muted/50 px-2 py-1 font-mono text-[11px]">
-                    {showKey ? s.apiKey : "•".repeat(24)}
-                  </code>
-                  <Button id="btn-api-key-show" size="sm" variant="outline" className="h-7 px-2 text-[11px]" onClick={() => setShowKey((v) => !v)}>
-                    {showKey ? t("Скрыть") : t("Показать")}
-                  </Button>
-                  <Button id="btn-api-key-copy" size="sm" variant="outline" className="h-7 px-2 text-[11px]" onClick={() => copyText(s.apiKey)}>
-                    {t("Копировать")}
-                  </Button>
-                  <Button id="btn-api-key-new" size="sm" variant="outline" className="h-7 px-2 text-[11px]" onClick={() => void regenKey()}>
-                    {t("Создать заново")}
-                  </Button>
-                </div>
-                <p className="text-[11px] leading-relaxed text-muted-foreground">{t("Описание методов — в файле docs/API.md в папке программы.")}</p>
               </div>
             )}
           </Section>
@@ -627,7 +743,7 @@ export function SettingsSection({ state, refresh, settingsIntent }: SettingsSect
             </div>
           </Section>
 
-          <Section id="settings-network-disks" title={t("Сетевые и съёмные диски")}>
+          <Section id="settings-network-disks" title={t("Сетевые и съёмные диски")} className="md:col-span-2">
             <SettingSwitch
               id="setting-watch-network"
               label={t("Слежение за изменениями по умолчанию")}
@@ -717,7 +833,58 @@ export function SettingsSection({ state, refresh, settingsIntent }: SettingsSect
             </div>
           </Section>
 
-          <Section id="settings-monitoring-thresholds" title={t("Пороги занятости")}>
+          <Section id="settings-monitoring-auto-analysis" title={t("Автоанализ места")}>
+            <SettingSwitch
+              id="setting-auto-analysis"
+              label={t("Фоновый анализ места")}
+              hint={t("Диски анализируются по очереди в фоне — по одному, в медленном режиме, чтобы не мешать работе.")}
+              checked={s.autoAnalysisEnabled}
+              busy={savingKey === "autoAnalysisEnabled"}
+              onChange={(v) => patch("autoAnalysisEnabled", { autoAnalysisEnabled: v })}
+            />
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                {t("Запускать при изменении объёма на")}{" "}<InfoHint id="hint-setting-auto-analysis-change" content={t("Насколько сильно должен измениться объём данных на диске, чтобы запустить автоанализ.")} />
+              </div>
+              <div className="flex items-center gap-2">
+                {savingKey === "autoAnalysisMinChangeGb" && <Spinner className="h-3 w-3" />}
+                <Input
+                  id="setting-auto-analysis-change"
+                  type="number"
+                  min={1}
+                  max={1000}
+                  value={s.autoAnalysisMinChangeGb}
+                  onChange={(e) => setLocal({ ...s, autoAnalysisMinChangeGb: Number(e.target.value) })}
+                  onBlur={() => patch("autoAnalysisMinChangeGb", { autoAnalysisMinChangeGb: s.autoAnalysisMinChangeGb })}
+                  className="h-8 w-20 text-xs"
+                  aria-label={t("Порог изменения объёма, гигабайты")}
+                />
+                <span className="w-8 text-[11px] text-muted-foreground">{t("ГБ")}</span>
+              </div>
+            </div>
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                {t("Предел нагрузки")}{" "}<InfoHint id="hint-setting-auto-analysis-load" content={t("Максимальная доля процессора для фонового анализа (в практике ниже: анализ идёт одним потоком с паузами).")} />
+              </div>
+              <div className="flex items-center gap-2">
+                {savingKey === "autoAnalysisMaxLoadPercent" && <Spinner className="h-3 w-3" />}
+                <Input
+                  id="setting-auto-analysis-load"
+                  type="number"
+                  min={2}
+                  max={50}
+                  value={s.autoAnalysisMaxLoadPercent}
+                  onChange={(e) => setLocal({ ...s, autoAnalysisMaxLoadPercent: Number(e.target.value) })}
+                  onBlur={() => patch("autoAnalysisMaxLoadPercent", { autoAnalysisMaxLoadPercent: s.autoAnalysisMaxLoadPercent })}
+                  className="h-8 w-20 text-xs"
+                  aria-label={t("Предел нагрузки фонового анализа, проценты")}
+                />
+                <span className="w-8 text-[11px] text-muted-foreground">{t("%")}</span>
+              </div>
+            </div>
+          </Section>
+              <BackgroundSection settings={s} savingKey={savingKey} patch={patch} />
+          <Section id="settings-monitoring-thresholds" title={t("Пороги занятости")} className="md:col-span-2">
             <div className="flex items-center justify-between gap-3">
               <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
                 {t("Жёлтый — «внимание»")}{" "}{" "}<InfoHint id="hint-setting-usage-warn" content={t("Занятость выше порога считается «вниманием»: жёлтые бейджи, бары и кольца. Дефолт 70 %.")} />
@@ -826,6 +993,14 @@ export function SettingsSection({ state, refresh, settingsIntent }: SettingsSect
                 />
               </div>
             </div>
+            <SettingSwitch
+              id="setting-keep-previous-year"
+              label={t("Хранить прошлый год истории и журнала")}
+              hint={t("Дневная история занятости и журнал событий хранятся за прошлый и текущий календарный год; карты позволяют переключать год. Если выключить, останется только текущий год.")}
+              checked={s.keepPreviousYear}
+              busy={savingKey === "keepPreviousYear"}
+              onChange={(v) => patch("keepPreviousYear", { keepPreviousYear: v })}
+            />
           </Section>
 
           <Section id="settings-data-storage" title={t("Хранилище")}>
@@ -837,6 +1012,7 @@ export function SettingsSection({ state, refresh, settingsIntent }: SettingsSect
           <BackupPanel local={local} patch={patch} savingKey={savingKey} />
 
           {/* опасное действие — визуально отделено боксом */}
+          <HiddenDisksSection />
           <Section id="settings-data-danger" title={t("Опасная зона")}>
             <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2.5" id="settings-danger-zone">
               <div className="min-w-0">
@@ -854,18 +1030,12 @@ export function SettingsSection({ state, refresh, settingsIntent }: SettingsSect
           </>
         )}
 
-        {view === "service" && (
-          <div id="settings-service-panel">
-            <ServicePanel settings={s} savingKey={savingKey} patch={patch} />
-          </div>
-        )}
-
         {view === "pack" && <PackPanel refresh={refresh} />}
 
         {view === "about" && (
           <>
         {/* ── О программе: версия, автор, лицензия, обновления, GitHub ── */}
-          <Section id="settings-about-program" title={t("Программа")}>
+          <Section id="settings-about-program" title={t("Программа")} className="md:col-span-2">
             <div className="flex flex-wrap items-center gap-3 rounded-xl border border-border bg-muted/25 px-4 py-3" id="settings-about-card">
               <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-success/10">
                 <HardDrive className="h-6 w-6 text-success" />
@@ -895,53 +1065,107 @@ export function SettingsSection({ state, refresh, settingsIntent }: SettingsSect
             </div>
           </Section>
 
-          <Section id="settings-about-update" title={t("Обновления")}>
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-muted/25 px-3 py-2.5" id="settings-update-row">
-              <div className="min-w-0">
-                <div className="text-xs font-medium">{t("Проверка обновлений")}</div>
-                <div className="mt-0.5 text-[11px] text-muted-foreground" id="settings-update-status">
+          <Section id="settings-about-update" title={t("Обновления")} className="md:col-span-2">
+            <div className="flex flex-wrap items-start justify-between gap-3 rounded-xl border border-border bg-muted/25 px-3.5 py-3" id="settings-update-row">
+              <div className="min-w-0 flex-1">
+                <div className="text-xs font-semibold">{t("Проверка обновлений")}</div>
+                <div className="mt-1 text-[11px] leading-relaxed text-muted-foreground" id="settings-update-status">
                   {upd === null && t("Сверить установленную версию с последним релизом на GitHub")}
                   {upd?.state === "checking" && (
                     <span className="inline-flex items-center gap-1.5"><Spinner className="h-3 w-3" />{t("Проверяем…")}</span>
                   )}
                   {upd?.state === "latest" && <span className="font-medium text-success">{t("Установлена последняя версия")}</span>}
                   {upd?.state === "available" && (
-                    <span className="font-medium text-warning">
-                      {t("Доступна новая версия")}{" "}{upd.tag}
-                      <button
-                        id="btn-settings-update-open"
-                        type="button"
-                        className="ml-2 underline underline-offset-2 hover:text-foreground"
-                        onClick={() => void openUrl(upd.url)}
-                      >
-                        {t("Открыть страницу релиза")}
-                      </button>
-                      <Button
-                        id="btn-settings-update-install"
-                        size="sm"
-                        disabled={installing}
-                        onClick={() => void installUpdate()}
-                        className="ml-2 gap-1.5"
-                      >
-                        {installing ? <Spinner className="h-3.5 w-3.5" /> : <Download className="h-3.5 w-3.5" />}
-                        {installing ? t("Скачиваем…") : t("Скачать и установить")}</Button>
+                    <span className="inline-flex flex-wrap items-center gap-x-2 gap-y-1">
+                      <span className="font-medium text-warning">
+                        {t("Доступна новая версия")}{" "}{upd.tag}
+                      </span>
+                      {upd.source === "local" ? (
+                        <Badge variant="success">{t("Локальный установщик")}</Badge>
+                      ) : (
+                        <button
+                          id="btn-settings-update-open"
+                          type="button"
+                          className="underline underline-offset-2 hover:text-foreground"
+                          onClick={() => void openUrl(upd.url)}
+                        >
+                          {t("Открыть страницу релиза")}
+                        </button>
+                      )}
                     </span>
                   )}
                   {upd?.state === "error" && <span className="text-destructive">{t("Не удалось проверить обновления")} — {upd.err}</span>}
                 </div>
               </div>
-              <Button id="btn-settings-check-update" variant="outline" size="sm" onClick={() => void checkUpdate()} disabled={upd?.state === "checking"} className="gap-1.5">
-                {upd?.state === "checking" ? <Spinner className="h-3.5 w-3.5" /> : <RefreshCw className="h-3.5 w-3.5" />}
-                {t("Проверить обновления")}</Button>
+              <div className="flex shrink-0 flex-wrap items-center gap-2">
+                {upd?.state === "available" && (
+                  <Button
+                    id="btn-settings-update-install"
+                    size="sm"
+                    disabled={installing}
+                    onClick={() => void installUpdate()}
+                    className="gap-1.5 whitespace-nowrap"
+                  >
+                    {installing ? <Spinner className="h-3.5 w-3.5" /> : <Download className="h-3.5 w-3.5" />}
+                    {installing ? t("Скачиваем…") : t("Скачать и установить")}
+                  </Button>
+                )}
+                <Button id="btn-settings-check-update" variant="outline" size="sm" onClick={() => void checkUpdate()} disabled={upd?.state === "checking"} className="gap-1.5 whitespace-nowrap">
+                  {upd?.state === "checking" ? <Spinner className="h-3.5 w-3.5" /> : <RefreshCw className="h-3.5 w-3.5" />}
+                  {t("Проверить обновления")}
+                </Button>
+              </div>
             </div>
             <SettingSwitch
               id="setting-auto-update-check"
               label={t("Проверять обновления автоматически")}
-              hint={t("Раз в час. Если вышла новая версия, в строке состояния появится значок загрузки.")}
+              hint={t("Раз в час. Если вышла новая версия, в строке состояния появится значок загрузки. При указанной папке обновлений установщики из неё ставятся автоматически.")}
               checked={local.autoUpdateCheck}
               busy={savingKey === "autoUpdateCheck"}
               onChange={(v) => void patch("autoUpdateCheck", { autoUpdateCheck: v })}
             />
+            <div className="space-y-2 rounded-xl border border-border bg-muted/20 p-3.5" id="settings-update-folder-block">
+              <div className="text-xs font-medium">{t("Локальная папка обновлений")}</div>
+              <p className="text-[11px] leading-relaxed text-muted-foreground">
+                {t("Укажите папку с установщиками DiskWarden-Setup-<версия>.exe. Программа следит за ней и сама ставит более новые версии без запроса прав администратора.")}
+              </p>
+              <div className="flex flex-wrap items-center gap-2">
+                <Input
+                  id="setting-update-folder"
+                  className="min-w-0 flex-1 font-mono text-xs"
+                  placeholder={t("Папка с установщиками обновлений")}
+                  value={local.updateFolder ?? ""}
+                  onChange={(e) => setLocal((x) => ({ ...x, updateFolder: e.target.value }))}
+                  onBlur={(e) => {
+                    const v = e.target.value.trim();
+                    if (v !== (state.settings.updateFolder ?? "")) void patch("updateFolder", { updateFolder: v });
+                  }}
+                />
+                <Button
+                  id="btn-update-folder-pick"
+                  variant="outline"
+                  size="sm"
+                  className="shrink-0 gap-1.5 whitespace-nowrap"
+                  onClick={async () => {
+                    const p = await pickFolder();
+                    if (p) await patch("updateFolder", { updateFolder: p });
+                  }}
+                >
+                  <FolderOpen className="h-3.5 w-3.5" />
+                  {t("Выбрать папку")}
+                </Button>
+                <Button
+                  id="btn-update-folder-save"
+                  variant="outline"
+                  size="sm"
+                  className="shrink-0 whitespace-nowrap"
+                  disabled={savingKey === "updateFolder"}
+                  onClick={() => void patch("updateFolder", { updateFolder: (local.updateFolder ?? "").trim() })}
+                >
+                  {t("Сохранить")}
+                </Button>
+              </div>
+            </div>
             <div className="grid gap-3 sm:grid-cols-2" id="settings-support-banners">
               <div className="flex flex-col items-start gap-2 rounded-xl border border-warning/25 bg-warning/5 p-3" id="settings-banner-star">
                 <div className="flex items-center gap-1.5 text-xs font-medium"><Star className="h-3.5 w-3.5 text-warning" />{t("Поддержать проект")}</div>
@@ -951,22 +1175,10 @@ export function SettingsSection({ state, refresh, settingsIntent }: SettingsSect
                   variant="outline"
                   size="sm"
                   className="mt-auto gap-1.5 border-warning/40 text-warning hover:bg-warning/10 hover:text-warning"
-                  onClick={() => void openUrl(`${GH_REPO_URL}/stargazers`)}
+                  onClick={() => void openUrl(GH_REPO_URL)}
                 >
                   <Star className="h-3.5 w-3.5" />
                   {t("Поставить звезду")}</Button>
-              </div>
-              <div className="flex flex-col items-start gap-2 rounded-xl border border-success/25 bg-success/5 p-3" id="settings-banner-donate">
-                <div className="flex items-center gap-1.5 text-xs font-medium"><Heart className="h-3.5 w-3.5 text-success" />{t("Поддержать автора")}</div>
-                <div className="text-[11px] text-muted-foreground">{t("Донат — добровольная помощь автору, программа остаётся бесплатной.")}</div>
-                <Button
-                  id="btn-settings-donate"
-                  size="sm"
-                  className="mt-auto gap-1.5"
-                  onClick={() => void openUrl(SPONSOR_URL)}
-                >
-                  <Heart className="h-3.5 w-3.5" />
-                  {t("Задонатить")}</Button>
               </div>
             </div>
           </Section>
@@ -985,5 +1197,59 @@ export function SettingsSection({ state, refresh, settingsIntent }: SettingsSect
         />
       )}
     </div>
+  );
+}
+// Скрытые и отключённые устройства: список запомненных носителей с удалением.
+// Идентификация носителя — файл-маркер в корне (DiskWarden.diskid), серийник,
+// модель+ФС+объём: смена буквы диска не создаёт новое устройство.
+type HiddenDiskInfo = { id: string; name: string; target: string; kind: string; hidden?: boolean; connected?: boolean };
+
+function HiddenDisksSection() {
+  const [disks, setDisks] = useState<HiddenDiskInfo[]>([]);
+  const [busy, setBusy] = useState<string | null>(null);
+  const load = useCallback(async () => {
+    try {
+      const r = await fetchJson<HiddenDiskInfo[]>("/api/disks");
+      if (Array.isArray(r)) setDisks(r);
+    } catch { /* панель молчит без данных */ }
+  }, []);
+  useEffect(() => { void load(); }, [load]);
+  const hidden = disks.filter((d) => d.hidden || d.connected === false);
+  if (hidden.length === 0) return null;
+  const del = async (id: string) => {
+    setBusy(id);
+    try {
+      await fetchJsonOk("/api/disks/remembered", {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id }),
+      });
+      toast({ title: t("Устройство удалено из списка") });
+      await load();
+    } catch (e) {
+      toast({ title: t("Не удалось удалить"), description: (e as Error).message });
+    } finally {
+      setBusy(null);
+    }
+  };
+  return (
+    <Section id="settings-data-hidden" title={t("Скрытые и отключённые устройства")}>
+      <p className="text-[11px] text-muted-foreground">
+        {t("Скрытые разделы и отключённые устройства. Носитель узнаётся по файлу-маркеру в корне, серийнику и модели — смена буквы диска не создаёт новое устройство.")}
+      </p>
+      <div className="space-y-1.5">
+        {hidden.map((d) => (
+          <div key={d.id} className="flex items-center gap-2 rounded-lg border px-2.5 py-1.5 text-xs">
+            <span className="min-w-0 flex-1 truncate">
+              {d.name} <span className="text-muted-foreground">· {d.target}</span>
+            </span>
+            <Button id={`btn-hidden-del-${d.id}`} variant="outline" size="sm" disabled={busy === d.id} onClick={() => void del(d.id)}>
+              <Trash2 className="h-3.5 w-3.5" />
+              {t("Удалить")}
+            </Button>
+          </div>
+        ))}
+      </div>
+    </Section>
   );
 }

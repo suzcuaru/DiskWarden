@@ -107,15 +107,24 @@ fn norm_host(host: &str) -> String {
     host.trim().trim_start_matches('\\').trim_end_matches('/').to_string()
 }
 
-/// Добавить/обновить учётные данные сервера; test=true — проверить подключение к \\host\IPC$.
-pub fn store(host: &str, user: &str, password: &str, test: bool) -> Result<(), String> {
+/// Добавить/обновить учётные данные сервера; test=true — проверить подключение
+/// к \\host\IPC$. Сервер можно не указывать: такая запись становится запасной
+/// для всех сетевых ресурсов. Возвращаемое Ok — предупреждение для интерфейса
+/// (пустая строка = проверка прошла или не требовалась). Неудачная проверка
+/// подключения НЕ отменяет сохранение: запись всё равно может пригодиться.
+pub fn store(host: &str, user: &str, password: &str, test: bool) -> Result<String, String> {
     let host = norm_host(host);
     let user = user.trim().to_string();
-    if host.is_empty() || user.is_empty() || password.is_empty() {
-        return Err("Укажите сервер, логин и пароль".into());
+    if user.is_empty() || password.is_empty() {
+        return Err("Укажите логин и пароль учётной записи".into());
     }
-    if test {
-        connect_unc(&format!("\\\\{}\\IPC$", host), &user, password)?;
+    let mut warning = String::new();
+    if host.is_empty() {
+        warning = "Запись сохранена без сервера — будет применяться как запасная для всех сетевых ресурсов.".into();
+    } else if test {
+        if let Err(e) = connect_unc(&format!("\\\\{}\\IPC$", host), &user, password) {
+            warning = format!("Запись сохранена, но подключение проверить не удалось: {e}");
+        }
     }
     let mut list = load();
     if let Some(c) = list.iter_mut().find(|c| c.host.eq_ignore_ascii_case(&host)) {
@@ -124,7 +133,8 @@ pub fn store(host: &str, user: &str, password: &str, test: bool) -> Result<(), S
     } else {
         list.push(Cred { host: host.clone(), user, pass: password.to_string() });
     }
-    save(&list)
+    save(&list)?;
+    Ok(warning)
 }
 
 pub fn remove(host: &str) {
@@ -208,6 +218,12 @@ fn creds_for(server: &str) -> Option<Cred> {
     None
 }
 
+/// Учётная запись, закреплённая за сервером (прямое совпадение или запомненное
+/// с прошлого успешного подключения). None — запись не задана/не подобрана.
+pub fn pinned_user(server: &str) -> Option<String> {
+    creds_for(server).map(|c| c.user)
+}
+
 /// Подключиться к UNC-пути с сохранёнными данными. Нет данных — обычный доступ.
 /// Учётных записей может быть несколько: сначала пробуем подобранную по имени
 /// (или запомненную с прошлого раза), если не подошла — перебираем остальные
@@ -234,7 +250,9 @@ pub fn ensure_connection(target: &str) -> Result<(), String> {
         creds.retain(|c| !c.host.eq_ignore_ascii_case(&first.host));
         order.push(first);
     }
-    order.extend(creds);
+    // именованные записи — по порядку сохранения, запись без сервера — последней
+    order.extend(creds.iter().filter(|c| !c.host.is_empty()).cloned());
+    order.extend(creds.iter().filter(|c| c.host.is_empty()).cloned());
     let mut last_err = String::new();
     for cred in order {
         match connect_unc(&format!("\\\\{}\\IPC$", server), &cred.user, &cred.pass) {

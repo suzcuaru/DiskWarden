@@ -188,7 +188,8 @@ fn serve_bytes(rel: &str, data: Vec<u8>, mime: &'static str) -> Response<Vec<u8>
     if immutable {
         b = b.header("Cache-Control", "public, max-age=31536000, immutable");
     } else if rel.ends_with(".html") {
-        b = b.header("Cache-Control", "no-cache");
+        b = b// no-store (не no-cache!): после обновления WebView2 мог показать старую кэшированную страницу
+            .header("Cache-Control", "no-store");
     }
     b.body(data).unwrap()
 }
@@ -206,7 +207,7 @@ fn serve_file(_ui_dir: &Path, file: &Path, is_html: bool) -> Response<Vec<u8>> {
             if immutable {
                 b = b.header("Cache-Control", "public, max-age=31536000, immutable");
             } else if is_html {
-                b = b.header("Cache-Control", "no-cache");
+                b = b.header("Cache-Control", "no-store");
             }
             b.body(data).unwrap()
         }

@@ -6,14 +6,16 @@
 
 import { t } from "@/lib/i18n";
 import { capFirst } from "@/lib/utils";
+import { categorize, type CatAgg } from "@/lib/space-ext";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { ArrowLeft, Brush, Info, PieChart, X } from "lucide-react";
+import { ArrowLeft, Brush, Info, PieChart, Settings2, Trash2, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { fmtBytes } from "@/lib/format";
 import { fetchJson, fetchJsonOk } from "@/lib/client-api";
-import { InfoHint } from "../../custom-tooltip";
+import { toast } from "@/hooks/use-toast";
+import { CustomTooltip, InfoHint } from "../../custom-tooltip";
 import { ErrorState, LoadingRows, OsIcon, PageHeader, Panel, RingGaugeCenter, BarSep, alertOutline, detectOs, diskAlertLevel } from "../../ui-kit";
 import { ACTIVITY_POLL_MS, ActivityMiniChart, Range, trimActivityWindow } from "./charts";
 import { Fact } from "./bits";
@@ -24,6 +26,7 @@ import { DiskRulesBlock } from "./rules-block";
 import { SpaceAnalyzerDialog } from "../space-analyzer";
 import { JunkModal } from "../cleanup/junk-modal";
 import type { ActivityPoint, DiskDetailsDTO, StateDTO, TempPoint } from "@/lib/types";
+
 interface DiskSectionProps {
   state: StateDTO;
   diskId: string;
@@ -37,6 +40,9 @@ interface DiskSectionProps {
  * Вкладка конкретного диска: открывается по клику на карточку в обзоре.
  * Обзор — базовый экран; «Сведения» открывают боковую панель справа.
  */
+// Кэш подробностей диска: вкладка открывается мгновенно из кэша (@880)
+const detailsCache = new Map<string, import("@/lib/types").DiskDetailsDTO>();
+
 export function DiskSection({ state, diskId, onBack, refresh, rulesReload }: DiskSectionProps) {
   const [range, setRange] = useState<Range>("day");
   const [details, setDetails] = useState<DiskDetailsDTO | null>(null);
@@ -45,10 +51,54 @@ export function DiskSection({ state, diskId, onBack, refresh, rulesReload }: Dis
   const [histLoading, setHistLoading] = useState(true);
   // боковая панель «Сведения» (полная информация и SMART)
   const [detailsOpen, setDetailsOpen] = useState(false);
+  // меню «Управление» у скрытого диска: выпадающий список с удалением устройства
+  const [manageOpen, setManageOpen] = useState(false);
+  const [deletingHidden, setDeletingHidden] = useState(false);
+  // donut «занято по типам» — из сохранённого анализа места; пусто → панель скрыта
+  const [typeCats, setTypeCats] = useState<CatAgg[]>([]);
+  const [typeInfo, setTypeInfo] = useState<{ total: number; scannedAt: number } | null>(null);
+  const [typeLoading, setTypeLoading] = useState(false);
+  // перезагрузка статистики типов после анализа/очистки или открытия панели
+  const [typeRev, setTypeRev] = useState(0);
+  // кэш по диску: повторное открытие drawer — мгновенно, с фоновым уточнением
+  const typeCacheRef = useRef<Map<string, { cats: CatAgg[]; info: { total: number; scannedAt: number } | null }>>(new Map());
+  //.prefetch сразу при открытии вкладки диска — панель типов в drawer появляется мгновенно
+  useEffect(() => {
+    if (!diskId) return;
+    const cached = typeCacheRef.current.get(diskId);
+    if (cached) {
+      setTypeCats(cached.cats);
+      setTypeInfo(cached.info);
+      setTypeLoading(cached.cats.length === 0);
+    } else {
+      setTypeCats([]); setTypeInfo(null); setTypeLoading(true);
+    }
+    let alive = true;
+    void (async () => {
+      try {
+        const res = await fetchJson<{ extStats?: { ext: string; bytes: number; files: number }[]; scannedAt?: number }>(`/api/space/result?diskId=${encodeURIComponent(diskId)}`, { cache: "no-store" });
+        if (!alive) return;
+        const cats = res ? categorize(res.extStats ?? []) : [];
+        const total = res ? (res.extStats ?? []).reduce((a, e) => a + e.bytes, 0) : 0;
+        const info = cats.length > 0 && res ? { total, scannedAt: res.scannedAt ?? 0 } : null;
+        typeCacheRef.current.set(diskId, { cats, info });
+        setTypeCats(cats); setTypeInfo(info);
+      } catch {
+        if (alive && !cached) { setTypeCats([]); setTypeInfo(null); }
+      } finally {
+        if (alive) setTypeLoading(false);
+      }
+    })();
+    return () => { alive = false; };
+  }, [diskId, typeRev, detailsOpen]);
   // «Анализ места»: модалка вместо отдельного окна
   const [spaceOpen, setSpaceOpen] = useState(false);
   // «Очистка мусора»: модалка поверх вкладки диска (скан → выбор → удаление)
   const [junkOpen, setJunkOpen] = useState(false);
+  const handleChanged = useCallback(() => {
+    setTypeRev((v) => v + 1);
+    void refresh();
+  }, [refresh]);
 
   const disk = useMemo(() => state.disks.find((d) => d.id === diskId) ?? null, [state.disks, diskId]);
 
@@ -91,29 +141,35 @@ export function DiskSection({ state, diskId, onBack, refresh, rulesReload }: Dis
     let lastTempT = 0;
     // первый ответ заменяет ряд, остальные — дополняют (другой диск не смешивается)
     let appendable = false;
+    // нагрузка и температура грузятся параллельно — быстрее первый рендер графиков
+    const loadAct = async () => {
+      const q = lastT ? `?since=${lastT}` : "";
+      const d = await fetchJson<{ points: ActivityPoint[] }>(`/api/disks/${diskId}/activity${q}`);
+      if (cancelled || !d?.points?.length) return;
+      const fresh = d.points.filter((p) => p.t > lastT);
+      if (!fresh.length) return;
+      lastT = fresh[fresh.length - 1].t;
+      setActivity((prev) => {
+        const continues = appendable && prev.length > 0 && fresh[0].t > prev[prev.length - 1].t;
+        return trimActivityWindow(continues ? [...prev, ...fresh] : fresh, Date.now());
+      });
+      appendable = true;
+    };
+    const loadTemp = async () => {
+      // температура пишется тем же сэмплером, что и нагрузка (плотные точки за сутки)
+      const tq = lastTempT ? `?since=${lastTempT}` : "";
+      const tp = await fetchJson<{ points: TempPoint[] }>(`/api/disks/${diskId}/temps${tq}`);
+      if (cancelled || !tp?.points?.length) return;
+      const tf = tp.points.filter((p) => p.t > lastTempT);
+      if (!tf.length) return;
+      lastTempT = tf[tf.length - 1].t;
+      setTemps((prev) => [...prev, ...tf].slice(-1500));
+    };
     const load = async () => {
       if (inFlight || document.hidden) return;
       inFlight = true;
       try {
-        const q = lastT ? `?since=${lastT}` : "";
-        const d = await fetchJson<{ points: ActivityPoint[] }>(`/api/disks/${diskId}/activity${q}`);
-        if (cancelled || !d?.points?.length) return;
-        const fresh = d.points.filter((p) => p.t > lastT);
-        if (!fresh.length) return;
-        lastT = fresh[fresh.length - 1].t;
-        setActivity((prev) => {
-          const continues = appendable && prev.length > 0 && fresh[0].t > prev[prev.length - 1].t;
-          return trimActivityWindow(continues ? [...prev, ...fresh] : fresh, Date.now());
-        });
-        appendable = true;
-        // температура пишется тем же сэмплером, что и нагрузка (плотные точки за сутки)
-        const tq = lastTempT ? `?since=${lastTempT}` : "";
-        const tp = await fetchJson<{ points: TempPoint[] }>(`/api/disks/${diskId}/temps${tq}`);
-        if (cancelled || !tp?.points?.length) return;
-        const tf = tp.points.filter((p) => p.t > lastTempT);
-        if (!tf.length) return;
-        lastTempT = tf[tf.length - 1].t;
-        setTemps((prev) => [...prev, ...tf].slice(-1500));
+        await Promise.all([loadAct(), loadTemp()]);
       } catch {
         /* сэмплер мог ещё не подготовить данные */
       } finally {
@@ -134,21 +190,11 @@ export function DiskSection({ state, diskId, onBack, refresh, rulesReload }: Dis
     };
   }, [disk, diskId]);
 
-  // полные сведения диска — грузятся один раз на диск (и по «Повторить»);
+  // полные сведения диска — грузит ОДИН эффект ниже (fetch с ?range= возвращает полный DTO);
   // смена диапазона истории вкладку не перезагружает
   useEffect(() => {
-    let cancelled = false;
-    setDetails(null);
+    setDetails(detailsCache.get(diskId) ?? null);
     setNotFound(false);
-    fetchJsonOk<DiskDetailsDTO>(`/api/disks/${diskId}`).then((d) => {
-      if (!cancelled) {
-        if (d && d.id) setDetails(d);
-        else setNotFound(true);
-      }
-    });
-    return () => {
-      cancelled = true;
-    };
   }, [diskId, attempt]);
 
   // «тихая» перезагрузка: после очистки, удаления в анализе места или сработавшего правила
@@ -179,12 +225,19 @@ export function DiskSection({ state, diskId, onBack, refresh, rulesReload }: Dis
     setHistLoading(true);
     fetchJsonOk<DiskDetailsDTO>(`/api/disks/${diskId}?range=${range}`).then((d) => {
       if (cancelled || !d || !d.id) {
-        if (!cancelled) setHistLoading(false);
+        if (!cancelled) {
+          setHistLoading(false);
+          setDetails((prev) => {
+            if (prev === null) setNotFound(true);
+            return prev;
+          });
+        }
         return;
       }
       const full = fullReload.current;
       fullReload.current = false;
       setDetails((prev) => (prev === null || full ? d : { ...prev, history: d.history }));
+        if (full) detailsCache.set(diskId, d);
       setHistLoading(false);
     });
     return () => {
@@ -205,6 +258,25 @@ export function DiskSection({ state, diskId, onBack, refresh, rulesReload }: Dis
       </div>
     );
   }
+
+  // удалить скрытое (запомненное) устройство из списка — как в настройках, «Скрытые и отключённые»
+  const deleteHidden = useCallback(async () => {
+    setDeletingHidden(true);
+    try {
+      await fetchJsonOk("/api/disks/remembered", {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: disk.id }),
+      });
+      toast({ title: t("Устройство удалено из списка") });
+      await refresh();
+      onBack();
+    } catch (e) {
+      toast({ title: t("Не удалось удалить"), description: (e as Error).message });
+    } finally {
+      setDeletingHidden(false);
+    }
+  }, [disk.id, refresh, onBack]);
 
   // скрытый (запомненный, но не подключённый) диск: действия недоступны, оставляем только «Сведения»
   const offline = disk.connected === false;
@@ -247,6 +319,41 @@ export function DiskSection({ state, diskId, onBack, refresh, rulesReload }: Dis
               <Info className="h-3.5 w-3.5" />
               <span className="hidden md:inline">{t("Сведения")}</span>
             </Button>
+            {disk.hidden && (
+              <div className="relative">
+                <Button
+                  id="btn-disk-manage"
+                  variant="bare"
+                  size="sm"
+                  className="gap-1.5"
+                  aria-haspopup="menu"
+                  aria-expanded={manageOpen}
+                  onClick={() => setManageOpen((v) => !v)}
+                >
+                  <Settings2 className="h-3.5 w-3.5" />
+                  <span className="hidden md:inline">{t("Управление")}</span>
+                </Button>
+                {manageOpen && (
+                  <>
+                    {/* прозрачная подложка: клик вне меню закрывает его */}
+                    <button type="button" aria-hidden tabIndex={-1} className="fixed inset-0 z-40 cursor-default" onClick={() => setManageOpen(false)} />
+                    <div id="menu-disk-manage" role="menu" className="absolute right-0 top-full z-50 mt-1 w-56 overflow-hidden rounded-xl border border-border bg-popover p-1.5 shadow-2xl animate-in fade-in zoom-in-95 duration-150">
+                      <button
+                        type="button"
+                        role="menuitem"
+                        id="btn-hidden-disk-delete"
+                        disabled={deletingHidden}
+                        onClick={() => void deleteHidden()}
+                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-destructive transition-colors hover:bg-destructive/10 disabled:opacity-50"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        {t("Удалить устройство")}
+                      </button>
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
           </>
         }
       />
@@ -277,6 +384,9 @@ export function DiskSection({ state, diskId, onBack, refresh, rulesReload }: Dis
               <Fact label={t("Файловая система")} mono value={disk.fileSystem || "—"} />
               {disk.kind === "network" && (
                 <Fact label={t("Протокол")} mono value={`${details?.protocol ?? disk.protocol ?? "SMB"}${disk.latencyMs > 0 ? ` · ${disk.latencyMs.toFixed(1)} ${t("мс")}` : ""}`} />
+              )}
+              {disk.kind === "network" && (
+                <Fact label={t("Учётная запись")} value={(details?.credUser ?? disk.credUser) || t("Не задана")} />
               )}
               <Fact label={t("Серийный номер")} mono wrap copy value={(disk.serialNumber ?? details?.serialNumber) || "—"} />
             </div>
@@ -317,7 +427,7 @@ export function DiskSection({ state, diskId, onBack, refresh, rulesReload }: Dis
             {details.driveLife && <DriveLifeBlock life={details.driveLife} driveType={details.driveType} temperatureC={details.temperatureC} />}
 
             {/* графики и история — перенесены из «Истории» в обзор */}
-            <DiskHistoryTab details={details} disk={disk} activity={activity} temps={temps} range={range} setRange={setRange} loading={histLoading} pollActivitySec={pollActivitySec} />
+            <DiskHistoryTab details={details} disk={disk} activity={activity} temps={temps} range={range} setRange={setRange} loading={histLoading} pollActivitySec={pollActivitySec} keepPreviousYear={state.settings.keepPreviousYear !== false} />
 
             <DiskRulesBlock diskId={diskId} diskTarget={disk.target} refresh={refresh} reloadSignal={rulesReload} />
           </>
@@ -354,9 +464,8 @@ export function DiskSection({ state, diskId, onBack, refresh, rulesReload }: Dis
             </div>
             <div className="app-scroll min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain p-4">
               {details && (
-                <Panel title={t("Подробная информация")} bodyClassName="space-y-3">
+                <Panel title={t("Подробная информация")} bodyClassName="space-y-2.5">
                   <div className="grid grid-cols-1 gap-x-5 gap-y-2.5 sm:grid-cols-2">
-                    <Fact label={t("Путь")} mono wrap value={details.target} className="sm:col-span-2" />
                     <Fact label={t("Модель")} mono copy value={details.model || "—"} />
                     <Fact label={t("Тип носителя")} value={driveTypeLabel(details.driveType)} />
                     <Fact label={t("Файловая система")} mono value={details.fileSystem || "—"} />
@@ -364,14 +473,85 @@ export function DiskSection({ state, diskId, onBack, refresh, rulesReload }: Dis
                     {details.kind === "network" && (
                       <Fact label={t("Протокол")} mono value={`${details.protocol ?? disk.protocol ?? "SMB"}${disk.latencyMs > 0 ? ` · ${disk.latencyMs.toFixed(1)} ${t("мс")}` : ""}`} />
                     )}
+                    {details.kind === "network" && (
+                      <Fact label={t("Учётная запись")} value={details.credUser || t("Не задана")} />
+                    )}
                     <Fact label={t("Всего")} mono value={fmtBytes(details.totalBytes, 1)} />
                     <Fact label={t("Занято")} mono value={`${fmtBytes(details.usedBytes, 1)} (${details.usagePercent.toFixed(1)} %)`} />
                     <Fact label={t("Свободно")} mono value={fmtBytes(details.freeBytes, 1)} />
                     {details.temperatureC !== null && <Fact label={t("Температура")} mono value={`${details.temperatureC} °C`} />}
                     {details.driveLife?.lifeLeftPercent != null && <Fact label={t("Остаток ресурса")} mono value={`${details.driveLife.lifeLeftPercent} %`} />}
+                    <Fact label={t("Путь")} mono wrap value={details.target} />
                   </div>
                 </Panel>
               )}
+              {details && typeLoading && typeCats.length === 0 && (
+                <Panel title={t("Занято по типам файлов")} bodyClassName="space-y-3">
+                  <div className="animate-pulse space-y-2">
+                    <div className="h-4 w-full rounded-md bg-muted" />
+                    <div className="grid min-w-0 grid-cols-1 gap-y-2 sm:grid-cols-2">
+                      {[0, 1, 2, 3, 4, 5].map((i) => (
+                        <div key={i} className="h-3.5 rounded bg-muted" style={{ width: (88 - i * 7) + "%" }} />
+                      ))}
+                    </div>
+                  </div>
+                </Panel>
+              )}
+              {details && typeCats.length > 0 && typeInfo && (() => {
+                // полоса scaled to full disk capacity: свободное место остаётся пустым
+                const diskTotal = details.totalBytes > 0 ? details.totalBytes : (disk?.totalBytes ?? typeInfo.total);
+                const base = diskTotal > 0 ? diskTotal : 1;
+                let off = 0;
+                return (
+                <Panel title={t("Занято по типам файлов")} bodyClassName="space-y-3">
+                  <div className="relative h-4 w-full rounded-md bg-muted" data-testid="disk-type-bar">
+                    {typeCats.map((c) => {
+                      const pct = Math.min(100, (c.bytes / base) * 100);
+                      const left = off;
+                      off += pct;
+                      return (
+                        <CustomTooltip
+                          key={c.id}
+                          style={{ position: "absolute", left: `${left}%`, width: `${pct}%`, top: 0, bottom: 0 }}
+                          content={
+                            <span className="block space-y-0.5 text-left">
+                              <span className="block whitespace-nowrap font-semibold">{t(c.label)}</span>
+                              <span className="block whitespace-nowrap">{fmtBytes(c.bytes, 1)} · {pct.toLocaleString("ru-RU", { maximumFractionDigits: 1 })} %</span>
+                              <span className="block whitespace-nowrap">{t("файлов")}: {c.files.toLocaleString("ru-RU")}</span>
+                            </span>
+                          }
+                        >
+                          <span
+                            data-testid="disk-type-seg"
+                            className="absolute inset-x-0 top-1/2 block h-4 -translate-y-1/2 rounded-[3px] transition-all duration-150 hover:z-10 hover:h-7 hover:brightness-125"
+                            style={{ backgroundColor: c.color, opacity: c.id === "other" ? 0.35 : 1 }}
+                          />
+                        </CustomTooltip>
+                      );
+                    })}
+                  </div>
+                  <div className="grid min-w-0 grid-cols-1 gap-x-4 gap-y-1 sm:grid-cols-2">
+                      {typeCats.map((c) => {
+                        const pct = (c.bytes / base) * 100;
+                        return (
+                          <div key={c.id} className="flex min-w-0 items-center gap-2 text-xs">
+                            <span className="h-2 w-2 shrink-0 rounded-full" style={{ backgroundColor: c.color }} />
+                            <span className="truncate text-muted-foreground">{t(c.label)}</span>
+                            <span className="ml-auto shrink-0 font-medium tabular-nums">{fmtBytes(c.bytes, 1)}</span>
+                            <span className="w-11 shrink-0 text-right tabular-nums opacity-90" style={{ color: c.color }}>{pct.toLocaleString("ru-RU", { maximumFractionDigits: 1 })} %</span>
+                          </div>
+                        );
+                      })}
+                  </div>
+                  <p className="flex flex-wrap items-center justify-between gap-x-3 text-[11px] text-muted-foreground">
+                    <span>{t("По данным последнего анализа места")}</span>
+                    {typeInfo.scannedAt > 0 && (
+                      <span className="tabular-nums">{new Date(typeInfo.scannedAt > 1e12 ? typeInfo.scannedAt : typeInfo.scannedAt * 1000).toLocaleString()}</span>
+                    )}
+                  </p>
+                </Panel>
+                );
+              })()}
               {smartSection}
             </div>
           </aside>
@@ -381,12 +561,12 @@ export function DiskSection({ state, diskId, onBack, refresh, rulesReload }: Dis
 
       {/* «Анализ места» — модалка поверх вкладки диска (отдельное окно больше не открывается) */}
       {disk && (
-        <SpaceAnalyzerDialog disk={disk} open={spaceOpen} onOpenChange={setSpaceOpen} onChanged={refresh} />
+        <SpaceAnalyzerDialog disk={disk} open={spaceOpen} onOpenChange={setSpaceOpen} onChanged={handleChanged} />
       )}
 
       {/* «Очистка мусора» — модалка поверх вкладки диска: скан этого диска → выбор → удаление */}
       {disk && (
-        <JunkModal disk={disk} open={junkOpen} onOpenChange={setJunkOpen} onChanged={refresh} />
+        <JunkModal disk={disk} open={junkOpen} onOpenChange={setJunkOpen} onChanged={handleChanged} />
       )}
     </div>
   );

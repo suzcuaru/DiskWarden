@@ -43,6 +43,7 @@ fn start_background_refresh(disk: crate::dto::RealDisk) {
 /// Диски, отправленные на анализ клиенту (ожидание результата, TTL 15 мин).
 static CLIENT_SPACE_PENDING: std::sync::Mutex<Option<std::collections::HashMap<String, i64>>> = std::sync::Mutex::new(None);
 
+#[allow(dead_code)]
 fn client_space_pending(disk_id: &str) -> bool {
     let now = crate::db::now_ms();
     let mut guard = CLIENT_SPACE_PENDING.lock().unwrap_or_else(|p| p.into_inner());
@@ -53,6 +54,7 @@ fn client_space_pending(disk_id: &str) -> bool {
 
 /// Отправить анализ сетевого тома клиенту (у него есть доступ к сети от имени пользователя).
 /// true — задание поставлено в очередь клиенту (или уже ждёт результата).
+#[allow(dead_code)]
 pub fn enqueue_client_space(disk: &crate::dto::RealDisk) -> bool {
     if client_space_pending(&disk.id) {
         return true;
@@ -341,10 +343,10 @@ pub(crate) async fn api_space_browse(body: Option<Json<Value>>) -> Response {
     let path = requested.clone();
     let entries = tokio::task::spawn_blocking(move || {
         // один проход по кэшу вместо линейного поиска на каждую папку
-        let sizes: std::collections::HashMap<String, i64> = if let Some(s) = cached.as_ref() {
-            s.dirs.iter().map(|d| (norm(&d.p), d.s)).collect()
+        let dir_stats: std::collections::HashMap<String, (i64, i64, i64)> = if let Some(s) = cached.as_ref() {
+            s.dirs.iter().map(|d| (norm(&d.p), (d.s, d.f, d.m))).collect()
         } else if let Some(p) = partial.as_ref() {
-            p.dirs.iter().map(|d| (norm(&d.p), d.s)).collect()
+            p.dirs.iter().map(|d| (norm(&d.p), (d.s, d.f, d.m))).collect()
         } else {
             Default::default()
         };
@@ -353,8 +355,14 @@ pub(crate) async fn api_space_browse(body: Option<Json<Value>>) -> Response {
             for e in rd.flatten() {
                 if !e.file_type().map(|t| t.is_dir()).unwrap_or(false) { continue; }
                 let p = e.path().to_string_lossy().to_string();
-                let size = sizes.get(&norm(&p)).copied();
-                out.push(json!({ "n": e.file_name().to_string_lossy().to_string(), "p": p, "s": size }));
+                let st = dir_stats.get(&norm(&p)).copied();
+                let size = st.map(|x| x.0);
+                let files = st.map(|x| x.1).unwrap_or(0);
+                let m = e.metadata().ok().and_then(|md| md.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or_else(|| st.map(|x| x.2).unwrap_or(0));
+                out.push(json!({ "n": e.file_name().to_string_lossy().to_string(), "p": p, "s": size, "f": files, "m": m }));
                 if out.len() >= 500 { break; }
             }
         }
@@ -428,7 +436,7 @@ pub(crate) async fn api_space_list(Query(q): Query<HashMap<String, String>>) -> 
     };
     let dirs: Vec<serde_json::Value> = ops::space_children(&scan, &path)
         .iter()
-        .map(|d| json!({ "n": d.p.rsplit('\\').next().unwrap_or(&d.p), "d": true, "s": d.s, "f": d.f, "p": d.p }))
+        .map(|d| json!({ "n": d.p.rsplit('\\').next().unwrap_or(&d.p), "d": true, "s": d.s, "f": d.f, "m": d.m, "p": d.p }))
         .collect();
     // файлы папки — ленивый обход одного уровня (в отдельном потоке: папка с сотнями
     // тысяч файлов перечисляется долго, воркер runtime блокировать нельзя)
@@ -473,6 +481,7 @@ fn is_system_path(p: &str) -> bool {
 }
 
 /// Удалить выбранные папки/файлы: в корзину (восстановимо) или навсегда.
+#[allow(dead_code)] // клиентский путь удаления — логика перенесена в службу
 pub(crate) async fn api_space_delete(State(st): State<SharedState>, body: Option<Json<Value>>) -> Response {
     let Json(body) = body.unwrap_or(Json(json!({})));
     let disk_id = body.get("diskId").and_then(|v| v.as_str()).unwrap_or_default().to_string();
@@ -789,10 +798,10 @@ mod tests {
             disk_id: disk_id.to_string(),
             target: "T:\\".to_string(),
             dirs: vec![
-                ops::DirStat { p: "T:\\".into(), s: 1000, f: 10, cats: Vec::new(), tag: None, tag_cat: None },
-                ops::DirStat { p: "T:\\a".into(), s: 600, f: 6, cats: Vec::new(), tag: None, tag_cat: None },
-                ops::DirStat { p: "T:\\a\\b".into(), s: 400, f: 4, cats: Vec::new(), tag: None, tag_cat: None },
-                ops::DirStat { p: "T:\\c".into(), s: 400, f: 4, cats: Vec::new(), tag: None, tag_cat: None },
+                ops::DirStat { p: "T:\\".into(), s: 1000, f: 10, cats: Vec::new(), tag: None, tag_cat: None, m: 0 },
+                ops::DirStat { p: "T:\\a".into(), s: 600, f: 6, cats: Vec::new(), tag: None, tag_cat: None, m: 0 },
+                ops::DirStat { p: "T:\\a\\b".into(), s: 400, f: 4, cats: Vec::new(), tag: None, tag_cat: None, m: 0 },
+                ops::DirStat { p: "T:\\c".into(), s: 400, f: 4, cats: Vec::new(), tag: None, tag_cat: None, m: 0 },
             ],
             files: 10,
             total_bytes: 2000,

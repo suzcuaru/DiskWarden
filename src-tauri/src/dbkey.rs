@@ -22,6 +22,10 @@ use std::sync::OnceLock;
 /// База мигрирована с незашифрованной при этом запуске (для записи в журнал).
 pub static MIGRATED: AtomicBool = AtomicBool::new(false);
 
+/// Попытка миграции уже была в этом процессе: повторные попытки при каждой
+/// проверке только переписывали бы базу и заваливали журнал событиями.
+static ATTEMPTED: AtomicBool = AtomicBool::new(false);
+
 static KEY: OnceLock<String> = OnceLock::new();
 
 const STATIC_FALLBACK: &str = "DiskWarden-DB-Static-Key";
@@ -156,9 +160,16 @@ fn machine_id() -> Option<String> {
 
 /// Задать ключ SQLCipher — первым оператором соединения, до любых запросов.
 pub fn apply_key(conn: &Connection) {
-    // БД может быть незашифрованной (plain) — ключ применять не нужно:
-    // SQLCipher прочитал бы её как шифр и упал с NotADatabase.
-    if conn.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(())).is_ok() {
+    // Читаемая НЕпустая база — legacy до 2.8.4: ключ применять не нужно,
+    // SQLCipher прочитал бы её как шифр и упал с NotADatabase; её шифрует
+    // migrate_if_plain при следующем запуске.
+    // Пустая база (новая установка) ключится сразу — чтобы база была
+    // зашифрована с первого запуска, а не после повторного цикла миграции.
+    let legacy_plain = conn
+        .query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0))
+        .map(|n| n > 0)
+        .unwrap_or(false);
+    if legacy_plain {
         return;
     }
     let hex = key_hex();
@@ -170,6 +181,11 @@ pub fn apply_key(conn: &Connection) {
 /// с версии до 2.8.4). План Б — экспорт через sqlcipher_export в новый файл с
 /// последующей подменой: при сбое старый файл не трогается.
 pub fn migrate_if_plain(path: &Path) {
+    // одна попытка на процесс — иначе цикл «мигрировали, но не зашифровали»
+    // повторялся бесконечно, каждый раз переписывая базу целиком
+    if ATTEMPTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
     if !path.exists() {
         return;
     }
@@ -198,7 +214,11 @@ pub fn migrate_if_plain(path: &Path) {
         Ok(c) => c,
         Err(_) => return,
     };
-    apply_key(&conn);
+    // свежий пустой файл ключится НАПРЯМУЮ: apply_key пропустил бы ключ
+    // (пустая база читается — срабатывает его plain-эвристика), экспорт
+    // ушёл бы в незашифрованный файл, и миграция повторялась бы бесконечно
+    let hex = key_hex();
+    let _ = conn.execute_batch(&format!("PRAGMA key = \"x'{hex}'\";"));
     let plain_path = path.to_string_lossy().replace('\'', "''");
     let ok = conn
         .execute_batch(&format!(
@@ -208,7 +228,13 @@ pub fn migrate_if_plain(path: &Path) {
         ))
         .is_ok();
     drop(conn);
-    if ok {
+    // проверка результата: без ключа новый файл открываться НЕ должен
+    // (зашифрован). Если читается — экспорт не зашифровал данные,
+    // подменять базу нельзя.
+    let encrypted = Connection::open(&new)
+        .map(|c| c.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(())).is_err())
+        .unwrap_or(true);
+    if ok && encrypted {
         let _ = std::fs::remove_file(path);
         let _ = std::fs::rename(&new, path);
         MIGRATED.store(true, Ordering::SeqCst);

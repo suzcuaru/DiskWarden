@@ -75,6 +75,7 @@ fn structure_depth(structure: &str) -> usize {
 // ───────────────────────── Движок сжатия RustyRar ─────────────────────────
 
 /// Шаблон имени архива по умолчанию: имя файла/папки + дата и время + номер.
+#[allow(dead_code)] // резерв: шаблон по умолчанию для будущих правил
 pub(crate) const DEFAULT_ARCHIVE_TEMPLATE: &str = "{name} {date} {time} {n}";
 
 /// Разворачивает шаблон имени архива: {name} — имя файла или папки источника,
@@ -174,7 +175,9 @@ struct ArchRule {
     /// формат сжатия: zip | 7z | tar.gz | tar.zst (движок RustyRar)
     compress_format: String,
     /// тихие часы: не запускать внутри окна «HH:MM»–«HH:MM» (пусто — не задано)
+#[allow(dead_code)]
     quiet_start: String,
+#[allow(dead_code)]
     quiet_end: String,
     /// минимальное свободное место на приёмнике, МБ (0 — не проверять)
     min_free_mb: i64,
@@ -185,6 +188,7 @@ struct ArchRule {
     /// версионирование-режим: наблюдаемая папка (пусто — обычное правило архивации)
     version_source: String,
     /// триггер версионирования: change (по изменению файлов) | schedule
+#[allow(dead_code)]
     version_trigger: String,
 }
 
@@ -229,7 +233,7 @@ fn load_rule(conn: &Conn, rule_id: &str) -> Option<ArchRule> {
 
 fn list_candidates(src: &Path, file_types: &str) -> Vec<(PathBuf, i64, i64)> {
     let mut out = Vec::new();
-    for e in WalkDir::new(src).max_depth(4).into_iter().filter_map(|e| e.ok()) {
+    for e in WalkDir::new(src).max_depth(16).into_iter().filter_map(|e| e.ok()) {
         if !e.file_type().is_file() {
             continue;
         }
@@ -242,6 +246,48 @@ fn list_candidates(src: &Path, file_types: &str) -> Vec<(PathBuf, i64, i64)> {
         }
     }
     out
+}
+
+
+fn rel_forward(p: &Path, base: &Path) -> String {
+    let rel = p.strip_prefix(base).unwrap_or(p);
+    rel.components()
+        .filter_map(|c| c.as_os_str().to_str().map(|x| x.to_string()))
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn local_from_ms(ms: i64) -> chrono::DateTime<chrono::Local> {
+    use chrono::TimeZone;
+    chrono::Local.timestamp_millis_opt(ms).single().unwrap_or_else(chrono::Local::now)
+}
+
+fn retention_base(tpl: &str, source: &Path) -> String {
+    let t = if tpl.trim().is_empty() { DEFAULT_ARCHIVE_TEMPLATE } else { tpl.trim() };
+    let head = t.split('{').next().unwrap_or("");
+    let cleaned: String = head.chars().filter(|c| !matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|')).collect();
+    let mut base = cleaned.trim().to_lowercase();
+    if base.is_empty() {
+        base = source.file_stem().or_else(|| source.file_name())
+            .map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_else(|| "archive".to_string());
+    }
+    base
+}
+
+fn in_quiet_hours(start: &str, end: &str) -> bool {
+    fn hm(s: &str) -> Option<(u32, u32)> {
+        let mut it = s.trim().split(':');
+        let h: u32 = it.next()?.trim().parse().ok()?;
+        let m: u32 = it.next()?.trim().parse().ok()?;
+        if h > 23 || m > 59 { None } else { Some((h, m)) }
+    }
+    let (Some((sh, sm)), Some((eh, em))) = (hm(start), hm(end)) else { return false };
+    if start.trim() == end.trim() { return false; }
+    let (a, b) = (sh * 60 + sm, eh * 60 + em);
+    use chrono::Timelike;
+    let now = chrono::Local::now();
+    let c = now.hour() * 60 + now.minute();
+    if a < b { c >= a && c < b } else { c >= a || c < b }
 }
 
 fn iso_ms(ms: i64) -> String {
@@ -307,39 +353,35 @@ pub fn source_preview(path: &str, file_types: &str) -> (i64, i64, Vec<String>, b
 
 /// Превью архивации: какие файлы попадут под правило и куда лягут.
 /// Возвращает (имя правила, источник, приёмник, режим, метка структуры, файлы).
-pub fn archive_preview(
-    conn: &Conn,
-    rule_id: &str,
-) -> Option<(String, String, String, String, String, Vec<ArchiveMovedFile>)> {
+pub fn archive_preview(conn: &Conn, rule_id: &str) -> Option<(String, String, String, String, String, Vec<ArchiveMovedFile>)> {
     let r = load_rule(conn, rule_id)?;
     let src = crate::disks::resolve_net_path(&r.src);
     let dst = crate::disks::resolve_net_path(&r.dst);
-    let files = list_candidates(Path::new(&src), &r.file_types);
+    let src_path = Path::new(&src);
+    let dst_path = Path::new(&dst);
+    let files = list_candidates(src_path, &r.file_types);
     let now = chrono::Local::now();
-    let dir = structure_dir(Path::new(&dst), &r.structure, &now);
-    // нет движка для выбранного формата — честно показываем .zip (встроенное сжатие)
-    let ext = if r.compress_format != "zip" && rustyrar_exe().is_none() { ".zip" } else { archive_ext(&r.compress_format) };
-    let zip_name = expand_archive_name(&r.archive_name, Path::new(&src), &now, 1);
-    let zip_path = dir.join(format!("{zip_name}{ext}"));
     let is_zip = r.mode == "zip";
-    let moved: Vec<ArchiveMovedFile> = files
-        .iter()
-        .map(|(p, sz, m)| ArchiveMovedFile {
-            name: p.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default(),
+    let tpl = if r.archive_name.trim().is_empty() { DEFAULT_ARCHIVE_TEMPLATE } else { r.archive_name.trim() };
+    let zip_name = expand_archive_name(tpl, src_path, &now, 1);
+    let zip_path = structure_dir(dst_path, &r.structure, &now).join(format!("{zip_name}.zip"));
+    let list: Vec<ArchiveMovedFile> = files.iter().take(200).map(|(p, sz, m)| {
+        let rel = p.strip_prefix(src_path).map(|x| x.to_path_buf()).unwrap_or_else(|_| p.file_name().map(PathBuf::from).unwrap_or_default());
+        let to_path = if is_zip {
+            zip_path.clone()
+        } else {
+            let dt = if r.date_source == "created" { local_from_ms(*m) } else { now };
+            structure_dir(dst_path, &r.structure, &dt).join(&rel)
+        };
+        ArchiveMovedFile {
+            name: p.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default(),
             size: *sz,
             fromPath: p.to_string_lossy().to_string(),
-            toPath: if is_zip {
-                zip_path.to_string_lossy().to_string()
-            } else {
-                dir.join(p.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default())
-                    .to_string_lossy()
-                    .to_string()
-            },
+            toPath: to_path.to_string_lossy().to_string(),
             date: iso_ms(*m),
-        })
-        .take(200)
-        .collect();
-    Some((r.name, src, dst, r.mode, structure_label(&r.structure), moved))
+        }
+    }).collect();
+    Some((r.name, src, dst, r.mode, structure_label(&r.structure), list))
 }
 
 // ───────────────────────── Удержание архивов ─────────────────────────
@@ -366,54 +408,43 @@ fn retention_units(dst: &Path, structure: &str, mode: &str, archive_name: &str) 
     let mut out: Vec<(PathBuf, i64)> = Vec::new();
     if mode == "zip" {
         let base = archive_name.to_lowercase();
-        if base.is_empty() {
+        if base.is_empty() || !dst.exists() {
             return out;
         }
-        for e in WalkDir::new(dst).max_depth(depth.max(1)).into_iter().filter_map(|e| e.ok()) {
+        for e in WalkDir::new(dst).max_depth(depth + 1).into_iter().filter_map(|e| e.ok()) {
             if !e.file_type().is_file() {
                 continue;
             }
             let name = e.file_name().to_string_lossy().to_lowercase();
-            // наши архивы: {имя}.zip / .7z / .tar.gz / .tar.zst
-            let is_ours = ARCHIVE_EXTS.iter().any(|ext| name.starts_with(&base) && name.ends_with(ext));
+            let is_ours = name.starts_with(&base) && ARCHIVE_EXTS.iter().any(|ext| name.ends_with(ext));
             if is_ours {
                 if let Ok(md) = fs::metadata(e.path()) {
-                    if let Ok(m) = md.modified() {
-                        let ms = m.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
-                        out.push((e.path().to_path_buf(), ms));
-                    }
+                    out.push((e.path().to_path_buf(), mtime_ms(&md)));
                 }
             }
         }
         return out;
     }
-    if depth == 0 {
+    if depth == 0 || !dst.exists() {
         return out;
     }
-    // собираем папки глубины `depth` относительно dst
-    fn walk_dirs(dir: &Path, level: usize, depth: usize, out: &mut Vec<PathBuf>) {
-        if level == depth {
-            out.push(dir.to_path_buf());
-            return;
-        }
-        if let Ok(rd) = fs::read_dir(dir) {
-            for e in rd.filter_map(|e| e.ok()) {
-                if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                    walk_dirs(&e.path(), level + 1, depth, out);
+    fn walk_dirs(dir: &Path, level: usize, depth: usize, out: &mut Vec<(PathBuf, i64)>) {
+        let Ok(rd) = fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let p = e.path();
+            if !p.is_dir() {
+                continue;
+            }
+            if level == depth {
+                if let Ok(md) = fs::metadata(&p) {
+                    out.push((p, mtime_ms(&md)));
                 }
+            } else {
+                walk_dirs(&p, level + 1, depth, out);
             }
         }
     }
-    let mut dirs: Vec<PathBuf> = Vec::new();
-    walk_dirs(dst, 0, depth, &mut dirs);
-    for d in dirs {
-        let ms = fs::metadata(&d).ok().and_then(|md| md.modified().ok()).and_then(|m| {
-            m.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_millis() as i64)
-        });
-        if let Some(ms) = ms {
-            out.push((d, ms));
-        }
-    }
+    walk_dirs(dst, 1, depth, &mut out);
     out
 }
 
@@ -533,81 +564,83 @@ fn versions_root(dst: &Path, rule_id: &str) -> PathBuf {
 /// Сохранить текущую версию перезаписываемого файла в .dw-versions
 /// ({ГГГГММДД-ЧЧММСС}_{имя}) и почистить лишние версии по настройке правила.
 fn save_version(dst: &Path, rule_id: &str, to: &Path, keep_mode: &str, keep_value: i64) -> bool {
-    let Ok(rel) = to.strip_prefix(dst) else {
+    let Ok(rel) = to.strip_prefix(dst) else { return false };
+    let Some(orig) = rel.file_name().map(|x| x.to_string_lossy().to_string()) else { return false };
+    let root = versions_root(dst, rule_id).join(rel.parent().unwrap_or_else(|| Path::new("")));
+    if fs::create_dir_all(&root).is_err() {
         return false;
-    };
-    let orig = match to.file_name() {
-        Some(f) => f.to_string_lossy().to_string(),
-        None => return false,
-    };
-    let root = versions_root(dst, rule_id).join(rel.parent().unwrap_or(Path::new("")));
-    let _ = fs::create_dir_all(&root);
+    }
     let ts = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
-    let mut name = format!("{ts}_{orig}");
-    let mut n = 2;
-    while root.join(&name).exists() {
-        name = format!("{ts}-{n}_{orig}");
+    let mut target = root.join(format!("{ts}_{orig}"));
+    let mut n = 2usize;
+    while target.exists() {
+        target = root.join(format!("{ts}-{n}_{orig}"));
         n += 1;
     }
-    let target = root.join(&name);
-    let ok = if fs::rename(to, &target).is_err() {
-        // между томами версий не бывает (они живут в том же приёмнике),
-        // но на всякий случай — копия + удаление
-        if fs::copy(to, &target).is_ok() {
-            let _ = fs::remove_file(to);
-            true
-        } else {
-            false
-        }
-    } else {
-        true
-    };
+    // Резервная копия: оригинал остаётся на месте (copy, не move).
+    if fs::copy(to, &target).is_err() {
+        return false;
+    }
     prune_versions(dst, rule_id, rel, keep_mode, keep_value);
-    ok
+    true
 }
 
 /// Разбор имени версии: 15 символов «ГГГГММДД-ЧЧММСС», затем «_» и исходное имя.
 fn split_version_name(name: &str) -> Option<(String, String)> {
     let b = name.as_bytes();
-    if name.len() > 16 && b[8] == b'-' && b[15] == b'_' {
-        Some((name[..15].to_string(), name[16..].to_string()))
-    } else {
-        None
+    if b.len() < 18 || b[8] != b'-' {
+        return None;
     }
+    let ts: String = name.get(..15)?.to_string();
+    if !ts.chars().enumerate().all(|(i, c)| if i == 8 { c == '-' } else { c.is_ascii_digit() }) {
+        return None;
+    }
+    let rest = &name[15..];
+    let us = rest.find('_')?;
+    let mid = &rest[..us];
+    if !mid.is_empty() && !(mid.starts_with('-') && mid[1..].chars().all(|c| c.is_ascii_digit()) && mid.len() > 1) {
+        return None;
+    }
+    Some((ts, rest[us + 1..].to_string()))
 }
 
 /// Удалить лишние версии файла: count — оставить N последних, days — удалить старше N дней.
 fn prune_versions(dst: &Path, rule_id: &str, rel: &Path, keep_mode: &str, keep_value: i64) {
-    let orig = match rel.file_name() {
-        Some(f) => f.to_string_lossy().to_lowercase(),
-        None => return,
-    };
-    let dir = versions_root(dst, rule_id).join(rel.parent().unwrap_or(Path::new("")));
-    let prefix = format!("{orig}_");
-    let mut vers: Vec<(PathBuf, i64)> = fs::read_dir(&dir)
-        .map(|rd| {
-            rd.filter_map(|e| e.ok())
-                .filter(|e| {
-                    let n = e.file_name().to_string_lossy().to_lowercase();
-                    n.starts_with(&prefix) && split_version_name(&n).is_some()
-                })
-                .filter_map(|e| fs::metadata(e.path()).ok().map(|md| (e.path(), mtime_ms(&md))))
-                .collect()
-        })
-        .unwrap_or_default();
-    if keep_mode == "days" && keep_value > 0 {
-        let cutoff = now_ms() - keep_value * 86_400_000;
-        for (p, m) in &vers {
-            if *m < cutoff {
-                let _ = fs::remove_file(p);
+    let Some(orig) = rel.file_name().map(|x| x.to_string_lossy().to_string()) else { return };
+    let dir = versions_root(dst, rule_id).join(rel.parent().unwrap_or_else(|| Path::new("")));
+    let Ok(rd) = fs::read_dir(&dir) else { return };
+    let mut items: Vec<(PathBuf, i64)> = Vec::new();
+    for e in rd.flatten() {
+        let p = e.path();
+        if !p.is_file() { continue; }
+        let Some(n) = p.file_name().map(|x| x.to_string_lossy().to_string()) else { continue };
+        let Some((_, o)) = split_version_name(&n) else { continue };
+        if !o.eq_ignore_ascii_case(&orig) { continue; }
+        if let Ok(md) = fs::metadata(&p) {
+            items.push((p, mtime_ms(&md)));
+        }
+    }
+    if items.is_empty() { return; }
+    match keep_mode {
+        "days" if keep_value > 0 => {
+            let cutoff = now_ms() - keep_value * 86_400_000;
+            for (p, ms) in items {
+                if ms < cutoff {
+                    let _ = fs::remove_file(p);
+                }
             }
         }
-    } else if keep_mode == "count" && keep_value > 0 {
-        vers.sort_by_key(|(_, m)| *m); // старые первыми
-        let excess = vers.len().saturating_sub(keep_value.max(1) as usize);
-        for (p, _) in vers.iter().take(excess) {
-            let _ = fs::remove_file(p);
+        "count" if keep_value > 0 => {
+            let keep = keep_value.max(1) as usize;
+            if items.len() > keep {
+                items.sort_by_key(|(_, ms)| *ms);
+                let excess = items.len() - keep;
+                for (p, _) in items.into_iter().take(excess) {
+                    let _ = fs::remove_file(p);
+                }
+            }
         }
+        _ => {}
     }
 }
 
@@ -788,10 +821,11 @@ pub fn archive_run_with(
     set_run_state(conn, rule_id, "running", 3);
     let src = crate::disks::resolve_net_path(source_override.filter(|s| !s.trim().is_empty()).unwrap_or(&r.src));
     let dst = crate::disks::resolve_net_path(&r.dst);
+    let src_path = Path::new(&src);
+    let dst_path = Path::new(&dst);
     let action = action_override.filter(|s| !s.trim().is_empty()).unwrap_or(&r.action);
-    // условие: минимальное свободное место на приёмнике
     if r.min_free_mb > 0 {
-        if let Some(free) = free_space_mb(Path::new(&dst)) {
+        if let Some(free) = free_space_mb(dst_path) {
             if free < r.min_free_mb {
                 let text = format!("Пропущено: на приёмнике свободно {free} МБ, требуется не меньше {} МБ", r.min_free_mb);
                 let _ = conn.execute(
@@ -803,197 +837,187 @@ pub fn archive_run_with(
             }
         }
     }
-    let files = list_candidates(Path::new(&src), &r.file_types);
+    if in_quiet_hours(&r.quiet_start, &r.quiet_end) {
+        let text = format!("Пропущено: тихие часы {}–{}", r.quiet_start, r.quiet_end);
+        let _ = conn.execute(
+            "UPDATE ArchiveRule SET lastRunAt=?1, lastRunResult=?2, runState='idle', runProgress=0 WHERE id=?3",
+            params![now_ms(), text, rule_id],
+        );
+        return Some((0, 0, t0.elapsed().as_millis() as i64, Vec::new(), 0));
+    }
+    let files = list_candidates(src_path, &r.file_types);
+    if files.is_empty() {
+        let text = "Нет подходящих файлов".to_string();
+        let _ = conn.execute(
+            "UPDATE ArchiveRule SET lastRunAt=?1, lastRunResult=?2, runState='idle', runProgress=0 WHERE id=?3",
+            params![now_ms(), text, rule_id],
+        );
+        return Some((0, 0, t0.elapsed().as_millis() as i64, Vec::new(), 0));
+    }
     set_run_state(conn, rule_id, "running", 10);
     let now = chrono::Local::now();
-    let dir = structure_dir(Path::new(&dst), &r.structure, &now);
-    let _ = fs::create_dir_all(&dir);
     let is_zip = r.mode == "zip";
     let keep_originals = action == "keep";
-
+    let tpl = if r.archive_name.trim().is_empty() { DEFAULT_ARCHIVE_TEMPLATE } else { r.archive_name.trim() };
     let mut moved: Vec<ArchiveMovedFile> = Vec::new();
-    let mut moved_bytes = 0i64;
-    let mut failed_note = String::new();
+    let mut moved_bytes: i64 = 0;
+    let mut failed: usize = 0;
+    let mut extra_note = String::new();
+    let mut dir = structure_dir(dst_path, &r.structure, &now);
+    let mut zip_rel = String::new();
 
     if is_zip {
-        // сжатие: один архив со всеми файлами; оригиналы — оставить или удалить.
-        // Движок RustyRar; без него — встроенный ZIP (тогда формат принудительно .zip).
-        let ext = if r.compress_format != "zip" && rustyrar_exe().is_none() { ".zip" } else { archive_ext(&r.compress_format) };
-        let prefix = archive_name_prefix(&r.archive_name, Path::new(&src), &now);
-        let seq = fs::read_dir(&dir).map(|rd| {
-            rd.filter_map(|e| e.ok())
-                .filter(|e| {
-                    let n = e.file_name().to_string_lossy().to_lowercase();
-                    n.starts_with(&prefix) && ARCHIVE_EXTS.iter().any(|x| n.ends_with(x))
-                })
-                .count()
-        }).unwrap_or(0) + 1;
-        let zip_name = expand_archive_name(&r.archive_name, Path::new(&src), &now, seq);
-        let zip_path = dir.join(format!("{zip_name}{ext}"));
-        let tmp = dir.join(format!("{}.tmp-{}", zip_path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default(), now_ms()));
+        let _ = fs::create_dir_all(&dir);
+        let prefix = archive_name_prefix(tpl, src_path, &now);
+        let seq = fs::read_dir(&dir).ok().map(|rd| rd.flatten().filter(|e| {
+            let n = e.file_name().to_string_lossy().to_lowercase();
+            n.starts_with(&prefix) && ARCHIVE_EXTS.iter().any(|ext| n.ends_with(ext))
+        }).count()).unwrap_or(0) + 1;
+        let zip_name = expand_archive_name(tpl, src_path, &now, seq);
+        let zip_path = dir.join(format!("{zip_name}.zip"));
+        let tmp = dir.join(format!(".{zip_name}.tmp-{}", now_ms()));
         let level = r.zip_level.clamp(1, 9);
         set_run_state(conn, rule_id, "running", 30);
-        let Some(file) = File::create(&tmp).ok() else {
-            set_run_state(conn, rule_id, "idle", 0);
-            log_event(conn, "archive", "error", &format!("Архивация «{}»: не удалось создать временный файл архива", r.name), None);
-            return Some((0, 0, t0.elapsed().as_millis() as i64, Vec::new(), 0));
-        };
-        let mut opt = ZipWriteOptions::default().compression_method(CompressionMethod::Deflated);
-        opt = opt.compression_level(Some(level as i32));
-        let write_res = (|| -> Result<(), String> {
-            let mut zw = ZipWriter::new(file);
-            for (p, _sz, _m) in &files {
-                let fname = p.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
-                if fname.is_empty() {
-                    continue;
-                }
-                zw.start_file(fname.as_str(), opt).map_err(|e| format!("zip: {e}"))?;
-                let mut f = File::open(p).map_err(|e| format!("{}: {e}", p.display()))?;
-                io::copy(&mut f, &mut zw).map_err(|e| format!("zip: {e}"))?;
+        let write_res: Result<(), String> = (|| -> Result<(), String> {
+            let zf = File::create(&tmp).map_err(|e| format!("создать архив: {e}"))?;
+            let mut zw = ZipWriter::new(zf);
+            let opt = ZipWriteOptions::default()
+                .compression_method(CompressionMethod::Deflated)
+                .compression_level(Some(level as i32));
+            for (p, _, _) in &files {
+                let rel = rel_forward(p, src_path);
+                let mut f = File::open(p).map_err(|e| format!("открыть {}: {e}", p.display()))?;
+                zw.start_file(rel, opt).map_err(|e| format!("запись в архив: {e}"))?;
+                io::copy(&mut f, &mut zw).map_err(|e| format!("копирование в архив: {e}"))?;
             }
-            zw.finish().map(|_| ()).map_err(|e| format!("zip: {e}"))
+            zw.finish().map_err(|e| format!("финализация архива: {e}"))?;
+            Ok(())
         })();
-        if let Err(e) = write_res {
+        if let Err(err) = write_res {
             let _ = fs::remove_file(&tmp);
             set_run_state(conn, rule_id, "idle", 0);
-            log_event(conn, "archive", "error", &format!("Архивация «{}»: не удалось сжать файлы — {e}", r.name), None);
+            let _ = conn.execute(
+                "UPDATE ArchiveRule SET lastRunAt=?1, lastRunResult=?2 WHERE id=?3",
+                params![now_ms(), format!("Ошибка: {err}"), rule_id],
+            );
+            log_event(conn, "archive", "error", &format!("Архивация «{}»: {err}", r.name), None);
             return Some((0, 0, t0.elapsed().as_millis() as i64, Vec::new(), 0));
         }
         if zip_path.exists() {
             let _ = fs::remove_file(&zip_path);
         }
-        if fs::rename(&tmp, &zip_path).is_err() {
+        if let Err(e) = fs::rename(&tmp, &zip_path) {
             let _ = fs::remove_file(&tmp);
             set_run_state(conn, rule_id, "idle", 0);
-            log_event(conn, "archive", "error", &format!("Архивация «{}»: не удалось сохранить {}", r.name, zip_path.display()), None);
+            let _ = conn.execute(
+                "UPDATE ArchiveRule SET lastRunAt=?1, lastRunResult=?2 WHERE id=?3",
+                params![now_ms(), format!("Ошибка: сохранить архив: {e}"), rule_id],
+            );
             return Some((0, 0, t0.elapsed().as_millis() as i64, Vec::new(), 0));
         }
-        for (p, sz, m) in &files {
-            let fname = p.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
-            if !keep_originals {
-                let _ = fs::remove_file(p);
+        if !keep_originals {
+            let mut del_failed = 0usize;
+            for (p, _, _) in &files {
+                if fs::remove_file(p).is_err() { del_failed += 1; }
             }
-            moved_bytes += sz;
-            let date = if r.date_source == "moved" { iso_ms(now_ms()) } else { iso_ms(*m) };
+            if del_failed > 0 { extra_note = format!("; не удалено оригиналов: {del_failed}"); }
+        }
+        for (p, sz, m) in &files {
+            moved_bytes += *sz;
             moved.push(ArchiveMovedFile {
-                name: fname,
+                name: p.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default(),
                 size: *sz,
                 fromPath: p.to_string_lossy().to_string(),
                 toPath: zip_path.to_string_lossy().to_string(),
-                date,
+                date: iso_ms(if r.date_source == "moved" { now.timestamp_millis() } else { *m }),
             });
         }
+        zip_rel = zip_path.strip_prefix(dst_path).ok().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| zip_path.to_string_lossy().to_string());
         set_run_state(conn, rule_id, "running", 85);
     } else {
-        // по файлам: перемещение / копирование в структуру
         let total = files.len().max(1);
-        let mut failed: usize = 0;
         for (i, (p, sz, m)) in files.iter().enumerate() {
             if i % 20 == 0 {
-                set_run_state(conn, rule_id, "running", 10 + (i as i64 * 70 / total as i64));
+                set_run_state(conn, rule_id, "running", 10 + (i as i64) * 70 / total as i64);
             }
-            let fname = p.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
-            let to = dir.join(&fname);
-            // версионирование: текущий файл приёмника уходит в .dw-versions
-            if r.versioning && to.exists() {
-                save_version(Path::new(&dst), rule_id, &to, &r.version_keep_mode, r.version_keep_value);
+            let rel = p.strip_prefix(src_path).map(|x| x.to_path_buf()).unwrap_or_else(|_| p.file_name().map(PathBuf::from).unwrap_or_default());
+            let dt = if r.date_source == "created" { local_from_ms(*m) } else { now };
+            let fdir = structure_dir(dst_path, &r.structure, &dt);
+            dir = fdir.clone();
+            let to = fdir.join(&rel);
+            if let Some(parent) = to.parent() {
+                if fs::create_dir_all(parent).is_err() { failed += 1; continue; }
+            }
+            if to.exists() {
+                if r.versioning {
+                    let _ = save_version(dst_path, rule_id, &to, &r.version_keep_mode, r.version_keep_value);
+                } else {
+                    let _ = fs::remove_file(&to);
+                }
             }
             let ok = match action {
-                // копия в архив, оригинал остаётся на месте
                 "keep" => fs::copy(p, &to).is_ok(),
-                // копия в архив, затем удаление оригинала
-                "delete" => fs::copy(p, &to).map(|_| ()).and_then(|_| fs::remove_file(p)).is_ok(),
-                // по умолчанию — перемещение: rename, при переносе между томами копия + удаление
+                "delete" => fs::copy(p, &to).is_ok() && fs::remove_file(p).is_ok(),
                 _ => {
                     if fs::rename(p, &to).is_ok() {
                         true
                     } else {
-                        fs::copy(p, &to).map(|_| ()).and_then(|_| fs::remove_file(p)).is_ok()
+                        fs::copy(p, &to).is_ok() && fs::remove_file(p).is_ok()
                     }
                 }
             };
             if ok {
-                moved_bytes += sz;
-                let date = if r.date_source == "moved" { iso_ms(now_ms()) } else { iso_ms(*m) };
+                moved_bytes += *sz;
                 moved.push(ArchiveMovedFile {
-                    name: fname,
+                    name: p.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default(),
                     size: *sz,
                     fromPath: p.to_string_lossy().to_string(),
                     toPath: to.to_string_lossy().to_string(),
-                    date,
+                    date: iso_ms(*m),
                 });
             } else {
                 failed += 1;
             }
         }
-        if failed > 0 {
-            failed_note = format!(" · не удалось обработать {failed} файлов (возможен отказ доступа — откройте папку в Проводнике и введите логин/пароль)");
-        }
+        if failed > 0 { extra_note = format!("; не удалось: {failed}"); }
+        set_run_state(conn, rule_id, "running", 85);
     }
 
-    let dir_label = dir.strip_prefix(&dst).map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
     let action_word = if is_zip {
-        "Сжато"
-    } else if action == "keep" {
-        "Скопировано"
-    } else if action == "delete" {
-        "Скопировано и удалено оригиналов"
+        if keep_originals { "Сжато" } else { "Сжато и удалены оригиналы" }
     } else {
-        "Перемещено"
+        match action {
+            "keep" => "Скопировано",
+            "delete" => "Скопировано и удалены оригиналы",
+            _ => "Перемещено",
+        }
     };
     let dest_word = if is_zip {
-        let ext = if r.compress_format != "zip" && rustyrar_exe().is_none() { ".zip" } else { archive_ext(&r.compress_format) };
-        let rel = dir.join(format!("{}{ext}", safe_archive_name(&r.archive_name)));
-        let rel = rel.strip_prefix(&dst).map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
-        rel
+        zip_rel.clone()
     } else {
-        dir_label.clone()
+        dir.strip_prefix(dst_path).ok().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| dir.to_string_lossy().to_string())
     };
-    let mut result_text = format!("{}: {} файлов ({}) → \\{}", action_word, moved.len(), fmt_size(moved_bytes), dest_word);
-    result_text.push_str(&failed_note);
-
-    // удержание архивов (после успешного запуска)
-    let name_prefix = archive_name_prefix(&r.archive_name, Path::new(&src), &now);
-    let (retention_removed, _retention_freed) = apply_retention(
-        conn,
-        &r.name,
-        Path::new(&dst),
-        &r.structure,
-        &r.mode,
-        &name_prefix,
-        &r.retention_mode,
-        r.retention_value,
+    let mut result_text = format!("{}: {} файлов ({}) → {}", action_word, moved.len(), fmt_size(moved_bytes), dest_word);
+    if !extra_note.is_empty() { result_text.push_str(&extra_note); }
+    let ret_base = if is_zip { retention_base(tpl, src_path) } else { archive_name_prefix(tpl, src_path, &now) };
+    let (ret_removed, ret_freed) = apply_retention(
+        conn, &r.name, dst_path, &r.structure, &r.mode, &ret_base, &r.retention_mode, r.retention_value,
     );
-    if retention_removed > 0 {
-        result_text.push_str(&format!(" · удержание: удалено {retention_removed} {}", plural_units(retention_removed)));
+    if ret_removed > 0 {
+        result_text.push_str(&format!(" · удержание: удалено {} {}", ret_removed, plural_units(ret_removed)));
     }
     set_run_state(conn, rule_id, "running", 95);
-
+    let elapsed = t0.elapsed().as_millis() as i64;
     let _ = conn.execute(
         "UPDATE ArchiveRule SET lastRunAt=?1, lastRunResult=?2, runState='idle', runProgress=0 WHERE id=?3",
         params![now_ms(), result_text, rule_id],
     );
-    log_event(
-        conn,
-        "archive",
-        "success",
-        &format!("Архивация «{name}»: {result_text}", name = r.name),
-        Some(&format!(
-            r#"{{"source":"{src}","target":"{dst}","files":{count},"movedBytes":{bytes},"mode":"{mode}","structure":"{structure}","retentionRemoved":{retention}}}"#,
-            count = moved.len(),
-            bytes = moved_bytes,
-            mode = r.mode,
-            structure = r.structure,
-            retention = retention_removed,
-        )),
-    );
-    Some((
-        moved.len() as i64,
-        moved_bytes,
-        t0.elapsed().as_millis() as i64,
-        moved,
-        retention_removed,
-    ))
+    let details = serde_json::json!({
+        "rule": r.name, "moved": moved.len(), "bytes": moved_bytes, "failed": failed,
+        "retentionRemoved": ret_removed, "retentionFreed": ret_freed,
+    }).to_string();
+    log_event(conn, "archive", if failed > 0 { "warning" } else { "info" }, &format!("Архивация «{}»: {result_text}", r.name), Some(&details));
+    Some((moved.len() as i64, moved_bytes, elapsed, moved, ret_removed))
 }
 
 #[cfg(test)]
@@ -1173,4 +1197,31 @@ mod tests {
         assert!(zip_path.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn live_plain_preserves_structure_and_copy_semantics() {
+        let dir = testkit::tmp_dir("archive-live");
+        let src = dir.join("src");
+        let dst = dir.join("dst");
+        std::fs::create_dir_all(src.join("sub\\deep")).unwrap();
+        std::fs::write(src.join("root.txt"), b"root").unwrap();
+        std::fs::write(src.join("sub\\deep\\x.txt"), b"deep").unwrap();
+        std::fs::write(src.join("sub\\root.txt"), b"shadow").unwrap();
+        let conn = Connection::open_in_memory().unwrap();
+        arch_schema(&conn);
+        let _ = conn.execute(
+            "INSERT INTO ArchiveRule(id,name,sourcePath,targetPath,fileTypes,dateSource,intervalHours,enabled,createdAt,originalAction,archiveMode,structure,archiveName,zipLevel) \
+             VALUES('r1','live',?1,?2,'*','moved',24,1,0,'keep','plain','ymd','x',6)",
+            params![src.to_string_lossy().to_string(), dst.to_string_lossy().to_string()],
+        );
+        let (count, _, _, files, _) = archive_run(&conn, "r1").unwrap();
+        assert_eq!(count, 3);
+        assert!(src.join("sub\\deep\\x.txt").exists(), "copy keeps source");
+        let now = chrono::Local::now();
+        let base = structure_dir(&dst, "ymd", &now);
+        assert!(base.join("root.txt").exists());
+        assert!(base.join("sub\\root.txt").exists());
+        assert!(base.join("sub\\deep\\x.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

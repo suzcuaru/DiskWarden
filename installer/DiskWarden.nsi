@@ -31,6 +31,9 @@ Unicode true
 !ifndef DW_SVC_EXE
   !error "Не задан DW_SVC_EXE — путь к сервисному exe (сборка --no-default-features)"
 !endif
+!ifndef DW_WV2DLL
+  !error "Не задан DW_WV2DLL — путь к x64 WebView2Loader.dll для GUI-клиента"
+!endif
 !ifndef DW_README
   !error "Не задан DW_README — путь к installer\README.txt"
 !endif
@@ -432,6 +435,9 @@ Section "Install"
   Delete "$INSTDIR\DiskWarden.exe"
   ${If} $OsProfile == "desktop"
     File "/oname=DiskWarden.exe" "${DW_EXE}"
+    ; WebView2Loader.dll клиент импортирует статически; без нашей x64-копии поиск
+    ; по PATH может поднять 32-битную DLL сторонних программ — 0xc000007b при запуске
+    File "/oname=WebView2Loader.dll" "${DW_WV2DLL}"
   ${EndIf}
   ; интерфейс вшит в exe — папка ui с диска не нужна и мешает (устаревшие файлы)
   RMDir /r "$INSTDIR\ui"
@@ -605,6 +611,7 @@ Section "Uninstall"
   Delete "$DESKTOP\DiskWarden.lnk"
   Delete "$DESKTOP\DiskWarden Web.url"
   Delete "$INSTDIR\DiskWarden.exe"
+  Delete "$INSTDIR\WebView2Loader.dll"
   Delete "$INSTDIR\DiskWardenService.exe"
   Delete "$INSTDIR\DiskWardenServer.exe"
   Delete "$INSTDIR\README.txt"

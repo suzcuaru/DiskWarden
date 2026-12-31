@@ -160,8 +160,23 @@ function PanelView() {
 
   useEffect(() => {
     load();
-    const t = setInterval(load, 10000);
-    return () => clearInterval(t);
+    // панель видима — обновляем каждые 2 с; скрыта — раз в 10 с: смена состава
+    // дисков в настройках становится заметна в панели сразу, а не через 10 с
+    let timer: ReturnType<typeof setInterval> | undefined;
+    const setup = () => {
+      if (timer) clearInterval(timer);
+      timer = setInterval(load, document.visibilityState === "visible" ? 2000 : 10000);
+    };
+    const onVis = () => {
+      setup();
+      if (document.visibilityState === "visible") void load();
+    };
+    setup();
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      document.removeEventListener("visibilitychange", onVis);
+      if (timer) clearInterval(timer);
+    };
   }, [load]);
 
   // исчезание панели: короткий .dw-exit, затем команда скрыть (compositor-only, reduced-motion гасит)
@@ -267,7 +282,8 @@ function PanelView() {
           <div className="min-w-0 flex-1">
             <div className="text-sm font-semibold leading-tight">DiskWarden</div>
             <div className="text-[11px] text-muted-foreground">
-              {disks.length} {plural(disks.length, "диск", "диска", "дисков")} {t("· свободно")}{" "}{" "}{fmtBytes(freeTotal, 1)}
+              {(state?.settings.trayDisksMode ?? "all") === "issues" ? `${t("Системный и проблемные")} · ` : `${t("Все диски")} · `}
+              {disks.length} {plural(disks.length, "диск", "диска", "дисков")} {t("· свободно")}{" "}{fmtBytes(freeTotal, 1)}
             </div>
           </div>
           <Badge variant={paused || warnings.length ? "warning" : "success"}>
